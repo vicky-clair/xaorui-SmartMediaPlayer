@@ -56,6 +56,10 @@ export function parseWebVtt(raw: string): VttCue[] {
     const textLines = lines.slice(timeLineIdx + 1);
     const cleanText = textLines
       .join('\n')
+      // 还原 ASS 字幕转换残留的 \N / \n 硬换行与 \h 空格
+      .replace(/\\N/g, '\n')
+      .replace(/\\n/g, '\n')
+      .replace(/\\h/g, ' ')
       .replace(/<[^>]+>/g, '')
       .replace(/\{\\[^}]+\}/g, '')
       .trim();
@@ -68,20 +72,27 @@ export function parseWebVtt(raw: string): VttCue[] {
   return cues;
 }
 
-export function activeCuesAt(cues: VttCue[], currentTime: number, offsetSecs: number): string[] {
+export function activeCuesAt(
+  cues: VttCue[],
+  currentTime: number,
+  offsetSecs: number,
+  maxLines?: number,
+): string[] {
   const t = currentTime - offsetSecs;
   const out: string[] = [];
   const seen = new Set<string>();
   for (const cue of cues) {
     if (t >= cue.start && t <= cue.end) {
-      // 对直播弹幕等高并发重叠字幕去重并限制同时显示行数，避免铺满屏幕
       if (!seen.has(cue.text)) {
         seen.add(cue.text);
         out.push(cue.text);
       }
     }
   }
-  return out.length > 5 ? out.slice(-5) : out;
+  if (maxLines && maxLines > 0 && out.length > maxLines) {
+    return out.slice(-maxLines);
+  }
+  return out;
 }
 
 export function formatTime(secs: number): string {

@@ -59,6 +59,19 @@ import { ThemeLangControls } from './components/ThemeLangControls';
 
 type NavTab = 'home' | 'library' | 'files' | 'studio' | 'servers' | 'settings';
 
+type PlaybackQueue =
+  | { kind: 'media'; items: MediaItem[]; index: number }
+  | { kind: 'studio'; clips: FframesClipInfo[]; index: number }
+  | { kind: 'local'; videos: FileEntryInfo[]; siblingSubs: FileEntryInfo[]; index: number };
+
+function isPlayableMediaItem(item: MediaItem): boolean {
+  return (
+    item.item_type !== 'folder' &&
+    item.item_type !== 'series' &&
+    item.item_type !== 'season'
+  );
+}
+
 const DEFAULT_SETTINGS: AppSettings = {
   prefer_direct_play: true,
   prefer_hardware_accel: true,
@@ -141,9 +154,11 @@ export const App: React.FC = () => {
   const [fframesStatus, setFframesStatus] = useState<FframesStatus | null>(null);
 
   const [detailItem, setDetailItem] = useState<MediaItem | null>(null);
+  const [detailContextItems, setDetailContextItems] = useState<MediaItem[] | null>(null);
   const [activePlayback, setActivePlayback] = useState<{
     item: MediaItem;
     session: PlaybackSession;
+    queue?: PlaybackQueue;
   } | null>(null);
   const [startingPlayback, setStartingPlayback] = useState(false);
   const [toastError, setToastError] = useState<string | null>(null);
@@ -299,6 +314,7 @@ export const App: React.FC = () => {
     if (item.item_type === 'folder') {
       handleBrowseChildren(item);
     } else {
+      setDetailContextItems(browseItems);
       setDetailItem(item);
     }
   };
@@ -403,10 +419,20 @@ export const App: React.FC = () => {
       start_position_secs: 0,
       created_at: clip.created_at,
     };
-    setActivePlayback({ item: pseudoItem, session: pseudoSession });
+    const allClips = fframesStatus?.clips ?? [clip];
+    const clipIdx = allClips.findIndex((c) => c.filename === clip.filename);
+    const queue: PlaybackQueue | undefined =
+      allClips.length > 1 && clipIdx >= 0
+        ? { kind: 'studio', clips: allClips, index: clipIdx }
+        : undefined;
+    setActivePlayback({ item: pseudoItem, session: pseudoSession, queue });
   };
 
-  const handlePlayLocalFile = async (entry: FileEntryInfo, siblingVttSubs: FileEntryInfo[]) => {
+  const handlePlayLocalFile = async (
+    entry: FileEntryInfo,
+    siblingVttSubs: FileEntryInfo[],
+    siblingVideos?: FileEntryInfo[],
+  ) => {
     if (!entry.stream_url) return;
     const caps = capabilities ?? (await probeClientCapabilities());
     setCapabilities(caps);
@@ -462,7 +488,40 @@ export const App: React.FC = () => {
       start_position_secs: 0,
       created_at: new Date().toISOString(),
     };
-    setActivePlayback({ item: pseudoItem, session: pseudoSession });
+    const videosList =
+      siblingVideos && siblingVideos.length > 0 ? siblingVideos : [entry];
+    const videoIdx = videosList.findIndex((v) => v.rel_path === entry.rel_path);
+    const queue: PlaybackQueue | undefined =
+      videosList.length > 1 && videoIdx >= 0
+        ? {
+            kind: 'local',
+            videos: videosList,
+            siblingSubs: siblingVttSubs,
+            index: videoIdx,
+          }
+        : undefined;
+    setActivePlayback({ item: pseudoItem, session: pseudoSession, queue });
+  };
+
+  const resolveMediaQueue = (
+    item: MediaItem,
+    explicitQueue?: PlaybackQueue,
+  ): PlaybackQueue | undefined => {
+    if (explicitQueue) return explicitQueue;
+    const candidates = [detailContextItems, browseItems, latestItems, resumeItems];
+    for (const list of candidates) {
+      if (!list || list.length === 0) continue;
+      const playable = list.filter(isPlayableMediaItem);
+      const idx = playable.findIndex(
+        (it) => it.server_id === item.server_id && it.external_id === item.external_id,
+      );
+      if (idx >= 0) {
+        return playable.length > 1
+          ? { kind: 'media', items: playable, index: idx }
+          : undefined;
+      }
+    }
+    return undefined;
   };
 
   const handleStartPlay = async (
@@ -471,6 +530,7 @@ export const App: React.FC = () => {
       audioStreamIndex?: number;
       subtitleStreamIndex?: number;
       startPositionSecs: number;
+      queueOverride?: PlaybackQueue;
     },
   ) => {
     setStartingPlayback(true);
@@ -485,14 +545,58 @@ export const App: React.FC = () => {
         start_position_secs: opts.startPositionSecs,
         capabilities: caps,
       });
+      const queue = resolveMediaQueue(item, opts.queueOverride);
       setDetailItem(null);
-      setActivePlayback({ item, session });
+      setActivePlayback({ item, session, queue });
     } catch (err) {
       setToastError(err instanceof Error ? err.message : t.home.startPlayError);
     } finally {
       setStartingPlayback(false);
     }
   };
+
+  const getAdjacentPlayback = (delta: -1 | 1) => {
+    const q = activePlayback?.queue;
+    if (!q) return null;
+    const nextIdx = q.index + delta;
+    if (q.kind === 'media') {
+      if (nextIdx < 0 || nextIdx >= q.items.length) return null;
+      const target = q.items[nextIdx];
+      return {
+        title: target.series_name ? `${target.series_name} · ${target.title}` : target.title,
+        play: () => {
+          if (startingPlayback) return;
+          void handleStartPlay(target, {
+            startPositionSecs: 0,
+            queueOverride: { kind: 'media', items: q.items, index: nextIdx },
+          });
+        },
+      };
+    }
+    if (q.kind === 'studio') {
+      if (nextIdx < 0 || nextIdx >= q.clips.length) return null;
+      const target = q.clips[nextIdx];
+      return {
+        title: target.title,
+        play: () => {
+          if (startingPlayback) return;
+          void handlePlayStudioClip(target);
+        },
+      };
+    }
+    if (nextIdx < 0 || nextIdx >= q.videos.length) return null;
+    const target = q.videos[nextIdx];
+    return {
+      title: target.name,
+      play: () => {
+        if (startingPlayback) return;
+        void handlePlayLocalFile(target, q.siblingSubs, q.videos);
+      },
+    };
+  };
+
+  const prevAdjacent = getAdjacentPlayback(-1);
+  const nextAdjacent = getAdjacentPlayback(1);
 
   const hwBadge =
     hardware?.recommended_acceleration && hardware.recommended_acceleration !== 'software'
@@ -952,8 +1056,13 @@ export const App: React.FC = () => {
             libraries={libraries}
             t={t}
             onGoServers={() => setTab('servers')}
-            onPlayServerItem={(it) => setDetailItem(it)}
-            onPlayLocalFile={(entry, subs) => void handlePlayLocalFile(entry, subs)}
+            onPlayServerItem={(it, siblings) => {
+              setDetailContextItems(siblings ?? null);
+              setDetailItem(it);
+            }}
+            onPlayLocalFile={(entry, subs, videos) =>
+              void handlePlayLocalFile(entry, subs, videos)
+            }
           />
         ) : tab === 'studio' ? (
           <StudioPanel
@@ -1000,11 +1109,16 @@ export const App: React.FC = () => {
       {/* Fullscreen Cinema Video Player */}
       {activePlayback && capabilities && (
         <VideoPlayer
+          key={`${activePlayback.item.server_id}:${activePlayback.item.external_id}`}
           item={activePlayback.item}
           initialSession={activePlayback.session}
           capabilities={capabilities}
           defaultSubtitleFontSize={settings.subtitle_font_size}
           t={t}
+          prevTitle={prevAdjacent?.title}
+          nextTitle={nextAdjacent?.title}
+          onPlayPrev={prevAdjacent?.play}
+          onPlayNext={nextAdjacent?.play}
           onClose={() => {
             setActivePlayback(null);
             void refreshResumeSilent();

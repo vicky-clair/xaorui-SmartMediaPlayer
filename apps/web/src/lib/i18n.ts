@@ -159,6 +159,22 @@ export interface Messages {
     off: string;
     theaterNowPlaying: string;
     theaterQuickBar: string;
+    endBehavior: string;
+    endAutoNext: string;
+    endReplay: string;
+    endReturn: string;
+    endStay: string;
+    prevVideo: string;
+    nextVideo: string;
+    replayNow: string;
+    playbackFinished: string;
+    upNextCountdown: (title: string, secs: number) => string;
+    playNextNow: string;
+    cancelAutoNext: string;
+    returnToList: string;
+    subDisplayMode: string;
+    subModeFull: string;
+    subModeCompact: string;
   };
   carousel: {
     featuredBadge: string;
@@ -487,6 +503,22 @@ const zh: Messages = {
     off: '关',
     theaterNowPlaying: '正在影院模式播放',
     theaterQuickBar: '影院信息与快捷控制',
+    endBehavior: '播放结束动作',
+    endAutoNext: '自动下一个',
+    endReplay: '重新播放',
+    endReturn: '回到原界面',
+    endStay: '停留结束页',
+    prevVideo: '上一个视频',
+    nextVideo: '下一个视频',
+    replayNow: '重新播放本片',
+    playbackFinished: '播放已结束',
+    upNextCountdown: (title, secs) => `${secs} 秒后自动播放下一个：${title}`,
+    playNextNow: '立即播放下一个',
+    cancelAutoNext: '取消自动连播',
+    returnToList: '返回原界面',
+    subDisplayMode: '字幕显示',
+    subModeFull: '全部显示',
+    subModeCompact: '精简 (≤4行)',
   },
   carousel: {
     featuredBadge: '精选推荐',
@@ -823,6 +855,22 @@ const en: Messages = {
     off: 'Off',
     theaterNowPlaying: 'Playing in Theater Mode',
     theaterQuickBar: 'Cinema Info & Quick Controls',
+    endBehavior: 'When Video Ends',
+    endAutoNext: 'Auto Next',
+    endReplay: 'Replay File',
+    endReturn: 'Return Back',
+    endStay: 'Stay Here',
+    prevVideo: 'Previous Video',
+    nextVideo: 'Next Video',
+    replayNow: 'Replay Video',
+    playbackFinished: 'Playback Finished',
+    upNextCountdown: (title, secs) => `Playing next in ${secs}s: ${title}`,
+    playNextNow: 'Play Next Now',
+    cancelAutoNext: 'Cancel',
+    returnToList: 'Back to List',
+    subDisplayMode: 'Sub Display',
+    subModeFull: 'Show All',
+    subModeCompact: 'Compact (≤4)',
   },
   carousel: {
     featuredBadge: 'Featured',
@@ -1160,6 +1208,22 @@ const ja: Messages = {
     off: 'オフ',
     theaterNowPlaying: 'シアターモードで再生中',
     theaterQuickBar: 'シアター情報・クイック操作',
+    endBehavior: '再生終了時の動作',
+    endAutoNext: '次の動画へ',
+    endReplay: 'リピート再生',
+    endReturn: '元の画面に戻る',
+    endStay: '終了画面に留まる',
+    prevVideo: '前の動画',
+    nextVideo: '次の動画',
+    replayNow: '最初から再生',
+    playbackFinished: '再生が終了しました',
+    upNextCountdown: (title, secs) => `${secs} 秒後に次を再生：${title}`,
+    playNextNow: '今すぐ次を再生',
+    cancelAutoNext: 'キャンセル',
+    returnToList: '元の画面へ戻る',
+    subDisplayMode: '字幕表示',
+    subModeFull: 'すべて表示',
+    subModeCompact: '簡潔 (≤4行)',
   },
   carousel: {
     featuredBadge: 'おすすめ',

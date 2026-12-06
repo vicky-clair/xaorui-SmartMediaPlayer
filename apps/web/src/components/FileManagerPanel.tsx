@@ -41,8 +41,12 @@ interface FileManagerPanelProps {
   libraries: Library[];
   t: Messages;
   onGoServers: () => void;
-  onPlayServerItem: (item: MediaItem) => void;
-  onPlayLocalFile: (entry: FileEntryInfo, siblingSubs: FileEntryInfo[]) => void;
+  onPlayServerItem: (item: MediaItem, siblingItems?: MediaItem[]) => void;
+  onPlayLocalFile: (
+    entry: FileEntryInfo,
+    siblingSubs: FileEntryInfo[],
+    siblingVideos?: FileEntryInfo[],
+  ) => void;
 }
 
 type ManagerMode = 'server' | 'local';
@@ -404,6 +408,25 @@ export const FileManagerPanel: React.FC<FileManagerPanelProps> = ({
     [localEntries],
   );
 
+  const localPlayableEntries = useMemo(
+    () =>
+      filteredLocalEntries.filter(
+        (e) => !e.is_dir && (e.kind === 'video' || e.kind === 'audio'),
+      ),
+    [filteredLocalEntries],
+  );
+
+  const serverPlayableItems = useMemo(
+    () =>
+      filteredServerItems.filter(
+        (it) =>
+          it.item_type !== 'folder' &&
+          it.item_type !== 'series' &&
+          it.item_type !== 'season',
+      ),
+    [filteredServerItems],
+  );
+
   return (
     <div className="mx-auto max-w-6xl space-y-6">
       {/* Header + Dual Mode Switcher */}
@@ -607,7 +630,9 @@ export const FileManagerPanel: React.FC<FileManagerPanelProps> = ({
                           <td className="px-4 py-2.5">
                             <button
                               onClick={() =>
-                                isFolderLike ? handleOpenServerFolder(it) : onPlayServerItem(it)
+                                isFolderLike
+                                  ? handleOpenServerFolder(it)
+                                  : onPlayServerItem(it, serverPlayableItems)
                               }
                               className="flex items-center gap-2.5 text-left min-w-0 max-w-md"
                             >
@@ -648,7 +673,7 @@ export const FileManagerPanel: React.FC<FileManagerPanelProps> = ({
                                 </button>
                               ) : (
                                 <button
-                                  onClick={() => onPlayServerItem(it)}
+                                  onClick={() => onPlayServerItem(it, serverPlayableItems)}
                                   className="smp-accent-soft rounded-lg p-1.5 transition hover:opacity-80"
                                   title={t.files.play}
                                 >
@@ -822,7 +847,7 @@ export const FileManagerPanel: React.FC<FileManagerPanelProps> = ({
                                     setFilterText('');
                                     setLocalPath(entry.rel_path);
                                   } else if (playable) {
-                                    onPlayLocalFile(entry, localSubtitles);
+                                    onPlayLocalFile(entry, localSubtitles, localPlayableEntries);
                                   }
                                 }}
                                 className="flex items-center gap-2.5 text-left min-w-0 max-w-md"
@@ -844,7 +869,9 @@ export const FileManagerPanel: React.FC<FileManagerPanelProps> = ({
                               <div className="flex items-center justify-end gap-1">
                                 {playable && (
                                   <button
-                                    onClick={() => onPlayLocalFile(entry, localSubtitles)}
+                                    onClick={() =>
+                                      onPlayLocalFile(entry, localSubtitles, localPlayableEntries)
+                                    }
                                     className="smp-accent-soft rounded-lg p-1.5 transition hover:opacity-80"
                                     title={t.files.play}
                                   >

@@ -27,6 +27,8 @@ import {
   Rewind,
   RotateCcw,
   Settings2,
+  SkipBack,
+  SkipForward,
   SlidersHorizontal,
   Volume2,
   VolumeX,
@@ -41,12 +43,40 @@ import { api } from '../lib/api';
 import type { Messages } from '../lib/i18n';
 import { activeCuesAt, formatTime, parseWebVtt, type VttCue } from '../lib/vtt';
 
+export type EndBehavior = 'auto_next' | 'replay' | 'return_back' | 'stay';
+
+const END_BEHAVIOR_KEY = 'smp_end_behavior_v1';
+const SUB_COMPACT_KEY = 'smp_sub_compact_v1';
+
+function loadEndBehavior(): EndBehavior {
+  try {
+    const v = localStorage.getItem(END_BEHAVIOR_KEY);
+    if (v === 'auto_next' || v === 'replay' || v === 'return_back' || v === 'stay') return v;
+  } catch {
+    // ignore
+  }
+  return 'auto_next';
+}
+
+function loadSubCompact(): boolean {
+  try {
+    return localStorage.getItem(SUB_COMPACT_KEY) === 'true';
+  } catch {
+    // ignore
+  }
+  return false;
+}
+
 interface VideoPlayerProps {
   item: MediaItem;
   initialSession: PlaybackSession;
   capabilities: PlaybackCapabilities;
   defaultSubtitleFontSize: number;
   t: Messages;
+  prevTitle?: string;
+  nextTitle?: string;
+  onPlayPrev?: () => void;
+  onPlayNext?: () => void;
   onClose: () => void;
 }
 
@@ -62,9 +92,14 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   capabilities,
   defaultSubtitleFontSize,
   t,
+  prevTitle,
+  nextTitle,
+  onPlayPrev,
+  onPlayNext,
   onClose,
 }) => {
   const stageRef = useRef<HTMLDivElement>(null);
+  const seekBarRef = useRef<HTMLDivElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
   const shakaRef = useRef<shaka.Player | null>(null);
   const hideTimerRef = useRef<number | null>(null);
@@ -91,11 +126,16 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
 
   // Mainstream playback settings
   const [fitMode, setFitMode] = useState<VideoFitMode>('contain');
-  const [loop, setLoop] = useState(false);
+  const [endBehavior, setEndBehavior] = useState<EndBehavior>(loadEndBehavior);
+  const [loop, setLoop] = useState(() => loadEndBehavior() === 'replay');
   const [mirror, setMirror] = useState(false);
   const [brightness, setBrightness] = useState(100);
   const [contrast, setContrast] = useState(100);
   const [saturation, setSaturation] = useState(100);
+
+  // Playback ended overlay & auto-next countdown
+  const [endedOverlay, setEndedOverlay] = useState(false);
+  const [autoNextSecs, setAutoNextSecs] = useState<number | null>(null);
 
   const [controlsVisible, setControlsVisible] = useState(true);
   const [popover, setPopover] = useState<PopoverKind>('none');
@@ -115,7 +155,25 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   const [subLoading, setSubLoading] = useState(false);
   const [subOffset, setSubOffset] = useState(0);
   const [subFontSize, setSubFontSize] = useState(defaultSubtitleFontSize || 22);
+  const [subCompact, setSubCompact] = useState<boolean>(loadSubCompact);
   const [hoverTime, setHoverTime] = useState<{ pct: number; secs: number } | null>(null);
+  const [draggingPct, setDraggingPct] = useState<number | null>(null);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(END_BEHAVIOR_KEY, endBehavior);
+    } catch {
+      // ignore
+    }
+  }, [endBehavior]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(SUB_COMPACT_KEY, subCompact ? 'true' : 'false');
+    } catch {
+      // ignore
+    }
+  }, [subCompact]);
 
   const qualityOptions: {
     id: string;
@@ -154,8 +212,8 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
 
   const activeSubLines = useMemo(() => {
     if (selectedSubIdx == null || session.decision.subtitle_mode === 'burn_in') return [];
-    return activeCuesAt(cues, effectiveTime, subOffset);
-  }, [cues, effectiveTime, subOffset, selectedSubIdx, session.decision.subtitle_mode]);
+    return activeCuesAt(cues, effectiveTime, subOffset, subCompact ? 4 : undefined);
+  }, [cues, effectiveTime, subOffset, selectedSubIdx, session.decision.subtitle_mode, subCompact]);
 
   const wakeControls = useCallback(() => {
     setControlsVisible(true);
@@ -346,15 +404,18 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       forceMethod?: PlaybackMethod;
       maxHeight?: number;
       maxBitrateKbps?: number;
+      startPositionSecs?: number;
     }) => {
       if (session.server_id === 'fframes-studio') return;
       setSwitchingStream(true);
+      setEndedOverlay(false);
+      setAutoNextSecs(null);
       setErrorMsg(null);
-      const resumePos = effectiveTime;
+      const resumePos = opts.startPositionSecs != null ? opts.startPositionSecs : effectiveTime;
       const prevSessionId = session.session_id;
       const hadTranscode = Boolean(session.transcode_job_id);
       try {
-        // 若当前会话正在运行转码/封装任务，先立即释放旧 FFmpeg 与核显/带宽，再启动新画质
+        // 若当前会话正在运行转码/封装任务，先立即释放旧 FFmpeg 与核显/带宽，再启动新画质/新进度
         if (hadTranscode) {
           await api.stopPlayback(prevSessionId, resumePos).catch(() => {});
         }
@@ -368,7 +429,8 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
             opts.subtitleStreamIndex === null
               ? undefined
               : (opts.subtitleStreamIndex ?? selectedSubIdx ?? undefined),
-          burn_in_subtitle: opts.burnInSubtitle ?? false,
+          burn_in_subtitle:
+            opts.burnInSubtitle ?? session.decision.subtitle_mode === 'burn_in',
           force_method: opts.forceMethod,
           max_height: opts.maxHeight,
           max_bitrate_kbps: opts.maxBitrateKbps,
@@ -397,9 +459,194 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     ],
   );
 
+  const totalDuration = Math.max(duration, session.duration_secs || 0, 1);
+
+  /**
+   * 统一精准跳转：
+   * - Native 直通流：直接设置 video.currentTime；
+   * - Shaka HLS 流：先检查 Shaka 实际已生成分片区间 (seekRange)，区间内瞬时跳转，
+   *   区间外则保留当前清晰度/音轨/字幕重启转码并从目标秒数起播。
+   */
+  const seekTo = useCallback(
+    (rawTargetSecs: number) => {
+      const targetSecs = Math.min(Math.max(0, rawTargetSecs), Math.max(0, totalDuration - 0.3));
+      const v = videoRef.current;
+      if (!v) return;
+      setEndedOverlay(false);
+      setAutoNextSecs(null);
+
+      if (session.stream_type === 'native') {
+        if (v.readyState >= 1) {
+          v.currentTime = targetSecs;
+          setCurrentTime(targetSecs);
+        } else {
+          const onMeta = () => {
+            v.currentTime = targetSecs;
+            setCurrentTime(targetSecs);
+            v.removeEventListener('loadedmetadata', onMeta);
+          };
+          v.addEventListener('loadedmetadata', onMeta);
+        }
+        showOsd(formatTime(targetSecs));
+        wakeControls();
+        return;
+      }
+
+      // HLS 模式：获取当前 Shaka 已可拖动范围
+      const localTarget = targetSecs - streamBaseOffset;
+      let seekMin = 0;
+      let seekMax = bufferedEnd;
+      if (shakaRef.current) {
+        try {
+          const sr = shakaRef.current.seekRange();
+          if (Number.isFinite(sr.start)) seekMin = sr.start;
+          if (Number.isFinite(sr.end) && sr.end > seekMax) seekMax = sr.end;
+        } catch {
+          // ignore
+        }
+      }
+      if (v.seekable.length > 0) {
+        const end = v.seekable.end(v.seekable.length - 1);
+        if (Number.isFinite(end) && end > seekMax) seekMax = end;
+      }
+
+      if (localTarget >= seekMin && localTarget <= Math.max(seekMax - 0.3, 0)) {
+        v.currentTime = localTarget;
+        setCurrentTime(localTarget);
+        showOsd(formatTime(targetSecs));
+        wakeControls();
+        return;
+      }
+
+      // 目标时间超出已转码区间：携带当前清晰度设置从服务端精准 -ss 切流
+      if (session.server_id !== 'fframes-studio') {
+        const curQ = qualityOptions.find((q) => q.id === selectedQuality);
+        showOsd(formatTime(targetSecs));
+        void restartSession({
+          forceMethod: curQ?.forceMethod,
+          maxHeight: curQ?.maxHeight,
+          maxBitrateKbps: curQ?.maxBitrateKbps,
+          startPositionSecs: targetSecs,
+        });
+      }
+    },
+    [
+      bufferedEnd,
+      qualityOptions,
+      restartSession,
+      selectedQuality,
+      session.server_id,
+      session.stream_type,
+      showOsd,
+      streamBaseOffset,
+      totalDuration,
+      wakeControls,
+    ],
+  );
+
+  const handleReplayCurrent = useCallback(() => {
+    setEndedOverlay(false);
+    setAutoNextSecs(null);
+    const v = videoRef.current;
+    if (session.stream_type === 'hls' && streamBaseOffset > 1 && session.server_id !== 'fframes-studio') {
+      const curQ = qualityOptions.find((q) => q.id === selectedQuality);
+      void restartSession({
+        forceMethod: curQ?.forceMethod,
+        maxHeight: curQ?.maxHeight,
+        maxBitrateKbps: curQ?.maxBitrateKbps,
+        startPositionSecs: 0,
+      });
+      return;
+    }
+    if (v) {
+      v.currentTime = 0;
+      setCurrentTime(0);
+      void v.play().catch(() => {});
+    }
+    showOsd(t.player.replayNow);
+    wakeControls();
+  }, [
+    qualityOptions,
+    restartSession,
+    selectedQuality,
+    session.server_id,
+    session.stream_type,
+    showOsd,
+    streamBaseOffset,
+    t.player.replayNow,
+    wakeControls,
+  ]);
+
+  const handleVideoEnded = useCallback(() => {
+    setPlaying(false);
+    if (loop || endBehavior === 'replay') {
+      handleReplayCurrent();
+      return;
+    }
+    if (endBehavior === 'return_back') {
+      onClose();
+      return;
+    }
+    if (endBehavior === 'auto_next' && onPlayNext) {
+      setEndedOverlay(true);
+      setAutoNextSecs(5);
+      return;
+    }
+    setEndedOverlay(true);
+    setAutoNextSecs(null);
+  }, [endBehavior, handleReplayCurrent, loop, onClose, onPlayNext]);
+
+  // 自动播放下一个倒计时
+  useEffect(() => {
+    if (autoNextSecs === null) return;
+    if (autoNextSecs <= 0) {
+      setAutoNextSecs(null);
+      setEndedOverlay(false);
+      onPlayNext?.();
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setAutoNextSecs((s) => (s !== null ? s - 1 : null));
+    }, 1000);
+    return () => window.clearTimeout(timer);
+  }, [autoNextSecs, onPlayNext]);
+
+  // 进度条按住拖拽监听（同时兼容鼠标与触屏）
+  useEffect(() => {
+    if (draggingPct === null) return;
+    const calcPct = (clientX: number) => {
+      const bar = seekBarRef.current;
+      if (!bar) return draggingPct;
+      const rect = bar.getBoundingClientRect();
+      if (rect.width <= 0) return draggingPct;
+      return Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
+    };
+    const onMove = (e: PointerEvent) => {
+      const pct = calcPct(e.clientX);
+      setDraggingPct(pct);
+      setHoverTime({ pct: pct * 100, secs: pct * totalDuration });
+    };
+    const onUp = (e: PointerEvent) => {
+      const pct = calcPct(e.clientX);
+      setDraggingPct(null);
+      setHoverTime(null);
+      seekTo(pct * totalDuration);
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
+    return () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+    };
+  }, [draggingPct, seekTo, totalDuration]);
+
   const togglePlay = useCallback(() => {
     const v = videoRef.current;
     if (!v) return;
+    setEndedOverlay(false);
+    setAutoNextSecs(null);
     if (v.paused) {
       void v.play();
     } else {
@@ -410,14 +657,9 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
 
   const seekRelative = useCallback(
     (delta: number) => {
-      const v = videoRef.current;
-      if (!v) return;
-      const target = Math.max(0, Math.min(v.duration || duration, v.currentTime + delta));
-      v.currentTime = target;
-      showOsd(`${delta > 0 ? '+' : ''}${delta}s`);
-      wakeControls();
+      seekTo(effectiveTime + delta);
     },
-    [duration, showOsd, wakeControls],
+    [effectiveTime, seekTo],
   );
 
   const toggleNativeFullscreen = useCallback(() => {
@@ -626,8 +868,10 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     });
   };
 
-  const totalDuration = Math.max(duration, session.duration_secs || 0, 1);
-  const progressPct = Math.min(100, Math.max(0, (effectiveTime / totalDuration) * 100));
+  const progressPct =
+    draggingPct !== null
+      ? draggingPct * 100
+      : Math.min(100, Math.max(0, (effectiveTime / totalDuration) * 100));
   const bufferedPct = Math.min(
     100,
     Math.max(0, ((streamBaseOffset + bufferedEnd) / totalDuration) * 100),
@@ -706,7 +950,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           {/* Video Surface */}
           <video
             ref={videoRef}
-            loop={loop}
+            loop={session.stream_type === 'native' && (loop || endBehavior === 'replay')}
             style={videoStyle}
             onClick={() => {
               if (popover !== 'none') {
@@ -719,8 +963,10 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
             onPlay={() => {
               setPlaying(true);
               setBuffering(false);
+              setEndedOverlay(false);
             }}
             onPause={() => setPlaying(false)}
+            onEnded={handleVideoEnded}
             onWaiting={() => setBuffering(true)}
             onPlaying={() => setBuffering(false)}
             onCanPlay={() => setBuffering(false)}
@@ -732,7 +978,9 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
             }}
             onTimeUpdate={(e) => {
               const v = e.currentTarget;
-              setCurrentTime(v.currentTime);
+              if (draggingPct === null) {
+                setCurrentTime(v.currentTime);
+              }
               if (v.buffered.length > 0) {
                 setBufferedEnd(v.buffered.end(v.buffered.length - 1));
               }
@@ -753,22 +1001,82 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
             </div>
           )}
 
-          {/* Custom Precision WebVTT Subtitle Overlay */}
+          {/* Custom Precision WebVTT Subtitle Overlay (Complete Multi-line Support) */}
           {activeSubLines.length > 0 && (
             <div
-              className={`pointer-events-none absolute inset-x-4 sm:inset-x-8 flex flex-col items-center text-center transition-all duration-200 ${
-                controlsVisible ? 'bottom-24 sm:bottom-28' : 'bottom-8 sm:bottom-10'
+              className={`pointer-events-none absolute inset-x-3 sm:inset-x-6 flex flex-col items-center text-center transition-all duration-200 ${
+                controlsVisible ? 'bottom-24 sm:bottom-28' : 'bottom-6 sm:bottom-8'
               }`}
             >
               <div
-                style={{ fontSize: `${subFontSize}px`, lineHeight: 1.42 }}
-                className="cinema-subtitle max-w-4xl rounded-lg bg-black/55 px-4 py-1.5 font-medium text-white backdrop-blur-[2px]"
+                style={{
+                  fontSize: `${
+                    activeSubLines.length > 4 ? Math.max(14, subFontSize - 4) : subFontSize
+                  }px`,
+                  lineHeight: activeSubLines.length > 4 ? 1.3 : 1.42,
+                }}
+                className="cinema-subtitle max-h-[45vh] max-w-[94%] sm:max-w-5xl overflow-y-auto rounded-lg bg-black/55 px-4 py-1.5 font-medium text-white backdrop-blur-[2px] break-words"
               >
                 {activeSubLines.map((line, i) => (
-                  <div key={i} className="whitespace-pre-line">
+                  <div key={i} className="whitespace-pre-line break-words">
                     {line}
                   </div>
                 ))}
+              </div>
+            </div>
+          )}
+
+          {/* Playback Ended / Auto-Next Countdown Overlay */}
+          {endedOverlay && !errorMsg && (
+            <div className="absolute inset-0 z-30 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm">
+              <div className="w-full max-w-md rounded-2xl border border-white/15 bg-[#10141F]/95 p-6 text-center shadow-2xl space-y-4">
+                <div className="text-sm font-semibold text-white">
+                  {autoNextSecs !== null && nextTitle
+                    ? t.player.upNextCountdown(nextTitle, autoNextSecs)
+                    : t.player.playbackFinished}
+                </div>
+                <div className="flex flex-wrap items-center justify-center gap-2.5">
+                  {onPlayNext && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAutoNextSecs(null);
+                        setEndedOverlay(false);
+                        onPlayNext();
+                      }}
+                      className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl px-4 py-2 text-xs font-semibold smp-btn-primary"
+                    >
+                      <SkipForward className="h-3.5 w-3.5" />
+                      {t.player.playNextNow}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={handleReplayCurrent}
+                    className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl border border-white/15 bg-white/10 px-4 py-2 text-xs font-medium text-white hover:bg-white/20 transition"
+                  >
+                    <RotateCcw className="h-3.5 w-3.5" />
+                    {t.player.replayNow}
+                  </button>
+                  {autoNextSecs !== null ? (
+                    <button
+                      type="button"
+                      onClick={() => setAutoNextSecs(null)}
+                      className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl border border-white/15 bg-white/5 px-3.5 py-2 text-xs text-slate-300 hover:bg-white/15 transition"
+                    >
+                      {t.player.cancelAutoNext}
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={onClose}
+                      className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl border border-white/15 bg-white/5 px-3.5 py-2 text-xs text-slate-300 hover:bg-white/15 transition"
+                    >
+                      <ArrowLeft className="h-3.5 w-3.5" />
+                      {t.player.returnToList}
+                    </button>
+                  )}
+                </div>
               </div>
             </div>
           )}
@@ -926,45 +1234,26 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
               controlsVisible ? 'opacity-100' : 'pointer-events-none opacity-0'
             }`}
           >
-            {/* Seek Bar */}
+            {/* Interactive Drag-to-Seek Progress Bar (Mouse & Touch) */}
             <div
-              className="group relative mb-2.5 sm:mb-3 flex h-5 cursor-pointer items-center"
-              onMouseMove={(e) => {
+              ref={seekBarRef}
+              className="group relative mb-2.5 sm:mb-3 flex h-6 cursor-pointer touch-none items-center"
+              onPointerMove={(e) => {
+                if (draggingPct !== null) return;
                 const rect = e.currentTarget.getBoundingClientRect();
                 const pct = Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width));
                 setHoverTime({ pct: pct * 100, secs: pct * totalDuration });
               }}
-              onMouseLeave={() => setHoverTime(null)}
-              onClick={(e) => {
+              onPointerLeave={() => {
+                if (draggingPct === null) setHoverTime(null);
+              }}
+              onPointerDown={(e) => {
+                e.preventDefault();
                 const rect = e.currentTarget.getBoundingClientRect();
                 const pct = Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width));
-                const targetSecs = pct * totalDuration;
-                if (session.stream_type === 'native' && videoRef.current) {
-                  videoRef.current.currentTime = targetSecs;
-                } else if (videoRef.current) {
-                  const localTarget = targetSecs - streamBaseOffset;
-                  if (localTarget >= 0 && localTarget <= (videoRef.current.duration || 0)) {
-                    videoRef.current.currentTime = localTarget;
-                  } else if (session.server_id !== 'fframes-studio') {
-                    void api
-                      .startPlayback({
-                        server_id: item.server_id,
-                        external_item_id: item.external_id,
-                        media_source_id: session.media_source_id,
-                        audio_stream_index:
-                          session.decision.selected_audio_stream_index ?? undefined,
-                        subtitle_stream_index: selectedSubIdx ?? undefined,
-                        burn_in_subtitle: session.decision.subtitle_mode === 'burn_in',
-                        start_position_secs: targetSecs,
-                        capabilities,
-                      })
-                      .then((next) => {
-                        void api.stopPlayback(session.session_id, effectiveTime);
-                        setSession(next);
-                        setCurrentTime(0);
-                      });
-                  }
-                }
+                setDraggingPct(pct);
+                setHoverTime({ pct: pct * 100, secs: pct * totalDuration });
+                wakeControls();
               }}
             >
               {hoverTime && (
@@ -984,20 +1273,47 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
               </div>
               <div
                 style={{ left: `${progressPct}%` }}
-                className="pointer-events-none absolute h-3.5 w-3.5 -translate-x-1/2 rounded-full bg-white shadow opacity-0 group-hover:opacity-100 transition-opacity"
+                className={`pointer-events-none absolute h-3.5 w-3.5 -translate-x-1/2 rounded-full bg-white shadow transition-opacity ${
+                  draggingPct !== null ? 'opacity-100 scale-125' : 'opacity-0 group-hover:opacity-100'
+                }`}
               />
             </div>
 
             {/* Control Buttons Row */}
             <div className="flex items-center justify-between gap-2">
               {/* Left Playback Controls */}
-              <div className="flex items-center gap-1 sm:gap-2.5 min-w-0">
+              <div className="flex items-center gap-1 sm:gap-2 min-w-0">
+                {onPlayPrev && (
+                  <button
+                    onClick={onPlayPrev}
+                    className="flex shrink-0 rounded-lg p-2 text-slate-200 hover:bg-white/10 transition"
+                    title={prevTitle ? `${t.player.prevVideo}: ${prevTitle}` : t.player.prevVideo}
+                  >
+                    <SkipBack className="h-4 w-4" />
+                  </button>
+                )}
                 <button
                   onClick={togglePlay}
                   className="flex h-9 w-9 sm:h-10 sm:w-10 shrink-0 items-center justify-center rounded-full bg-white text-slate-950 hover:bg-sky-200 transition"
                   title={t.player.playPause}
                 >
                   {playing ? <Pause className="h-4 w-4 sm:h-5 sm:w-5" /> : <Play className="h-4 w-4 sm:h-5 sm:w-5 ml-0.5" />}
+                </button>
+                {onPlayNext && (
+                  <button
+                    onClick={onPlayNext}
+                    className="flex shrink-0 rounded-lg p-2 text-slate-200 hover:bg-white/10 transition"
+                    title={nextTitle ? `${t.player.nextVideo}: ${nextTitle}` : t.player.nextVideo}
+                  >
+                    <SkipForward className="h-4 w-4" />
+                  </button>
+                )}
+                <button
+                  onClick={handleReplayCurrent}
+                  className="hidden md:flex shrink-0 rounded-lg p-2 text-slate-200 hover:bg-white/10 transition"
+                  title={t.player.replayNow}
+                >
+                  <RotateCcw className="h-4 w-4" />
                 </button>
                 <button
                   onClick={() => seekRelative(-10)}
@@ -1153,6 +1469,31 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                               className="rounded bg-white/10 px-2 py-0.5 hover:bg-white/20"
                             >
                               A+
+                            </button>
+                          </div>
+                        </div>
+                        <div className="flex items-center justify-between">
+                          <span className="text-slate-400">{t.player.subDisplayMode}</span>
+                          <div className="flex items-center gap-1">
+                            <button
+                              onClick={() => setSubCompact(false)}
+                              className={`whitespace-nowrap rounded px-2 py-0.5 text-[11px] transition ${
+                                !subCompact
+                                  ? 'bg-sky-500/25 text-sky-200'
+                                  : 'bg-white/10 text-slate-300 hover:bg-white/20'
+                              }`}
+                            >
+                              {t.player.subModeFull}
+                            </button>
+                            <button
+                              onClick={() => setSubCompact(true)}
+                              className={`whitespace-nowrap rounded px-2 py-0.5 text-[11px] transition ${
+                                subCompact
+                                  ? 'bg-sky-500/25 text-sky-200'
+                                  : 'bg-white/10 text-slate-300 hover:bg-white/20'
+                              }`}
+                            >
+                              {t.player.subModeCompact}
                             </button>
                           </div>
                         </div>
@@ -1333,10 +1674,50 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                         </div>
                       </div>
 
+                      {/* End of Video Behavior (Auto Next / Replay / Return Back / Stay) */}
+                      <div>
+                        <div className="mb-1.5 text-[11px] text-slate-400">
+                          {t.player.endBehavior}
+                        </div>
+                        <div className="grid grid-cols-2 gap-1">
+                          {(
+                            [
+                              { id: 'auto_next', label: t.player.endAutoNext },
+                              { id: 'replay', label: t.player.endReplay },
+                              { id: 'return_back', label: t.player.endReturn },
+                              { id: 'stay', label: t.player.endStay },
+                            ] as { id: EndBehavior; label: string }[]
+                          ).map((opt) => (
+                            <button
+                              key={opt.id}
+                              onClick={() => {
+                                setEndBehavior(opt.id);
+                                setLoop(opt.id === 'replay');
+                                showOsd(`${t.player.endBehavior}: ${opt.label}`);
+                              }}
+                              className={`whitespace-nowrap rounded-lg px-2 py-1.5 text-[11px] font-medium transition ${
+                                endBehavior === opt.id
+                                  ? 'bg-sky-500/25 text-sky-200 border border-sky-400/40'
+                                  : 'bg-white/5 text-slate-300 hover:bg-white/10'
+                              }`}
+                            >
+                              {opt.label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
                       {/* Loop & Mirror Toggles */}
                       <div className="grid grid-cols-2 gap-1.5">
                         <button
-                          onClick={() => setLoop((v) => !v)}
+                          onClick={() =>
+                            setLoop((v) => {
+                              const next = !v;
+                              if (next) setEndBehavior('replay');
+                              else if (endBehavior === 'replay') setEndBehavior('auto_next');
+                              return next;
+                            })
+                          }
                           className={`flex items-center justify-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 py-1.5 text-[11px] font-medium transition ${
                             loop
                               ? 'bg-sky-500/25 text-sky-200 border border-sky-400/40'
