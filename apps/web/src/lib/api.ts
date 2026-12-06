@@ -1,0 +1,260 @@
+/**
+ * SmartMediaPlayer 统一前端 API 客户端（/api/v1/*）。
+ * 前端不直接接触任何 Emby / Jellyfin / Plex 厂商凭据或原始接口。
+ */
+import type {
+  AppSettings,
+  FframesClipInfo,
+  FframesStatus,
+  FileEntryInfo,
+  FileListResponse,
+  HardwareReport,
+  Library,
+  MediaItem,
+  MediaListPage,
+  MediaRootInfo,
+  MediaServer,
+  MediaServerType,
+  PlaybackCapabilities,
+  PlaybackHistoryItem,
+  PlaybackMethod,
+  PlaybackSession,
+  TranscodeJob,
+} from '../types';
+
+async function request<T>(url: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(url, {
+    ...init,
+    headers: {
+      'Content-Type': 'application/json',
+      ...(init?.headers ?? {}),
+    },
+  });
+  if (res.status === 204) {
+    return undefined as T;
+  }
+  const text = await res.text();
+  if (!res.ok) {
+    let msg = `请求失败 (${res.status})`;
+    try {
+      const parsed = JSON.parse(text);
+      if (parsed?.message) msg = parsed.message;
+    } catch {
+      if (text) msg = text;
+    }
+    throw new Error(msg);
+  }
+  return text ? (JSON.parse(text) as T) : (undefined as T);
+}
+
+export const api = {
+  health: () =>
+    request<{ status: string; database: boolean; transcoder: boolean; version: string }>(
+      '/api/v1/health',
+    ),
+
+  listServers: () => request<MediaServer[]>('/api/v1/servers'),
+
+  testServer: (payload: {
+    server_type: MediaServerType;
+    base_url: string;
+    username?: string;
+    password?: string;
+    api_key?: string;
+    access_token?: string;
+  }) =>
+    request<{
+      reachable: boolean;
+      authenticated: boolean;
+      server_info: { name: string; version: string; external_id: string };
+      user?: { username: string };
+    }>('/api/v1/servers/test', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  createServer: (payload: {
+    name?: string;
+    server_type: MediaServerType;
+    base_url: string;
+    username?: string;
+    password?: string;
+    api_key?: string;
+    access_token?: string;
+    client_id?: string;
+  }) =>
+    request<MediaServer>('/api/v1/servers', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  deleteServer: (serverId: string) =>
+    request<void>(`/api/v1/servers/${serverId}`, { method: 'DELETE' }),
+
+  createPlexPin: () =>
+    request<{ id: number; code: string; auth_url: string; client_id: string; auth_token?: string }>(
+      '/api/v1/servers/plex/pin',
+      { method: 'POST' },
+    ),
+
+  checkPlexPin: (pinId: number, clientId: string) =>
+    request<{ id: number; code: string; auth_url: string; client_id: string; auth_token?: string }>(
+      `/api/v1/servers/plex/pin/${pinId}?client_id=${encodeURIComponent(clientId)}`,
+    ),
+
+  listLibraries: (serverId?: string) => {
+    const qs = serverId ? `?server_id=${encodeURIComponent(serverId)}` : '';
+    return request<Library[]>(`/api/v1/libraries${qs}`);
+  },
+
+  refreshLibrary: (serverId: string, libraryId?: string) =>
+    request<{ ok: boolean }>('/api/v1/libraries/refresh', {
+      method: 'POST',
+      body: JSON.stringify({ server_id: serverId, library_id: libraryId }),
+    }),
+
+  listMedia: (params: {
+    server_id?: string;
+    library_id?: string;
+    parent_id?: string;
+    search?: string;
+    resume?: boolean;
+    latest?: boolean;
+    folder_mode?: boolean;
+    start_index?: number;
+    limit?: number;
+  }) => {
+    const sp = new URLSearchParams();
+    if (params.server_id) sp.set('server_id', params.server_id);
+    if (params.library_id) sp.set('library_id', params.library_id);
+    if (params.parent_id) sp.set('parent_id', params.parent_id);
+    if (params.search) sp.set('search', params.search);
+    if (params.resume) sp.set('resume', 'true');
+    if (params.latest) sp.set('latest', 'true');
+    if (params.folder_mode) sp.set('folder_mode', 'true');
+    if (params.start_index) sp.set('start_index', String(params.start_index));
+    if (params.limit) sp.set('limit', String(params.limit));
+    return request<MediaListPage>(`/api/v1/media?${sp.toString()}`);
+  },
+
+  getMediaDetail: (serverId: string, externalId: string) =>
+    request<MediaItem>(
+      `/api/v1/media/${encodeURIComponent(serverId)}/${encodeURIComponent(externalId)}`,
+    ),
+
+  updateMediaItem: (
+    serverId: string,
+    externalId: string,
+    payload: { title?: string; overview?: string; year?: number; genres?: string[] },
+  ) =>
+    request<MediaItem>(
+      `/api/v1/media/${encodeURIComponent(serverId)}/${encodeURIComponent(externalId)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(payload),
+      },
+    ),
+
+  deleteMediaItem: (serverId: string, externalId: string) =>
+    request<void>(
+      `/api/v1/media/${encodeURIComponent(serverId)}/${encodeURIComponent(externalId)}`,
+      { method: 'DELETE' },
+    ),
+
+  listFileRoots: () => request<MediaRootInfo[]>('/api/v1/files/roots'),
+
+  listFiles: (rootId: string, path = '') => {
+    const sp = new URLSearchParams({ root_id: rootId, path });
+    return request<FileListResponse>(`/api/v1/files/list?${sp.toString()}`);
+  },
+
+  mkdirFile: (rootId: string, parentPath: string, name: string) =>
+    request<FileEntryInfo>('/api/v1/files/mkdir', {
+      method: 'POST',
+      body: JSON.stringify({ root_id: rootId, parent_path: parentPath, name }),
+    }),
+
+  renameFile: (rootId: string, path: string, newName: string) =>
+    request<FileEntryInfo>('/api/v1/files/rename', {
+      method: 'POST',
+      body: JSON.stringify({ root_id: rootId, path, new_name: newName }),
+    }),
+
+  moveFile: (rootId: string, path: string, targetDir: string) =>
+    request<FileEntryInfo>('/api/v1/files/move', {
+      method: 'POST',
+      body: JSON.stringify({ root_id: rootId, path, target_dir: targetDir }),
+    }),
+
+  deleteFileEntry: (rootId: string, path: string) =>
+    request<void>('/api/v1/files/entry', {
+      method: 'DELETE',
+      body: JSON.stringify({ root_id: rootId, path, confirm: true }),
+    }),
+
+  imageUrl: (serverId: string, externalId: string, kind: 'poster' | 'backdrop' = 'poster') =>
+    `/api/v1/media/${encodeURIComponent(serverId)}/${encodeURIComponent(externalId)}/image?kind=${kind}`,
+
+  startPlayback: (payload: {
+    server_id: string;
+    external_item_id: string;
+    media_source_id?: string;
+    audio_stream_index?: number;
+    subtitle_stream_index?: number;
+    force_method?: PlaybackMethod;
+    max_height?: number;
+    max_bitrate_kbps?: number;
+    burn_in_subtitle?: boolean;
+    start_position_secs?: number;
+    capabilities: PlaybackCapabilities;
+  }) =>
+    request<PlaybackSession>('/api/v1/playback/sessions', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  reportProgress: (sessionId: string, position_secs: number, is_paused: boolean) =>
+    request<{ ok: boolean }>(`/api/v1/playback/sessions/${sessionId}/progress`, {
+      method: 'POST',
+      body: JSON.stringify({ position_secs, is_paused }),
+    }),
+
+  stopPlayback: (sessionId: string, positionSecs?: number) => {
+    const qs = positionSecs != null ? `?position_secs=${positionSecs.toFixed(2)}` : '';
+    return fetch(`/api/v1/playback/sessions/${sessionId}${qs}`, {
+      method: 'DELETE',
+      keepalive: true,
+    }).then(() => undefined);
+  },
+
+  listHistory: () => request<PlaybackHistoryItem[]>('/api/v1/playback/history'),
+  listTranscodes: () => request<TranscodeJob[]>('/api/v1/transcodes'),
+  cancelTranscode: (jobId: string) =>
+    request<TranscodeJob>(`/api/v1/transcodes/${jobId}/cancel`, { method: 'POST' }),
+
+  getHardware: () => request<HardwareReport>('/api/v1/hardware'),
+  refreshHardware: () => request<HardwareReport>('/api/v1/hardware/refresh', { method: 'POST' }),
+
+  getSettings: () => request<AppSettings>('/api/v1/settings'),
+  saveSettings: (settings: AppSettings) =>
+    request<AppSettings>('/api/v1/settings', {
+      method: 'PUT',
+      body: JSON.stringify(settings),
+    }),
+
+  getFframesStatus: () => request<FframesStatus>('/api/v1/extensions/fframes'),
+  renderFframesClip: (payload: {
+    preset: 'cinema-intro' | 'av-sync';
+    title: string;
+    subtitle?: string;
+    draft?: boolean;
+  }) =>
+    request<FframesClipInfo>('/api/v1/extensions/fframes/render', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  deleteFframesClip: (filename: string) =>
+    request<void>(`/api/v1/extensions/fframes/clips/${encodeURIComponent(filename)}`, {
+      method: 'DELETE',
+    }),
+};

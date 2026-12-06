@@ -1,0 +1,205 @@
+openapi: 3.1.0
+info:
+  title: SmartMediaPlayer API
+  version: 0.1.0
+  description: Unified self-hosted web media player API for Emby, Jellyfin, and Plex servers plus jailed local media file management (ADR-0002).
+servers:
+  - url: /api/v1
+paths:
+  /health:
+    get:
+      summary: Application health check
+      responses:
+        '200':
+          description: Service health status
+  /servers:
+    get:
+      summary: List configured media servers
+      responses:
+        '200':
+          description: List of media servers (credentials redacted)
+    post:
+      summary: Add and validate a media server (Emby, Jellyfin, or Plex)
+      responses:
+        '201':
+          description: Media server created
+  /servers/test:
+    post:
+      summary: Test connectivity and credentials for a media server without saving
+      responses:
+        '200':
+          description: Connection test result
+  /servers/plex/pin:
+    post:
+      summary: Create a Plex OAuth PIN for browser login
+      responses:
+        '200':
+          description: Plex PIN details and auth URL
+  /servers/plex/pin/{pin_id}:
+    get:
+      summary: Poll Plex PIN status
+      responses:
+        '200':
+          description: PIN resolution status
+  /servers/{server_id}:
+    delete:
+      summary: Remove a configured media server
+      responses:
+        '204':
+          description: Server deleted
+  /libraries:
+    get:
+      summary: List libraries across all or a specific media server
+      responses:
+        '200':
+          description: List of unified libraries
+  /libraries/refresh:
+    post:
+      summary: Trigger library rescan on a media server
+      responses:
+        '200':
+          description: Refresh requested
+  /media:
+    get:
+      summary: Browse (recursive or folder_mode) or search media items in a library
+      responses:
+        '200':
+          description: Paginated media item list
+  /media/{server_id}/{external_id}:
+    get:
+      summary: Get detailed media item metadata, sources, and streams
+      responses:
+        '200':
+          description: Detailed media item
+    patch:
+      summary: Update upstream media item metadata (title, overview, year, genres)
+      responses:
+        '200':
+          description: Updated media item
+    delete:
+      summary: Delete media item via authorized upstream media server API
+      responses:
+        '204':
+          description: Item deleted
+  /files/roots:
+    get:
+      summary: List configured jailed local media root directories
+      responses:
+        '200':
+          description: Media root info list
+  /files/list:
+    get:
+      summary: List folders and files inside a jailed media directory
+      responses:
+        '200':
+          description: Directory listing
+  /files/mkdir:
+    post:
+      summary: Create a new folder inside a jailed media directory
+      responses:
+        '201':
+          description: Folder created
+  /files/rename:
+    post:
+      summary: Rename a file or folder inside a jailed media directory
+      responses:
+        '200':
+          description: Entry renamed
+  /files/move:
+    post:
+      summary: Move a file or folder to another folder inside the same jailed media root
+      responses:
+        '200':
+          description: Entry moved
+  /files/entry:
+    delete:
+      summary: Permanently delete a file or folder inside a jailed media root (requires confirm=true)
+      responses:
+        '204':
+          description: Entry permanently deleted
+  /files/stream:
+    get:
+      summary: Stream a local media or subtitle file with HTTP 206 byte-range support
+      responses:
+        '200':
+          description: Full file stream
+        '206':
+          description: Partial byte-range stream
+  /media/{server_id}/{external_id}/image:
+    get:
+      summary: Proxy media poster or backdrop image without exposing server credentials
+      responses:
+        '200':
+          description: Image bytes
+  /playback/sessions:
+    post:
+      summary: Prepare a playback session and run the playback decision engine
+      responses:
+        '201':
+          description: Playback session with decision and playback URL
+  /playback/sessions/{session_id}:
+    get:
+      summary: Get current playback session status
+      responses:
+        '200':
+          description: Session details
+    delete:
+      summary: Stop playback session, report stopped to upstream server, and cancel transcode job
+      responses:
+        '204':
+          description: Session stopped
+  /playback/sessions/{session_id}/progress:
+    post:
+      summary: Report playback progress (position, paused state) to upstream server
+      responses:
+        '200':
+          description: Progress acknowledged
+  /playback/sessions/{session_id}/stream:
+    get:
+      summary: Credential-free Direct Play byte-range stream proxy
+      responses:
+        '200':
+          description: Media stream
+        '206':
+          description: Partial media stream
+  /playback/sessions/{session_id}/hls/{*file}:
+    get:
+      summary: Proxy HLS manifest and segments from the internal transcoder
+      responses:
+        '200':
+          description: HLS playlist or segment
+  /playback/sessions/{session_id}/subtitles/{stream_index}.vtt:
+    get:
+      summary: Serve normalized WebVTT subtitle track for a playback session
+      responses:
+        '200':
+          description: WebVTT subtitle content
+  /transcodes:
+    get:
+      summary: List active and recent transcode jobs
+      responses:
+        '200':
+          description: Transcode job list
+  /transcodes/{job_id}/cancel:
+    post:
+      summary: Cancel a transcode job
+      responses:
+        '200':
+          description: Cancellation result
+  /hardware:
+    get:
+      summary: Inspect detected server hardware acceleration and FFmpeg capabilities
+      responses:
+        '200':
+          description: Hardware capability report
+  /settings:
+    get:
+      summary: Retrieve application playback and transcoding settings
+      responses:
+        '200':
+          description: Settings object
+    put:
+      summary: Update application settings
+      responses:
+        '200':
+          description: Updated settings

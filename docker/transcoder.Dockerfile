@@ -1,0 +1,52 @@
+# Stage 1: Build Rust smart-media-transcoder
+FROM debian:bookworm-slim AS rust-builder
+ARG APT_MIRROR=mirrors.aliyun.com
+ARG RUSTUP_DIST_SERVER=https://rsproxy.cn
+ARG RUSTUP_UPDATE_ROOT=https://rsproxy.cn/rustup
+WORKDIR /src
+ENV CARGO_BUILD_JOBS=2 \
+    RUSTUP_DIST_SERVER=${RUSTUP_DIST_SERVER} \
+    RUSTUP_UPDATE_ROOT=${RUSTUP_UPDATE_ROOT} \
+    PATH="/root/.cargo/bin:${PATH}"
+RUN sed -i "s|deb.debian.org|${APT_MIRROR}|g" /etc/apt/sources.list.d/debian.sources 2>/dev/null || true \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends build-essential pkg-config ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && curl --proto '=https' --tlsv1.2 -sSf https://rsproxy.cn/rustup-init.sh | sh -s -- -y --profile minimal --default-toolchain 1.90.0
+COPY Cargo.toml Cargo.lock* ./
+COPY crates ./crates
+RUN cargo build --release --bin smp-transcoder
+
+# Stage 2: Runtime with FFmpeg + open-source Intel/AMD VAAPI drivers
+FROM debian:bookworm-slim AS runtime
+ARG APT_MIRROR=mirrors.aliyun.com
+RUN sed -i "s|deb.debian.org|${APT_MIRROR}|g" /etc/apt/sources.list.d/debian.sources 2>/dev/null || true \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends \
+      ca-certificates \
+      curl \
+      ffmpeg \
+      intel-media-va-driver \
+      mesa-va-drivers \
+      vainfo \
+      libva-drm2 \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd -g 10001 smp && useradd -u 10001 -g smp -m -s /usr/sbin/nologin smp \
+    && mkdir -p /app/cache/transcode /app/logs \
+    && chown -R smp:smp /app
+
+WORKDIR /app
+COPY --from=rust-builder /src/target/release/smp-transcoder /usr/local/bin/smp-transcoder
+
+USER smp
+EXPOSE 8081
+
+ENV SMP_TRANSCODER_BIND=0.0.0.0:8081 \
+    SMP_TRANSCODE_DIR=/app/cache/transcode \
+    LIBVA_DRIVER_NAME=iHD \
+    RUST_LOG=info
+
+HEALTHCHECK --interval=15s --timeout=5s --start-period=15s --retries=3 \
+    CMD curl -fsS http://127.0.0.1:8081/internal/health || exit 1
+
+ENTRYPOINT ["/usr/local/bin/smp-transcoder"]

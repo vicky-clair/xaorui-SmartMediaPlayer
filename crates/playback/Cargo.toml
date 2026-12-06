@@ -1,0 +1,12 @@
+[package]
+name = "smp-playback"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+smp-core.workspace = true
+
+[dev-dependencies]
+chrono.workspace = true

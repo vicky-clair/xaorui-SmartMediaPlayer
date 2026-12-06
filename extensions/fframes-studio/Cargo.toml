@@ -1,0 +1,11 @@
+[workspace]
+
+[package]
+name = "fframes-studio"
+version = "0.1.0"
+edition = "2021"
+description = "Optional fframes cinema intro and A/V + subtitle sync calibration generator for SmartMediaPlayer (isolated per AGENTS.md Section 15)."
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+fframes = { version = "1.4.3-rc.4", features = ["cli", "h264", "libav-agree-gpl"] }

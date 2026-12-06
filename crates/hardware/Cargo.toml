@@ -1,0 +1,12 @@
+[package]
+name = "smp-hardware"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+chrono.workspace = true
+serde.workspace = true
+smp-core.workspace = true
+tokio.workspace = true
+tracing.workspace = true

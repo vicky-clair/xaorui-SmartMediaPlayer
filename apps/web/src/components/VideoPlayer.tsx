@@ -1,0 +1,1557 @@
+/**
+ * 影院级自适应视频播放器组件（支持 Native <video> 直通与 Shaka Player MSE/HLS）。
+ * 内置影院模式(T)、网页全屏(W)、系统全屏(F)、画中画、WebVTT 字幕偏移/字号调节、
+ * 画面比例、单集循环(L)、镜像翻转、画质微调、单帧 PNG 截图与播放诊断 HUD。
+ */
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import shaka from 'shaka-player';
+import {
+  Activity,
+  AlertCircle,
+  ArrowLeft,
+  AudioLines,
+  Camera,
+  Captions,
+  FastForward,
+  FlipHorizontal2,
+  Gauge,
+  Loader2,
+  Maximize,
+  Minimize,
+  Monitor,
+  Pause,
+  PictureInPicture2,
+  Play,
+  RectangleHorizontal,
+  Repeat,
+  Rewind,
+  RotateCcw,
+  Settings2,
+  SlidersHorizontal,
+  Volume2,
+  VolumeX,
+} from 'lucide-react';
+import type {
+  MediaItem,
+  PlaybackCapabilities,
+  PlaybackMethod,
+  PlaybackSession,
+} from '../types';
+import { api } from '../lib/api';
+import type { Messages } from '../lib/i18n';
+import { activeCuesAt, formatTime, parseWebVtt, type VttCue } from '../lib/vtt';
+
+interface VideoPlayerProps {
+  item: MediaItem;
+  initialSession: PlaybackSession;
+  capabilities: PlaybackCapabilities;
+  defaultSubtitleFontSize: number;
+  t: Messages;
+  onClose: () => void;
+}
+
+type PopoverKind = 'none' | 'subtitles' | 'audio' | 'quality' | 'speed' | 'settings';
+type DisplayMode = 'web_fullscreen' | 'theater';
+type VideoFitMode = 'contain' | 'cover' | 'fill';
+
+const SPEEDS = [0.5, 0.75, 1, 1.25, 1.5, 2];
+
+export const VideoPlayer: React.FC<VideoPlayerProps> = ({
+  item,
+  initialSession,
+  capabilities,
+  defaultSubtitleFontSize,
+  t,
+  onClose,
+}) => {
+  const stageRef = useRef<HTMLDivElement>(null);
+  const videoRef = useRef<HTMLVideoElement>(null);
+  const shakaRef = useRef<shaka.Player | null>(null);
+  const hideTimerRef = useRef<number | null>(null);
+  const osdTimerRef = useRef<number | null>(null);
+
+  const [session, setSession] = useState<PlaybackSession>(initialSession);
+  const [switchingStream, setSwitchingStream] = useState(false);
+  const [buffering, setBuffering] = useState(true);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  const [playing, setPlaying] = useState(false);
+  const [currentTime, setCurrentTime] = useState(initialSession.start_position_secs || 0);
+  const [duration, setDuration] = useState(
+    initialSession.duration_secs || item.runtime_secs || 0,
+  );
+  const [bufferedEnd, setBufferedEnd] = useState(0);
+  const [volume, setVolume] = useState(1);
+  const [muted, setMuted] = useState(false);
+  const [speed, setSpeed] = useState(1);
+
+  // Display modes: Web Fullscreen (default), Theater Mode, Native OS Fullscreen
+  const [displayMode, setDisplayMode] = useState<DisplayMode>('web_fullscreen');
+  const [isNativeFullscreen, setIsNativeFullscreen] = useState(false);
+
+  // Mainstream playback settings
+  const [fitMode, setFitMode] = useState<VideoFitMode>('contain');
+  const [loop, setLoop] = useState(false);
+  const [mirror, setMirror] = useState(false);
+  const [brightness, setBrightness] = useState(100);
+  const [contrast, setContrast] = useState(100);
+  const [saturation, setSaturation] = useState(100);
+
+  const [controlsVisible, setControlsVisible] = useState(true);
+  const [popover, setPopover] = useState<PopoverKind>('none');
+  const [showStats, setShowStats] = useState(false);
+  const [selectedQuality, setSelectedQuality] = useState('auto');
+  const [osdText, setOsdText] = useState<string | null>(null);
+
+  // Subtitle state
+  const [selectedSubIdx, setSelectedSubIdx] = useState<number | null>(() => {
+    if (initialSession.decision.selected_subtitle_stream_index != null) {
+      return initialSession.decision.selected_subtitle_stream_index;
+    }
+    const defText = initialSession.subtitles.find((s) => s.is_default && s.is_text_based);
+    return defText ? defText.stream_index : null;
+  });
+  const [cues, setCues] = useState<VttCue[]>([]);
+  const [subLoading, setSubLoading] = useState(false);
+  const [subOffset, setSubOffset] = useState(0);
+  const [subFontSize, setSubFontSize] = useState(defaultSubtitleFontSize || 22);
+  const [hoverTime, setHoverTime] = useState<{ pct: number; secs: number } | null>(null);
+
+  const qualityOptions: {
+    id: string;
+    label: string;
+    forceMethod?: PlaybackMethod;
+    maxHeight?: number;
+    maxBitrateKbps?: number;
+  }[] = useMemo(
+    () => [
+      { id: 'auto', label: t.player.qAuto },
+      { id: 'remux', label: t.player.qRemux, forceMethod: 'remux' },
+      { id: '1080p', label: '1080p · 8 Mbps', forceMethod: 'transcode', maxHeight: 1080, maxBitrateKbps: 8000 },
+      { id: '720p', label: '720p · 4 Mbps', forceMethod: 'transcode', maxHeight: 720, maxBitrateKbps: 4000 },
+      { id: '480p', label: '480p · 1.5 Mbps', forceMethod: 'transcode', maxHeight: 480, maxBitrateKbps: 1500 },
+    ],
+    [t.player.qAuto, t.player.qRemux],
+  );
+
+  const showOsd = useCallback((msg: string) => {
+    setOsdText(msg);
+    if (osdTimerRef.current) window.clearTimeout(osdTimerRef.current);
+    osdTimerRef.current = window.setTimeout(() => setOsdText(null), 1400);
+  }, []);
+
+  // Track active session id in ref for unmount teardown
+  const sessionRef = useRef(session);
+  sessionRef.current = session;
+  const currentTimeRef = useRef(currentTime);
+  currentTimeRef.current = currentTime;
+
+  const streamBaseOffset =
+    session.stream_type === 'hls' ? session.start_position_secs || 0 : 0;
+
+  const effectiveTime =
+    session.stream_type === 'hls' ? streamBaseOffset + currentTime : currentTime;
+
+  const activeSubLines = useMemo(() => {
+    if (selectedSubIdx == null || session.decision.subtitle_mode === 'burn_in') return [];
+    return activeCuesAt(cues, effectiveTime, subOffset);
+  }, [cues, effectiveTime, subOffset, selectedSubIdx, session.decision.subtitle_mode]);
+
+  const wakeControls = useCallback(() => {
+    setControlsVisible(true);
+    if (hideTimerRef.current) window.clearTimeout(hideTimerRef.current);
+    hideTimerRef.current = window.setTimeout(() => {
+      if (videoRef.current && !videoRef.current.paused) {
+        setControlsVisible(false);
+        setPopover('none');
+      }
+    }, 3200);
+  }, []);
+
+  // Load media into Native <video> or Shaka Player whenever session changes
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video) return;
+
+    let cancelled = false;
+    setErrorMsg(null);
+    setBuffering(true);
+
+    const teardownPlayer = async () => {
+      if (shakaRef.current) {
+        try {
+          await shakaRef.current.destroy();
+        } catch {
+          // ignore
+        }
+        shakaRef.current = null;
+      }
+      video.removeAttribute('src');
+      video.load();
+    };
+
+    const attach = async () => {
+      await teardownPlayer();
+      if (cancelled) return;
+
+      if (session.stream_type === 'native') {
+        video.src = session.playback_url;
+        video.load();
+        if (session.start_position_secs > 1) {
+          const seekOnReady = () => {
+            video.currentTime = session.start_position_secs;
+            video.removeEventListener('loadedmetadata', seekOnReady);
+          };
+          video.addEventListener('loadedmetadata', seekOnReady);
+        }
+        try {
+          await video.play();
+        } catch {
+          // Autoplay may be blocked until user interaction
+        }
+      } else {
+        shaka.polyfill.installAll();
+        if (shaka.Player.isBrowserSupported()) {
+          const player = new shaka.Player();
+          await player.attach(video);
+          if (cancelled) {
+            await player.destroy();
+            return;
+          }
+          shakaRef.current = player;
+
+          player.configure({
+            streaming: {
+              bufferingGoal: 24,
+              rebufferingGoal: 2,
+              retryParameters: {
+                maxAttempts: 6,
+                baseDelay: 500,
+                backoffFactor: 1.5,
+              },
+            },
+          });
+
+          player.addEventListener('error', (evt: Event) => {
+            const detail = (evt as CustomEvent).detail;
+            if (!cancelled) {
+              setErrorMsg(t.player.shakaError(String(detail?.code ?? 'unknown')));
+            }
+          });
+
+          try {
+            await player.load(session.playback_url);
+            if (!cancelled) {
+              await video.play().catch(() => {});
+            }
+          } catch (err) {
+            if (!cancelled) {
+              setErrorMsg(
+                t.player.hlsLoadError(err instanceof Error ? err.message : String(err)),
+              );
+            }
+          }
+        } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
+          video.src = session.playback_url;
+          await video.play().catch(() => {});
+        } else {
+          setErrorMsg(t.player.noMseError);
+        }
+      }
+    };
+
+    attach();
+
+    return () => {
+      cancelled = true;
+      void teardownPlayer();
+    };
+  }, [
+    session.session_id,
+    session.playback_url,
+    session.stream_type,
+    session.start_position_secs,
+    t.player,
+  ]);
+
+  // Load sidecar WebVTT whenever selectedSubIdx or session changes
+  useEffect(() => {
+    if (selectedSubIdx == null || session.decision.subtitle_mode === 'burn_in') {
+      setCues([]);
+      return;
+    }
+    const track = session.subtitles.find((s) => s.stream_index === selectedSubIdx);
+    if (!track || !track.url) {
+      setCues([]);
+      return;
+    }
+    let cancelled = false;
+    setSubLoading(true);
+    fetch(track.url)
+      .then((res) => {
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        return res.text();
+      })
+      .then((vttText) => {
+        if (!cancelled) setCues(parseWebVtt(vttText));
+      })
+      .catch(() => {
+        if (!cancelled) setCues([]);
+      })
+      .finally(() => {
+        if (!cancelled) setSubLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedSubIdx, session.session_id, session.subtitles, session.decision.subtitle_mode]);
+
+  // Periodic progress reporting (every 10s; skipped for local/studio clips)
+  useEffect(() => {
+    const id = window.setInterval(() => {
+      const video = videoRef.current;
+      if (!video || sessionRef.current.server_id === 'fframes-studio') return;
+      const pos =
+        sessionRef.current.stream_type === 'hls'
+          ? (sessionRef.current.start_position_secs || 0) + video.currentTime
+          : video.currentTime;
+      api.reportProgress(sessionRef.current.session_id, pos, video.paused).catch(() => {});
+    }, 10_000);
+    return () => window.clearInterval(id);
+  }, []);
+
+  // Cleanup session on unmount or page unload
+  useEffect(() => {
+    const cleanup = () => {
+      const s = sessionRef.current;
+      if (s.server_id === 'fframes-studio') return;
+      const pos =
+        s.stream_type === 'hls'
+          ? (s.start_position_secs || 0) + currentTimeRef.current
+          : currentTimeRef.current;
+      void api.stopPlayback(s.session_id, pos);
+    };
+    window.addEventListener('beforeunload', cleanup);
+    return () => {
+      window.removeEventListener('beforeunload', cleanup);
+      cleanup();
+    };
+  }, []);
+
+  const restartSession = useCallback(
+    async (opts: {
+      audioStreamIndex?: number;
+      subtitleStreamIndex?: number | null;
+      burnInSubtitle?: boolean;
+      forceMethod?: PlaybackMethod;
+      maxHeight?: number;
+      maxBitrateKbps?: number;
+    }) => {
+      if (session.server_id === 'fframes-studio') return;
+      setSwitchingStream(true);
+      setErrorMsg(null);
+      const resumePos = effectiveTime;
+      const prevSessionId = session.session_id;
+      try {
+        const nextSession = await api.startPlayback({
+          server_id: item.server_id,
+          external_item_id: item.external_id,
+          media_source_id: session.media_source_id,
+          audio_stream_index:
+            opts.audioStreamIndex ?? session.decision.selected_audio_stream_index ?? undefined,
+          subtitle_stream_index:
+            opts.subtitleStreamIndex === null
+              ? undefined
+              : (opts.subtitleStreamIndex ?? selectedSubIdx ?? undefined),
+          burn_in_subtitle: opts.burnInSubtitle ?? false,
+          force_method: opts.forceMethod,
+          max_height: opts.maxHeight,
+          max_bitrate_kbps: opts.maxBitrateKbps,
+          start_position_secs: resumePos,
+          capabilities,
+        });
+        void api.stopPlayback(prevSessionId, resumePos);
+        setSession(nextSession);
+        setCurrentTime(nextSession.stream_type === 'hls' ? 0 : resumePos);
+      } catch (err) {
+        setErrorMsg(err instanceof Error ? err.message : t.player.switchError);
+      } finally {
+        setSwitchingStream(false);
+      }
+    },
+    [
+      capabilities,
+      effectiveTime,
+      item.external_id,
+      item.server_id,
+      selectedSubIdx,
+      session,
+      t.player.switchError,
+    ],
+  );
+
+  const togglePlay = useCallback(() => {
+    const v = videoRef.current;
+    if (!v) return;
+    if (v.paused) {
+      void v.play();
+    } else {
+      v.pause();
+    }
+    wakeControls();
+  }, [wakeControls]);
+
+  const seekRelative = useCallback(
+    (delta: number) => {
+      const v = videoRef.current;
+      if (!v) return;
+      const target = Math.max(0, Math.min(v.duration || duration, v.currentTime + delta));
+      v.currentTime = target;
+      showOsd(`${delta > 0 ? '+' : ''}${delta}s`);
+      wakeControls();
+    },
+    [duration, showOsd, wakeControls],
+  );
+
+  const toggleNativeFullscreen = useCallback(() => {
+    const el = stageRef.current;
+    if (!el) return;
+    if (!document.fullscreenElement) {
+      el.requestFullscreen?.().catch(() => {});
+    } else {
+      document.exitFullscreen?.().catch(() => {});
+    }
+  }, []);
+
+  const toggleTheaterMode = useCallback(() => {
+    if (document.fullscreenElement) {
+      document.exitFullscreen?.().catch(() => {});
+    }
+    setDisplayMode((prev) => {
+      const next = prev === 'theater' ? 'web_fullscreen' : 'theater';
+      showOsd(next === 'theater' ? t.player.theaterMode : t.player.webFullscreen);
+      return next;
+    });
+    wakeControls();
+  }, [showOsd, t.player.theaterMode, t.player.webFullscreen, wakeControls]);
+
+  const toggleWebFullscreen = useCallback(() => {
+    if (document.fullscreenElement) {
+      document.exitFullscreen?.().catch(() => {});
+    }
+    setDisplayMode((prev) => {
+      const next = prev === 'web_fullscreen' ? 'theater' : 'web_fullscreen';
+      showOsd(next === 'web_fullscreen' ? t.player.webFullscreen : t.player.theaterMode);
+      return next;
+    });
+    wakeControls();
+  }, [showOsd, t.player.theaterMode, t.player.webFullscreen, wakeControls]);
+
+  const togglePiP = useCallback(() => {
+    const v = videoRef.current;
+    if (!v) return;
+    if (document.pictureInPictureElement) {
+      document.exitPictureInPicture?.().catch(() => {});
+    } else if (v.requestPictureInPicture) {
+      v.requestPictureInPicture().catch(() => {});
+    }
+  }, []);
+
+  const captureSnapshot = useCallback(() => {
+    const v = videoRef.current;
+    if (!v || !v.videoWidth || !v.videoHeight) return;
+    try {
+      const canvas = document.createElement('canvas');
+      canvas.width = v.videoWidth;
+      canvas.height = v.videoHeight;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+      ctx.drawImage(v, 0, 0, canvas.width, canvas.height);
+      const url = canvas.toDataURL('image/png');
+      const a = document.createElement('a');
+      a.href = url;
+      const safeTitle = (item.title || 'snapshot').replace(/[^a-zA-Z0-9\u4e00-\u9fa5_-]+/g, '_');
+      a.download = `${safeTitle}_${Math.floor(effectiveTime)}s.png`;
+      a.click();
+      showOsd(t.player.snapshotSaved);
+    } catch {
+      // ignore tainted canvas errors
+    }
+  }, [effectiveTime, item.title, showOsd, t.player.snapshotSaved]);
+
+  useEffect(() => {
+    const onFsChange = () => setIsNativeFullscreen(Boolean(document.fullscreenElement));
+    document.addEventListener('fullscreenchange', onFsChange);
+    return () => document.removeEventListener('fullscreenchange', onFsChange);
+  }, []);
+
+  // Keyboard shortcuts
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
+      switch (e.key.toLowerCase()) {
+        case ' ':
+        case 'k':
+          e.preventDefault();
+          togglePlay();
+          break;
+        case 'arrowleft':
+          e.preventDefault();
+          seekRelative(-10);
+          break;
+        case 'arrowright':
+          e.preventDefault();
+          seekRelative(10);
+          break;
+        case 'arrowup':
+          e.preventDefault();
+          if (videoRef.current) {
+            const next = Math.min(1, Number((volume + 0.1).toFixed(2)));
+            videoRef.current.volume = next;
+            setVolume(next);
+            setMuted(false);
+            showOsd(`${Math.round(next * 100)}%`);
+          }
+          break;
+        case 'arrowdown':
+          e.preventDefault();
+          if (videoRef.current) {
+            const next = Math.max(0, Number((volume - 0.1).toFixed(2)));
+            videoRef.current.volume = next;
+            setVolume(next);
+            showOsd(`${Math.round(next * 100)}%`);
+          }
+          break;
+        case 'm':
+          if (videoRef.current) {
+            const nextMuted = !muted;
+            videoRef.current.muted = nextMuted;
+            setMuted(nextMuted);
+            showOsd(nextMuted ? 'Muted' : `${Math.round(volume * 100)}%`);
+          }
+          break;
+        case 'f':
+          toggleNativeFullscreen();
+          break;
+        case 't':
+          toggleTheaterMode();
+          break;
+        case 'w':
+          toggleWebFullscreen();
+          break;
+        case 'l':
+          setLoop((prev) => {
+            const next = !prev;
+            showOsd(`${t.player.loopPlay.split(' ')[0]}: ${next ? t.player.on : t.player.off}`);
+            return next;
+          });
+          break;
+        case 'i':
+          setShowStats((s) => !s);
+          break;
+        case 'c':
+          if (selectedSubIdx != null) {
+            setSelectedSubIdx(null);
+          } else if (session.subtitles.length > 0) {
+            const firstText = session.subtitles.find((s) => s.is_text_based);
+            if (firstText) setSelectedSubIdx(firstText.stream_index);
+          }
+          break;
+        case 'escape':
+          if (!document.fullscreenElement) {
+            if (popover !== 'none') {
+              setPopover('none');
+            } else {
+              onClose();
+            }
+          }
+          break;
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [
+    muted,
+    onClose,
+    popover,
+    seekRelative,
+    selectedSubIdx,
+    session.subtitles,
+    showOsd,
+    t.player.loopPlay,
+    t.player.off,
+    t.player.on,
+    toggleNativeFullscreen,
+    togglePlay,
+    toggleTheaterMode,
+    toggleWebFullscreen,
+    volume,
+  ]);
+
+  const handleSelectSubtitle = (streamIndex: number | null) => {
+    setPopover('none');
+    if (streamIndex === null) {
+      setSelectedSubIdx(null);
+      if (session.decision.subtitle_mode === 'burn_in') {
+        void restartSession({ subtitleStreamIndex: null, burnInSubtitle: false });
+      }
+      return;
+    }
+    const track = session.subtitles.find((s) => s.stream_index === streamIndex);
+    if (!track) return;
+    setSelectedSubIdx(streamIndex);
+    if (!track.is_text_based) {
+      void restartSession({ subtitleStreamIndex: streamIndex, burnInSubtitle: true });
+    } else if (session.decision.subtitle_mode === 'burn_in') {
+      void restartSession({ subtitleStreamIndex: streamIndex, burnInSubtitle: false });
+    }
+  };
+
+  const handleSelectQuality = (optId: string) => {
+    setSelectedQuality(optId);
+    setPopover('none');
+    const opt = qualityOptions.find((q) => q.id === optId);
+    if (!opt) return;
+    void restartSession({
+      forceMethod: opt.forceMethod,
+      maxHeight: opt.maxHeight,
+      maxBitrateKbps: opt.maxBitrateKbps,
+    });
+  };
+
+  const totalDuration = Math.max(duration, session.duration_secs || 0, 1);
+  const progressPct = Math.min(100, Math.max(0, (effectiveTime / totalDuration) * 100));
+  const bufferedPct = Math.min(
+    100,
+    Math.max(0, ((streamBaseOffset + bufferedEnd) / totalDuration) * 100),
+  );
+
+  const methodBadgeColor =
+    session.decision.method === 'direct_play'
+      ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30'
+      : session.decision.method === 'remux'
+        ? 'bg-sky-500/20 text-sky-300 border-sky-500/30'
+        : 'bg-amber-500/20 text-amber-300 border-amber-500/30';
+
+  const methodLabel =
+    session.decision.method === 'direct_play'
+      ? 'Direct Play'
+      : session.decision.method === 'remux'
+        ? 'Remux'
+        : `Transcode (${session.decision.acceleration.toUpperCase()})`;
+
+  const clientHwCodecs = capabilities.video_codecs
+    .filter((c) => c.supported && c.power_efficient)
+    .map((c) => c.codec.toUpperCase())
+    .join(', ');
+
+  const isTheater = displayMode === 'theater' && !isNativeFullscreen;
+  const videoObjectClass =
+    fitMode === 'cover'
+      ? 'object-cover'
+      : fitMode === 'fill'
+        ? 'object-fill'
+        : 'object-contain';
+
+  const hasCustomFilter = brightness !== 100 || contrast !== 100 || saturation !== 100;
+  const videoStyle: React.CSSProperties = {
+    filter: hasCustomFilter
+      ? `brightness(${brightness}%) contrast(${contrast}%) saturate(${saturation}%)`
+      : undefined,
+    transform: mirror ? 'scaleX(-1)' : undefined,
+  };
+
+  const resetPicture = () => {
+    setBrightness(100);
+    setContrast(100);
+    setSaturation(100);
+    setMirror(false);
+    setFitMode('contain');
+  };
+
+  return (
+    <div
+      className={
+        isTheater
+          ? 'fixed inset-0 z-50 overflow-y-auto bg-[#07090F]/95 backdrop-blur-md select-none'
+          : 'fixed inset-0 z-50 flex flex-col bg-black select-none'
+      }
+    >
+      {/* Wrapper for Theater Mode vs Full Viewport */}
+      <div
+        className={
+          isTheater
+            ? 'mx-auto flex w-full max-w-[1480px] flex-col gap-4 px-3 py-4 sm:px-6 sm:py-6'
+            : 'relative flex h-full w-full flex-col'
+        }
+      >
+        {/* Video Stage (target for native requestFullscreen) */}
+        <div
+          ref={stageRef}
+          onMouseMove={wakeControls}
+          onMouseLeave={() => playing && popover === 'none' && setControlsVisible(false)}
+          className={
+            isTheater
+              ? 'relative aspect-video max-h-[76vh] w-full overflow-hidden rounded-2xl border border-white/12 bg-black shadow-[0_24px_80px_rgba(0,0,0,0.75)]'
+              : 'relative flex h-full w-full flex-col bg-black'
+          }
+        >
+          {/* Video Surface */}
+          <video
+            ref={videoRef}
+            loop={loop}
+            style={videoStyle}
+            onClick={() => {
+              if (popover !== 'none') {
+                setPopover('none');
+              } else {
+                togglePlay();
+              }
+            }}
+            onDoubleClick={toggleNativeFullscreen}
+            onPlay={() => {
+              setPlaying(true);
+              setBuffering(false);
+            }}
+            onPause={() => setPlaying(false)}
+            onWaiting={() => setBuffering(true)}
+            onPlaying={() => setBuffering(false)}
+            onCanPlay={() => setBuffering(false)}
+            onLoadedMetadata={(e) => {
+              const d = e.currentTarget.duration;
+              if (Number.isFinite(d) && d > 0 && session.stream_type === 'native') {
+                setDuration(d);
+              }
+            }}
+            onTimeUpdate={(e) => {
+              const v = e.currentTarget;
+              setCurrentTime(v.currentTime);
+              if (v.buffered.length > 0) {
+                setBufferedEnd(v.buffered.end(v.buffered.length - 1));
+              }
+            }}
+            onError={() => {
+              if (session.stream_type === 'native') {
+                setErrorMsg(t.player.nativeError);
+              }
+            }}
+            playsInline
+            className={`h-full w-full ${videoObjectClass} cursor-pointer transition-transform duration-200`}
+          />
+
+          {/* Center OSD Toast Feedback */}
+          {osdText && (
+            <div className="pointer-events-none absolute left-1/2 top-1/2 z-30 -translate-x-1/2 -translate-y-1/2 rounded-xl border border-white/15 bg-black/75 px-4 py-2 text-sm font-medium text-white shadow-xl backdrop-blur-md">
+              {osdText}
+            </div>
+          )}
+
+          {/* Custom Precision WebVTT Subtitle Overlay */}
+          {activeSubLines.length > 0 && (
+            <div
+              className={`pointer-events-none absolute inset-x-4 sm:inset-x-8 flex flex-col items-center text-center transition-all duration-200 ${
+                controlsVisible ? 'bottom-24 sm:bottom-28' : 'bottom-8 sm:bottom-10'
+              }`}
+            >
+              <div
+                style={{ fontSize: `${subFontSize}px`, lineHeight: 1.42 }}
+                className="cinema-subtitle max-w-4xl rounded-lg bg-black/55 px-4 py-1.5 font-medium text-white backdrop-blur-[2px]"
+              >
+                {activeSubLines.map((line, i) => (
+                  <div key={i} className="whitespace-pre-line">
+                    {line}
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* Buffering / Switching Spinner */}
+          {(buffering || switchingStream) && !errorMsg && (
+            <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
+              <div className="flex items-center gap-3 rounded-2xl bg-black/65 px-5 py-3 backdrop-blur-md border border-white/10">
+                <Loader2 className="h-5 w-5 animate-spin text-sky-400" />
+                <span className="whitespace-nowrap text-sm text-slate-200">
+                  {switchingStream ? t.player.switchingStream : t.player.buffering}
+                </span>
+              </div>
+            </div>
+          )}
+
+          {/* Error Overlay */}
+          {errorMsg && (
+            <div className="absolute inset-0 z-30 flex items-center justify-center bg-black/75 p-4 sm:p-6">
+              <div className="max-w-md rounded-2xl border border-red-500/30 bg-[#12151E] p-6 text-center shadow-2xl">
+                <AlertCircle className="mx-auto mb-3 h-10 w-10 text-red-400" />
+                <p className="mb-4 text-sm text-slate-200">{errorMsg}</p>
+                <div className="flex flex-wrap justify-center gap-3">
+                  {session.server_id !== 'fframes-studio' && (
+                    <button
+                      onClick={() => handleSelectQuality('1080p')}
+                      className="whitespace-nowrap rounded-lg bg-sky-500 px-4 py-2 text-sm font-medium text-slate-950 hover:bg-sky-400 transition"
+                    >
+                      {t.player.retryTranscode}
+                    </button>
+                  )}
+                  <button
+                    onClick={onClose}
+                    className="whitespace-nowrap rounded-lg bg-white/10 px-4 py-2 text-sm text-slate-200 hover:bg-white/20 transition"
+                  >
+                    {t.player.back}
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* Playback Stats HUD */}
+          {showStats && (
+            <div className="absolute right-4 sm:right-6 top-16 sm:top-20 z-30 w-72 sm:w-80 max-w-[calc(100vw-2rem)] rounded-xl border border-white/15 bg-[#0B0E16]/90 p-4 text-xs text-slate-300 shadow-2xl backdrop-blur-md">
+              <div className="mb-2 flex items-center justify-between gap-2 border-b border-white/10 pb-2">
+                <span className="font-semibold text-white">{t.player.statsTitle}</span>
+                <span
+                  className={`whitespace-nowrap rounded-md border px-2 py-0.5 text-[11px] font-medium ${methodBadgeColor}`}
+                >
+                  {methodLabel}
+                </span>
+              </div>
+              <dl className="space-y-1.5">
+                <div className="flex justify-between gap-2">
+                  <dt className="text-slate-400">{t.player.deliveryMethod}</dt>
+                  <dd className="font-mono text-slate-100">
+                    {session.stream_type === 'native' ? 'Native <video>' : 'Shaka HLS (MSE)'}
+                  </dd>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <dt className="text-slate-400">{t.player.decisionReason}</dt>
+                  <dd className="font-mono text-right text-sky-300">{session.decision.reason}</dd>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <dt className="text-slate-400">{t.player.serverHwAccel}</dt>
+                  <dd className="font-mono text-slate-100">{session.decision.acceleration}</dd>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <dt className="text-slate-400">{t.player.browserHwDecode}</dt>
+                  <dd className="font-mono text-emerald-300">{clientHwCodecs || 'Software'}</dd>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <dt className="text-slate-400">{t.player.subtitleMode}</dt>
+                  <dd className="font-mono text-slate-100">
+                    {session.decision.subtitle_mode}{' '}
+                    {subOffset !== 0 ? `(${subOffset > 0 ? '+' : ''}${subOffset}s)` : ''}
+                  </dd>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <dt className="text-slate-400">Session ID</dt>
+                  <dd className="font-mono text-[10px] text-slate-400">
+                    {session.session_id.slice(0, 8)}
+                  </dd>
+                </div>
+              </dl>
+              <p className="mt-2.5 border-t border-white/10 pt-2 text-[11px] leading-relaxed text-slate-400">
+                {session.decision.explanation}
+              </p>
+            </div>
+          )}
+
+          {/* Top Gradient Header */}
+          <div
+            className={`absolute inset-x-0 top-0 z-20 flex items-center justify-between gap-3 bg-gradient-to-b from-black/85 via-black/45 to-transparent px-4 py-3 sm:px-6 sm:py-4 transition-opacity duration-300 ${
+              controlsVisible ? 'opacity-100' : 'pointer-events-none opacity-0'
+            }`}
+          >
+            <div className="flex items-center gap-3 sm:gap-4 min-w-0">
+              <button
+                onClick={onClose}
+                className="flex h-9 w-9 sm:h-10 sm:w-10 shrink-0 items-center justify-center rounded-full bg-white/10 text-white hover:bg-white/20 transition backdrop-blur-sm"
+                title={`${t.player.back} (Esc)`}
+              >
+                <ArrowLeft className="h-5 w-5" />
+              </button>
+              <div className="min-w-0">
+                <h1 className="truncate text-sm sm:text-base font-semibold text-white">
+                  {item.series_name ? `${item.series_name} · ${item.title}` : item.title}
+                </h1>
+                <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-xs text-slate-300">
+                  <span
+                    className={`whitespace-nowrap rounded border px-1.5 py-0.5 text-[10px] sm:text-[11px] font-medium ${methodBadgeColor}`}
+                  >
+                    {methodLabel}
+                  </span>
+                  {session.stream_type === 'hls' && (
+                    <span className="whitespace-nowrap text-[11px] text-slate-400">Shaka MSE</span>
+                  )}
+                  {loop && (
+                    <span className="whitespace-nowrap rounded bg-white/15 px-1.5 py-0.5 text-[10px] text-white">
+                      Loop
+                    </span>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                onClick={captureSnapshot}
+                className="hidden sm:flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg bg-white/10 px-2.5 py-1.5 text-xs font-medium text-slate-200 hover:bg-white/20 transition"
+                title={t.player.snapshot}
+              >
+                <Camera className="h-3.5 w-3.5 shrink-0" />
+              </button>
+              <button
+                onClick={() => setShowStats((s) => !s)}
+                className={`flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 sm:px-3 py-1.5 text-xs font-medium transition ${
+                  showStats
+                    ? 'bg-sky-500/25 text-sky-300 border border-sky-500/40'
+                    : 'bg-white/10 text-slate-200 hover:bg-white/20'
+                }`}
+                title={`${t.player.statsButton} (I)`}
+              >
+                <Activity className="h-3.5 w-3.5 shrink-0" />
+                <span className="hidden sm:inline">{t.player.statsButton}</span>
+              </button>
+            </div>
+          </div>
+
+          {/* Bottom Controls Bar */}
+          <div
+            className={`absolute inset-x-0 bottom-0 z-20 bg-gradient-to-t from-black/92 via-black/60 to-transparent px-3 pb-3 pt-12 sm:px-6 sm:pb-5 sm:pt-14 transition-opacity duration-300 ${
+              controlsVisible ? 'opacity-100' : 'pointer-events-none opacity-0'
+            }`}
+          >
+            {/* Seek Bar */}
+            <div
+              className="group relative mb-2.5 sm:mb-3 flex h-5 cursor-pointer items-center"
+              onMouseMove={(e) => {
+                const rect = e.currentTarget.getBoundingClientRect();
+                const pct = Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width));
+                setHoverTime({ pct: pct * 100, secs: pct * totalDuration });
+              }}
+              onMouseLeave={() => setHoverTime(null)}
+              onClick={(e) => {
+                const rect = e.currentTarget.getBoundingClientRect();
+                const pct = Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width));
+                const targetSecs = pct * totalDuration;
+                if (session.stream_type === 'native' && videoRef.current) {
+                  videoRef.current.currentTime = targetSecs;
+                } else if (videoRef.current) {
+                  const localTarget = targetSecs - streamBaseOffset;
+                  if (localTarget >= 0 && localTarget <= (videoRef.current.duration || 0)) {
+                    videoRef.current.currentTime = localTarget;
+                  } else if (session.server_id !== 'fframes-studio') {
+                    void api
+                      .startPlayback({
+                        server_id: item.server_id,
+                        external_item_id: item.external_id,
+                        media_source_id: session.media_source_id,
+                        audio_stream_index:
+                          session.decision.selected_audio_stream_index ?? undefined,
+                        subtitle_stream_index: selectedSubIdx ?? undefined,
+                        burn_in_subtitle: session.decision.subtitle_mode === 'burn_in',
+                        start_position_secs: targetSecs,
+                        capabilities,
+                      })
+                      .then((next) => {
+                        void api.stopPlayback(session.session_id, effectiveTime);
+                        setSession(next);
+                        setCurrentTime(0);
+                      });
+                  }
+                }
+              }}
+            >
+              {hoverTime && (
+                <div
+                  style={{ left: `${hoverTime.pct}%` }}
+                  className="pointer-events-none absolute -top-8 -translate-x-1/2 rounded bg-black/85 px-2 py-0.5 font-mono text-xs text-white shadow"
+                >
+                  {formatTime(hoverTime.secs)}
+                </div>
+              )}
+              <div className="h-1.5 w-full overflow-hidden rounded-full bg-white/20 group-hover:h-2 transition-all">
+                <div className="h-full bg-white/35" style={{ width: `${bufferedPct}%` }} />
+                <div
+                  className="relative -mt-1.5 group-hover:-mt-2 h-full"
+                  style={{ width: `${progressPct}%`, backgroundColor: 'var(--smp-accent)' }}
+                />
+              </div>
+              <div
+                style={{ left: `${progressPct}%` }}
+                className="pointer-events-none absolute h-3.5 w-3.5 -translate-x-1/2 rounded-full bg-white shadow opacity-0 group-hover:opacity-100 transition-opacity"
+              />
+            </div>
+
+            {/* Control Buttons Row */}
+            <div className="flex items-center justify-between gap-2">
+              {/* Left Playback Controls */}
+              <div className="flex items-center gap-1 sm:gap-2.5 min-w-0">
+                <button
+                  onClick={togglePlay}
+                  className="flex h-9 w-9 sm:h-10 sm:w-10 shrink-0 items-center justify-center rounded-full bg-white text-slate-950 hover:bg-sky-200 transition"
+                  title={t.player.playPause}
+                >
+                  {playing ? <Pause className="h-4 w-4 sm:h-5 sm:w-5" /> : <Play className="h-4 w-4 sm:h-5 sm:w-5 ml-0.5" />}
+                </button>
+                <button
+                  onClick={() => seekRelative(-10)}
+                  className="hidden sm:flex shrink-0 rounded-lg p-2 text-slate-200 hover:bg-white/10 transition"
+                  title={t.player.rewind10}
+                >
+                  <Rewind className="h-4 w-4 sm:h-5 sm:w-5" />
+                </button>
+                <button
+                  onClick={() => seekRelative(10)}
+                  className="hidden sm:flex shrink-0 rounded-lg p-2 text-slate-200 hover:bg-white/10 transition"
+                  title={t.player.forward10}
+                >
+                  <FastForward className="h-4 w-4 sm:h-5 sm:w-5" />
+                </button>
+
+                {/* Volume */}
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    onClick={() => {
+                      if (videoRef.current) {
+                        videoRef.current.muted = !muted;
+                        setMuted(!muted);
+                      }
+                    }}
+                    className="rounded-lg p-1.5 sm:p-2 text-slate-200 hover:bg-white/10 transition"
+                    title={t.player.mute}
+                  >
+                    {muted || volume === 0 ? (
+                      <VolumeX className="h-4 w-4 sm:h-5 sm:w-5" />
+                    ) : (
+                      <Volume2 className="h-4 w-4 sm:h-5 sm:w-5" />
+                    )}
+                  </button>
+                  <input
+                    type="range"
+                    min={0}
+                    max={1}
+                    step={0.05}
+                    value={muted ? 0 : volume}
+                    onChange={(e) => {
+                      const val = Number(e.target.value);
+                      setVolume(val);
+                      setMuted(val === 0);
+                      if (videoRef.current) {
+                        videoRef.current.volume = val;
+                        videoRef.current.muted = val === 0;
+                      }
+                    }}
+                    className="hidden md:block w-20 cursor-pointer"
+                    style={{ accentColor: 'var(--smp-accent)' }}
+                  />
+                </div>
+
+                <span className="ml-1 whitespace-nowrap font-mono text-[11px] sm:text-xs text-slate-300">
+                  {formatTime(effectiveTime)} <span className="text-slate-500">/</span>{' '}
+                  {formatTime(totalDuration)}
+                </span>
+              </div>
+
+              {/* Right Controls & Mainstream Mode Toggles */}
+              <div className="relative flex items-center gap-0.5 sm:gap-1 shrink-0">
+                {/* Subtitle Popover */}
+                <div className="relative">
+                  <button
+                    onClick={() => setPopover(popover === 'subtitles' ? 'none' : 'subtitles')}
+                    className={`flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-2 py-2 text-xs font-medium transition ${
+                      selectedSubIdx != null
+                        ? 'bg-sky-500/20 text-sky-300'
+                        : 'text-slate-200 hover:bg-white/10'
+                    }`}
+                    title={`${t.player.subtitles} (C)`}
+                  >
+                    <Captions className="h-4 w-4 shrink-0" />
+                    <span className="hidden xl:inline">{t.player.subtitles}</span>
+                  </button>
+
+                  {popover === 'subtitles' && (
+                    <div className="absolute bottom-12 right-0 z-30 w-72 max-w-[calc(100vw-2rem)] rounded-xl border border-white/15 bg-[#10141F]/95 p-3 shadow-2xl backdrop-blur-md">
+                      <div className="mb-2 flex items-center justify-between text-xs font-semibold text-white">
+                        <span>{t.player.subtitleTracks}</span>
+                        {subLoading && <Loader2 className="h-3.5 w-3.5 animate-spin text-sky-400" />}
+                      </div>
+                      <div className="max-h-40 space-y-1 overflow-y-auto">
+                        <button
+                          onClick={() => handleSelectSubtitle(null)}
+                          className={`w-full rounded-lg px-2.5 py-1.5 text-left text-xs transition ${
+                            selectedSubIdx == null
+                              ? 'bg-sky-500/25 text-sky-200'
+                              : 'text-slate-300 hover:bg-white/10'
+                          }`}
+                        >
+                          {t.player.subtitlesOff}
+                        </button>
+                        {session.subtitles.map((s) => (
+                          <button
+                            key={s.stream_index}
+                            onClick={() => handleSelectSubtitle(s.stream_index)}
+                            className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-xs transition ${
+                              selectedSubIdx === s.stream_index
+                                ? 'bg-sky-500/25 text-sky-200'
+                                : 'text-slate-300 hover:bg-white/10'
+                            }`}
+                          >
+                            <span className="truncate">
+                              {s.title || s.language || t.detail.trackLabel(s.stream_index)}
+                            </span>
+                            <span className="ml-2 shrink-0 rounded bg-white/10 px-1.5 py-0.5 text-[10px] uppercase text-slate-300">
+                              {s.codec}
+                              {!s.is_text_based ? t.player.burnInBadge : ''}
+                            </span>
+                          </button>
+                        ))}
+                      </div>
+
+                      <div className="mt-3 space-y-2 border-t border-white/10 pt-2.5 text-xs">
+                        <div className="flex items-center justify-between">
+                          <span className="text-slate-400">{t.player.subOffset}</span>
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              onClick={() => setSubOffset((o) => Number((o - 0.25).toFixed(2)))}
+                              className="rounded bg-white/10 px-2 py-0.5 hover:bg-white/20"
+                            >
+                              -0.25s
+                            </button>
+                            <button
+                              onClick={() => setSubOffset(0)}
+                              className="min-w-12 text-center font-mono text-sky-300"
+                              title={t.player.subOffsetReset}
+                            >
+                              {subOffset >= 0 ? `+${subOffset}s` : `${subOffset}s`}
+                            </button>
+                            <button
+                              onClick={() => setSubOffset((o) => Number((o + 0.25).toFixed(2)))}
+                              className="rounded bg-white/10 px-2 py-0.5 hover:bg-white/20"
+                            >
+                              +0.25s
+                            </button>
+                          </div>
+                        </div>
+                        <div className="flex items-center justify-between">
+                          <span className="text-slate-400">{t.player.subFontSize}</span>
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              onClick={() => setSubFontSize((s) => Math.max(14, s - 2))}
+                              className="rounded bg-white/10 px-2 py-0.5 hover:bg-white/20"
+                            >
+                              A-
+                            </button>
+                            <span className="min-w-10 text-center font-mono">{subFontSize}px</span>
+                            <button
+                              onClick={() => setSubFontSize((s) => Math.min(40, s + 2))}
+                              className="rounded bg-white/10 px-2 py-0.5 hover:bg-white/20"
+                            >
+                              A+
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                {/* Audio Track Popover */}
+                {session.audio_tracks.length > 0 && (
+                  <div className="relative">
+                    <button
+                      onClick={() => setPopover(popover === 'audio' ? 'none' : 'audio')}
+                      className="flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-2 py-2 text-xs font-medium text-slate-200 hover:bg-white/10 transition"
+                      title={t.player.audioSelect}
+                    >
+                      <AudioLines className="h-4 w-4 shrink-0" />
+                      <span className="hidden xl:inline">{t.player.audio}</span>
+                    </button>
+                    {popover === 'audio' && (
+                      <div className="absolute bottom-12 right-0 z-30 w-64 max-w-[calc(100vw-2rem)] rounded-xl border border-white/15 bg-[#10141F]/95 p-3 shadow-2xl backdrop-blur-md">
+                        <div className="mb-2 text-xs font-semibold text-white">
+                          {t.player.audioSelect}
+                        </div>
+                        <div className="space-y-1">
+                          {session.audio_tracks.map((a) => (
+                            <button
+                              key={a.index}
+                              onClick={() => {
+                                setPopover('none');
+                                void restartSession({ audioStreamIndex: a.index });
+                              }}
+                              className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-xs transition ${
+                                session.decision.selected_audio_stream_index === a.index
+                                  ? 'bg-sky-500/25 text-sky-200'
+                                  : 'text-slate-300 hover:bg-white/10'
+                              }`}
+                            >
+                              <span className="truncate">
+                                {a.title || a.language || t.detail.trackLabel(a.index)}
+                              </span>
+                              <span className="ml-2 shrink-0 text-[10px] uppercase text-slate-400">
+                                {a.codec} {a.channels ? `${a.channels}ch` : ''}
+                              </span>
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* Playback Speed */}
+                <div className="relative">
+                  <button
+                    onClick={() => setPopover(popover === 'speed' ? 'none' : 'speed')}
+                    className="flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg px-2 py-2 text-xs font-medium text-slate-200 hover:bg-white/10 transition"
+                    title={t.player.speed}
+                  >
+                    <Gauge className="h-4 w-4 shrink-0" />
+                    <span>{speed}x</span>
+                  </button>
+                  {popover === 'speed' && (
+                    <div className="absolute bottom-12 right-0 z-30 w-36 rounded-xl border border-white/15 bg-[#10141F]/95 p-2 shadow-2xl backdrop-blur-md">
+                      {SPEEDS.map((sp) => (
+                        <button
+                          key={sp}
+                          onClick={() => {
+                            setSpeed(sp);
+                            if (videoRef.current) videoRef.current.playbackRate = sp;
+                            setPopover('none');
+                            showOsd(`${sp}x`);
+                          }}
+                          className={`w-full whitespace-nowrap rounded-lg px-2.5 py-1.5 text-left text-xs transition ${
+                            speed === sp
+                              ? 'bg-sky-500/25 text-sky-200'
+                              : 'text-slate-300 hover:bg-white/10'
+                          }`}
+                        >
+                          {sp}x {sp === 1 ? t.player.normalSpeed : ''}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                {/* Quality / Mode Popover (only for server streams) */}
+                {session.server_id !== 'fframes-studio' && (
+                  <div className="relative">
+                    <button
+                      onClick={() => setPopover(popover === 'quality' ? 'none' : 'quality')}
+                      className="flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-2 py-2 text-xs font-medium text-slate-200 hover:bg-white/10 transition"
+                      title={t.player.qualityMode}
+                    >
+                      <Settings2 className="h-4 w-4 shrink-0" />
+                      <span className="hidden xl:inline">{t.player.quality}</span>
+                    </button>
+                    {popover === 'quality' && (
+                      <div className="absolute bottom-12 right-0 z-30 w-52 rounded-xl border border-white/15 bg-[#10141F]/95 p-2.5 shadow-2xl backdrop-blur-md">
+                        <div className="mb-1.5 px-1 text-xs font-semibold text-white">
+                          {t.player.qualityMode}
+                        </div>
+                        <div className="space-y-1">
+                          {qualityOptions.map((q) => (
+                            <button
+                              key={q.id}
+                              onClick={() => handleSelectQuality(q.id)}
+                              className={`w-full whitespace-nowrap rounded-lg px-2.5 py-1.5 text-left text-xs transition ${
+                                selectedQuality === q.id
+                                  ? 'bg-sky-500/25 text-sky-200'
+                                  : 'text-slate-300 hover:bg-white/10'
+                              }`}
+                            >
+                              {q.label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* Mainstream Playback Settings Popover (Aspect, Loop, Mirror, Picture Adjust) */}
+                <div className="relative">
+                  <button
+                    onClick={() => setPopover(popover === 'settings' ? 'none' : 'settings')}
+                    className={`flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg p-2 text-xs font-medium transition ${
+                      popover === 'settings' || loop || mirror || hasCustomFilter || fitMode !== 'contain'
+                        ? 'bg-sky-500/20 text-sky-300'
+                        : 'text-slate-200 hover:bg-white/10'
+                    }`}
+                    title={t.player.playerSettings}
+                  >
+                    <SlidersHorizontal className="h-4 w-4 shrink-0" />
+                  </button>
+
+                  {popover === 'settings' && (
+                    <div className="absolute bottom-12 right-0 z-30 w-72 max-w-[calc(100vw-2rem)] rounded-xl border border-white/15 bg-[#10141F]/95 p-3.5 text-xs text-slate-200 shadow-2xl backdrop-blur-md space-y-3">
+                      <div className="flex items-center justify-between border-b border-white/10 pb-2">
+                        <span className="font-semibold text-white">{t.player.playerSettings}</span>
+                        <button
+                          onClick={resetPicture}
+                          className="flex items-center gap-1 whitespace-nowrap text-[11px] text-sky-300 hover:underline"
+                        >
+                          <RotateCcw className="h-3 w-3" />
+                          {t.player.resetAdjust}
+                        </button>
+                      </div>
+
+                      {/* Aspect / Fit Mode */}
+                      <div>
+                        <div className="mb-1.5 text-[11px] text-slate-400">
+                          {t.player.aspectRatio}
+                        </div>
+                        <div className="grid grid-cols-3 gap-1">
+                          {(
+                            [
+                              { id: 'contain', label: t.player.fitContain },
+                              { id: 'cover', label: t.player.fitCover },
+                              { id: 'fill', label: t.player.fitFill },
+                            ] as const
+                          ).map((opt) => (
+                            <button
+                              key={opt.id}
+                              onClick={() => {
+                                setFitMode(opt.id);
+                                showOsd(opt.label);
+                              }}
+                              className={`whitespace-nowrap rounded-lg px-2 py-1.5 text-[11px] font-medium transition ${
+                                fitMode === opt.id
+                                  ? 'bg-sky-500/25 text-sky-200 border border-sky-400/40'
+                                  : 'bg-white/5 text-slate-300 hover:bg-white/10'
+                              }`}
+                            >
+                              {opt.label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      {/* Loop & Mirror Toggles */}
+                      <div className="grid grid-cols-2 gap-1.5">
+                        <button
+                          onClick={() => setLoop((v) => !v)}
+                          className={`flex items-center justify-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 py-1.5 text-[11px] font-medium transition ${
+                            loop
+                              ? 'bg-sky-500/25 text-sky-200 border border-sky-400/40'
+                              : 'bg-white/5 text-slate-300 hover:bg-white/10'
+                          }`}
+                        >
+                          <Repeat className="h-3.5 w-3.5 shrink-0" />
+                          {t.player.loopPlay.split(' ')[0]}: {loop ? t.player.on : t.player.off}
+                        </button>
+                        <button
+                          onClick={() => setMirror((v) => !v)}
+                          className={`flex items-center justify-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 py-1.5 text-[11px] font-medium transition ${
+                            mirror
+                              ? 'bg-sky-500/25 text-sky-200 border border-sky-400/40'
+                              : 'bg-white/5 text-slate-300 hover:bg-white/10'
+                          }`}
+                        >
+                          <FlipHorizontal2 className="h-3.5 w-3.5 shrink-0" />
+                          {t.player.mirrorFlip}
+                        </button>
+                      </div>
+
+                      {/* Picture Sliders */}
+                      <div className="space-y-2 border-t border-white/10 pt-2.5">
+                        <div className="text-[11px] text-slate-400">{t.player.videoAdjust}</div>
+                        <label className="flex items-center justify-between gap-3">
+                          <span className="w-12 shrink-0 text-[11px] text-slate-300">
+                            {t.player.brightness}
+                          </span>
+                          <input
+                            type="range"
+                            min={50}
+                            max={150}
+                            value={brightness}
+                            onChange={(e) => setBrightness(Number(e.target.value))}
+                            className="flex-1 cursor-pointer"
+                            style={{ accentColor: 'var(--smp-accent)' }}
+                          />
+                          <span className="w-9 text-right font-mono text-[10px] text-slate-400">
+                            {brightness}%
+                          </span>
+                        </label>
+                        <label className="flex items-center justify-between gap-3">
+                          <span className="w-12 shrink-0 text-[11px] text-slate-300">
+                            {t.player.contrast}
+                          </span>
+                          <input
+                            type="range"
+                            min={50}
+                            max={150}
+                            value={contrast}
+                            onChange={(e) => setContrast(Number(e.target.value))}
+                            className="flex-1 cursor-pointer"
+                            style={{ accentColor: 'var(--smp-accent)' }}
+                          />
+                          <span className="w-9 text-right font-mono text-[10px] text-slate-400">
+                            {contrast}%
+                          </span>
+                        </label>
+                        <label className="flex items-center justify-between gap-3">
+                          <span className="w-12 shrink-0 text-[11px] text-slate-300">
+                            {t.player.saturation}
+                          </span>
+                          <input
+                            type="range"
+                            min={0}
+                            max={200}
+                            value={saturation}
+                            onChange={(e) => setSaturation(Number(e.target.value))}
+                            className="flex-1 cursor-pointer"
+                            style={{ accentColor: 'var(--smp-accent)' }}
+                          />
+                          <span className="w-9 text-right font-mono text-[10px] text-slate-400">
+                            {saturation}%
+                          </span>
+                        </label>
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                {/* Divider */}
+                <div className="mx-0.5 hidden h-4 w-px bg-white/15 sm:block" />
+
+                {/* Picture-in-Picture */}
+                <button
+                  onClick={togglePiP}
+                  className="hidden sm:flex shrink-0 rounded-lg p-2 text-slate-200 hover:bg-white/10 transition"
+                  title={t.player.pip}
+                >
+                  <PictureInPicture2 className="h-4 w-4" />
+                </button>
+
+                {/* Theater Mode (影院模式) */}
+                <button
+                  onClick={toggleTheaterMode}
+                  className={`flex shrink-0 rounded-lg p-2 transition ${
+                    isTheater
+                      ? 'bg-sky-500/25 text-sky-300'
+                      : 'text-slate-200 hover:bg-white/10'
+                  }`}
+                  title={isTheater ? t.player.exitTheaterMode : t.player.theaterMode}
+                >
+                  <RectangleHorizontal className="h-4 w-4" />
+                </button>
+
+                {/* Web Fullscreen (网页全屏) */}
+                <button
+                  onClick={toggleWebFullscreen}
+                  className={`flex shrink-0 rounded-lg p-2 transition ${
+                    displayMode === 'web_fullscreen' && !isNativeFullscreen
+                      ? 'bg-sky-500/25 text-sky-300'
+                      : 'text-slate-200 hover:bg-white/10'
+                  }`}
+                  title={
+                    displayMode === 'web_fullscreen' && !isNativeFullscreen
+                      ? t.player.exitWebFullscreen
+                      : t.player.webFullscreen
+                  }
+                >
+                  <Monitor className="h-4 w-4" />
+                </button>
+
+                {/* Native OS Fullscreen (全屏) */}
+                <button
+                  onClick={toggleNativeFullscreen}
+                  className={`flex shrink-0 rounded-lg p-2 transition ${
+                    isNativeFullscreen
+                      ? 'bg-sky-500/25 text-sky-300'
+                      : 'text-slate-200 hover:bg-white/10'
+                  }`}
+                  title={isNativeFullscreen ? t.player.exitFullscreen : t.player.fullscreen}
+                >
+                  {isNativeFullscreen ? (
+                    <Minimize className="h-4 w-4" />
+                  ) : (
+                    <Maximize className="h-4 w-4" />
+                  )}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        {/* Theater Mode Sleek Cinema Info & Quick Control Strip */}
+        {isTheater && (
+          <div className="rounded-2xl border border-white/10 bg-[#101420]/95 p-4 sm:p-5 text-slate-200 shadow-xl">
+            <div className="flex flex-wrap items-start justify-between gap-4">
+              <div className="min-w-0 flex-1 space-y-1.5">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="whitespace-nowrap rounded-full bg-sky-500/20 px-2.5 py-0.5 text-[11px] font-medium text-sky-300">
+                    {t.player.theaterNowPlaying}
+                  </span>
+                  <span
+                    className={`whitespace-nowrap rounded-md border px-2 py-0.5 text-[11px] font-medium ${methodBadgeColor}`}
+                  >
+                    {methodLabel}
+                  </span>
+                  {item.year && <span className="text-xs text-slate-400">{item.year}</span>}
+                </div>
+                <h2 className="text-base sm:text-lg font-bold text-white">
+                  {item.series_name ? `${item.series_name} · ${item.title}` : item.title}
+                </h2>
+                {item.overview && (
+                  <p className="max-w-3xl text-xs leading-relaxed text-slate-400">
+                    {item.overview}
+                  </p>
+                )}
+              </div>
+
+              {/* Quick Mode & Control Buttons (all nowrap, clean) */}
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <button
+                  onClick={toggleWebFullscreen}
+                  className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl border border-white/12 bg-white/8 px-3 py-2 text-xs font-medium text-white hover:bg-white/15 transition"
+                >
+                  <Monitor className="h-3.5 w-3.5" />
+                  {t.player.webFullscreen}
+                </button>
+                <button
+                  onClick={toggleNativeFullscreen}
+                  className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl bg-sky-400 px-3.5 py-2 text-xs font-semibold text-slate-950 hover:bg-sky-300 transition"
+                >
+                  <Maximize className="h-3.5 w-3.5" />
+                  {t.player.fullscreen}
+                </button>
+                <button
+                  onClick={() => setLoop((v) => !v)}
+                  className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl border px-3 py-2 text-xs font-medium transition ${
+                    loop
+                      ? 'border-sky-400/40 bg-sky-500/20 text-sky-200'
+                      : 'border-white/12 bg-white/8 text-slate-300 hover:bg-white/15'
+                  }`}
+                >
+                  <Repeat className="h-3.5 w-3.5" />
+                  {t.player.loopPlay}
+                </button>
+                <button
+                  onClick={captureSnapshot}
+                  className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl border border-white/12 bg-white/8 px-3 py-2 text-xs font-medium text-slate-300 hover:bg-white/15 transition"
+                >
+                  <Camera className="h-3.5 w-3.5" />
+                  {t.player.snapshot}
+                </button>
+              </div>
+            </div>
+
+            {/* Compact Shortcut Reference Strip */}
+            <div className="mt-4 flex flex-wrap items-center gap-x-4 gap-y-1.5 border-t border-white/10 pt-3 text-[11px] text-slate-400">
+              <span className="font-medium text-slate-300">{t.player.shortcutsTitle}:</span>
+              <span><kbd className="rounded bg-white/10 px-1.5 py-0.5 font-mono text-slate-200">Space</kbd> Play/Pause</span>
+              <span><kbd className="rounded bg-white/10 px-1.5 py-0.5 font-mono text-slate-200">←/→</kbd> ±10s</span>
+              <span><kbd className="rounded bg-white/10 px-1.5 py-0.5 font-mono text-slate-200">T</kbd> Theater</span>
+              <span><kbd className="rounded bg-white/10 px-1.5 py-0.5 font-mono text-slate-200">W</kbd> Web FS</span>
+              <span><kbd className="rounded bg-white/10 px-1.5 py-0.5 font-mono text-slate-200">F</kbd> Fullscreen</span>
+              <span><kbd className="rounded bg-white/10 px-1.5 py-0.5 font-mono text-slate-200">L</kbd> Loop</span>
+              <span><kbd className="rounded bg-white/10 px-1.5 py-0.5 font-mono text-slate-200">C</kbd> Subtitles</span>
+              <span><kbd className="rounded bg-white/10 px-1.5 py-0.5 font-mono text-slate-200">I</kbd> Stats</span>
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+};

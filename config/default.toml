@@ -1,0 +1,20 @@
+# Default SmartMediaPlayer configuration
+# Environment variables override these defaults.
+
+[server]
+bind_addr = "0.0.0.0:8080"
+transcoder_url = "http://smart-media-transcoder:8081"
+data_dir = "/app/data"
+config_dir = "/app/config"
+log_dir = "/app/logs"
+
+[transcoder]
+bind_addr = "0.0.0.0:8081"
+transcode_dir = "/app/cache/transcode"
+max_concurrent_jobs = 2
+job_timeout_secs = 7200
+cleanup_ttl_secs = 1800
+max_output_height = 2160
+max_video_bitrate_kbps = 25000
+prefer_hardware_accel = true
+allow_software_fallback = true

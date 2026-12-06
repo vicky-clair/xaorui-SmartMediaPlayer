@@ -1,0 +1,13 @@
+target/
+apps/web/node_modules/
+apps/web/dist/
+data/
+cache/
+logs/
+extensions/
+.git/
+*.db
+*.db-shm
+*.db-wal
+*.key
+.env

@@ -1,0 +1,77 @@
+services:
+  smart-media-player:
+    build:
+      context: .
+      dockerfile: docker/app.Dockerfile
+    container_name: smart-media-player
+    restart: unless-stopped
+    user: "${SMP_UID:-1000}:${SMP_GID:-1000}"
+    ports:
+      - "${SMP_HTTP_PORT:-18085}:8080"
+    environment:
+      SMP_BIND_ADDR: "0.0.0.0:8080"
+      SMP_DATA_DIR: "/app/data"
+      SMP_CONFIG_DIR: "/app/config"
+      SMP_STATIC_DIR: "/app/web"
+      SMP_TRANSCODER_URL: "http://smart-media-transcoder:8081"
+      SMP_INTERNAL_TOKEN: "${SMP_INTERNAL_TOKEN:-change-me-in-env-file}"
+      SMP_MASTER_KEY: "${SMP_MASTER_KEY:-}"
+      SMP_FFRAMES_BIN: "/app/extensions/fframes-studio"
+      SMP_FFRAMES_MEDIA_DIR: "/app/extensions/media"
+      SMP_FFRAMES_CLIPS_DIR: "/app/cache/transcode/fframes"
+      SMP_MEDIA_ROOTS: "${SMP_MEDIA_ROOTS:-/app/media}"
+      RUST_LOG: "${RUST_LOG:-info}"
+    volumes:
+      - ./data:/app/data
+      - ./config:/app/config
+      - ./cache/transcode:/app/cache/transcode
+      - ./logs:/app/logs
+      - ./extensions-runtime:/app/extensions:ro
+      - ${SMP_MEDIA_DIR:-./media}:/app/media
+    depends_on:
+      smart-media-transcoder:
+        condition: service_healthy
+    networks:
+      - smp-internal
+      - smp-lan
+    security_opt:
+      - no-new-privileges:true
+
+  smart-media-transcoder:
+    build:
+      context: .
+      dockerfile: docker/transcoder.Dockerfile
+    container_name: smart-media-transcoder
+    restart: unless-stopped
+    user: "${SMP_UID:-1000}:${SMP_GID:-1000}"
+    # Note: Transcoder control port (8081) is NEVER published to the host.
+    expose:
+      - "8081"
+    environment:
+      SMP_TRANSCODER_BIND: "0.0.0.0:8081"
+      SMP_TRANSCODE_DIR: "/app/cache/transcode"
+      SMP_INTERNAL_TOKEN: "${SMP_INTERNAL_TOKEN:-change-me-in-env-file}"
+      SMP_MAX_CONCURRENT_JOBS: "${SMP_MAX_CONCURRENT_JOBS:-2}"
+      SMP_MAX_OUTPUT_HEIGHT: "${SMP_MAX_OUTPUT_HEIGHT:-2160}"
+      SMP_MAX_VIDEO_BITRATE_KBPS: "${SMP_MAX_VIDEO_BITRATE_KBPS:-25000}"
+      LIBVA_DRIVER_NAME: "${LIBVA_DRIVER_NAME:-iHD}"
+      RUST_LOG: "${RUST_LOG:-info}"
+    volumes:
+      - ./cache/transcode:/app/cache/transcode
+      - ./logs:/app/logs
+    devices:
+      - /dev/dri:/dev/dri
+    group_add:
+      - "${VIDEO_GID:-44}"
+      - "${RENDER_GID:-992}"
+    networks:
+      - smp-internal
+      - smp-lan
+    security_opt:
+      - no-new-privileges:true
+
+networks:
+  smp-internal:
+    internal: true
+  smp-lan:
+    driver: bridge
