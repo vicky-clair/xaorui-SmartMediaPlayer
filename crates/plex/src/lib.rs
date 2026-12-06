@@ -2,6 +2,7 @@
 //! 支持现代 Plex PIN OAuth 登录与 X-Plex-Token 认证、文件夹浏览、时间线同步及元数据编辑/删除。
 
 use async_trait::async_trait;
+use chrono::DateTime;
 use reqwest::header::{HeaderMap, HeaderValue, ACCEPT};
 use serde::{Deserialize, Serialize};
 use smp_adapters::{
@@ -10,8 +11,9 @@ use smp_adapters::{
 };
 use smp_core::{
     validate_server_url, AdapterCapabilities, AppError, AppResult, AudioStream, Library, MediaItem,
-    MediaItemType, MediaServerType, MediaSource, MediaStream, ServerConnection, ServerInfo,
-    ServerUser, StreamKind, SubtitleStream, UpdateMediaItemMetadata, VideoStream,
+    MediaItemType, MediaServerType, MediaSortBy, MediaSource, MediaStream, ServerConnection,
+    ServerInfo, ServerUser, SortOrder, StreamKind, SubtitleStream, UpdateMediaItemMetadata,
+    VideoStream,
 };
 use tracing::warn;
 use uuid::Uuid;
@@ -214,6 +216,8 @@ struct PlexMetadataDto {
     index: Option<i32>,
     thumb: Option<String>,
     art: Option<String>,
+    added_at: Option<i64>,
+    updated_at: Option<i64>,
     #[serde(rename = "Genre", default)]
     genre: Vec<PlexTagDto>,
     #[serde(rename = "Media", default)]
@@ -466,6 +470,12 @@ fn map_plex_item(server_id: Uuid, dto: PlexMetadataDto) -> MediaItem {
         }
     }
 
+    let date_added = dto.added_at.and_then(|ts| DateTime::from_timestamp(ts, 0));
+    let date_modified = dto
+        .updated_at
+        .and_then(|ts| DateTime::from_timestamp(ts, 0))
+        .or(date_added);
+
     MediaItem {
         server_id,
         server_type: MediaServerType::Plex,
@@ -487,6 +497,8 @@ fn map_plex_item(server_id: Uuid, dto: PlexMetadataDto) -> MediaItem {
         has_poster: dto.thumb.is_some(),
         has_backdrop: dto.art.is_some(),
         file_path: first_file_path,
+        date_added,
+        date_modified,
         media_sources,
     }
 }
@@ -736,6 +748,21 @@ impl MediaServerAdapter for PlexAdapter {
             if let Some(search) = query.search.as_deref().filter(|s| !s.trim().is_empty()) {
                 pairs.append_pair("query", search.trim());
                 pairs.append_pair("title", search.trim());
+            }
+            if let Some(sort_by) = query.sort_by {
+                let key = match sort_by {
+                    MediaSortBy::Title => "titleSort",
+                    MediaSortBy::DateAdded => "addedAt",
+                    MediaSortBy::DateModified => "updatedAt",
+                    MediaSortBy::ReleaseDate => "originallyAvailableAt",
+                    MediaSortBy::Rating => "rating",
+                    MediaSortBy::Runtime => "duration",
+                };
+                let dir = match query.sort_order.unwrap_or(SortOrder::Asc) {
+                    SortOrder::Asc => "asc",
+                    SortOrder::Desc => "desc",
+                };
+                pairs.append_pair("sort", &format!("{key}:{dir}"));
             }
         }
 
@@ -1149,6 +1176,7 @@ mod tests {
                     password: None,
                     api_key: None,
                     access_token: Some("plex-tok-abc".into()),
+                    domain: None,
                 },
             )
             .await

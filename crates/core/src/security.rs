@@ -124,6 +124,129 @@ fn is_blocked_metadata_ip(ip: IpAddr) -> bool {
     }
 }
 
+/// 解析并验证后的 Samba (SMB) 连接目标信息。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedSmbTarget {
+    pub host: String,
+    pub port: u16,
+    pub share: String,
+    pub base_subpath: String,
+}
+
+/// 严格校验 Samba 共享地址（格式：smb://host[:port]/share[/subpath]）。
+/// 禁止云元数据地址、内嵌账号密码、路径穿越及非法控制字符。
+pub fn validate_smb_url(raw: &str) -> AppResult<ParsedSmbTarget> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.contains('\0') || trimmed.contains('\r') || trimmed.contains('\n') {
+        return Err(AppError::SecurityViolation(
+            "SMB URL contains invalid control characters".into(),
+        ));
+    }
+    if let Some(after_scheme) = trimmed.strip_prefix("smb://") {
+        if let Some((_, raw_path)) = after_scheme.split_once('/') {
+            let decoded_raw = percent_decode_path(raw_path)?;
+            if decoded_raw
+                .split(['/', '\\'])
+                .any(|seg| seg == "." || seg == ".." || seg.contains('"'))
+            {
+                return Err(AppError::SecurityViolation(
+                    "SMB URL path contains forbidden traversal or quote characters".into(),
+                ));
+            }
+        }
+    }
+
+    let url = Url::parse(trimmed)
+        .map_err(|e| AppError::SecurityViolation(format!("invalid SMB URL: {e}")))?;
+
+    if url.scheme() != "smb" {
+        return Err(AppError::SecurityViolation(format!(
+            "unsupported SMB URL scheme '{}'; expected 'smb'",
+            url.scheme()
+        )));
+    }
+
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(AppError::SecurityViolation(
+            "SMB URLs must not embed credentials in userinfo".into(),
+        ));
+    }
+
+    let host = url
+        .host_str()
+        .ok_or_else(|| AppError::SecurityViolation("SMB URL must include a hostname".into()))?;
+    let host_lower = host.to_ascii_lowercase();
+    if host_lower == "metadata.google.internal" || host_lower == "metadata" {
+        return Err(AppError::SecurityViolation(
+            "cloud metadata hostnames are blocked".into(),
+        ));
+    }
+    if let Ok(ip) = host.trim_matches(|c| c == '[' || c == ']').parse::<IpAddr>() {
+        if is_blocked_metadata_ip(ip) {
+            return Err(AppError::SecurityViolation(
+                "link-local or cloud metadata IP addresses are blocked".into(),
+            ));
+        }
+    }
+
+    let decoded_path = percent_decode_path(url.path())?;
+    let mut segments = decoded_path
+        .trim_matches('/')
+        .split('/')
+        .filter(|s| !s.is_empty());
+
+    let share = segments
+        .next()
+        .ok_or_else(|| {
+            AppError::SecurityViolation(
+                "SMB URL must specify a share name (e.g. smb://192.168.1.10/Movies)".into(),
+            )
+        })?
+        .to_string();
+
+    if share == "." || share == ".." || share.contains('\\') || share.contains('"') {
+        return Err(AppError::SecurityViolation("invalid SMB share name".into()));
+    }
+
+    let mut sub_parts = Vec::new();
+    for seg in segments {
+        if seg == "." || seg == ".." || seg.contains('\\') || seg.contains('"') {
+            return Err(AppError::SecurityViolation(
+                "SMB subpath contains forbidden traversal or quote characters".into(),
+            ));
+        }
+        sub_parts.push(seg);
+    }
+
+    Ok(ParsedSmbTarget {
+        host: host.trim_matches(|c| c == '[' || c == ']').to_string(),
+        port: url.port().unwrap_or(445),
+        share,
+        base_subpath: sub_parts.join("/"),
+    })
+}
+
+fn percent_decode_path(input: &str) -> AppResult<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex_str = std::str::from_utf8(&bytes[i + 1..i + 3])
+                .map_err(|_| AppError::SecurityViolation("invalid percent encoding".into()))?;
+            let val = u8::from_str_radix(hex_str, 16)
+                .map_err(|_| AppError::SecurityViolation("invalid percent encoding".into()))?;
+            out.push(val);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out)
+        .map_err(|_| AppError::SecurityViolation("SMB path is not valid UTF-8".into()))
+}
+
 /// 在写入日志前对 URL 中的敏感查询参数（token/key/pass/auth）进行脱敏替换。
 pub fn redact_url(raw: &str) -> String {
     let Ok(mut url) = Url::parse(raw) else {
@@ -169,6 +292,21 @@ mod tests {
         assert!(validate_server_url("http://169.254.169.254/latest/meta-data").is_err());
         assert!(validate_server_url("file:///etc/passwd").is_err());
         assert!(validate_server_url("http://user:pass@192.168.1.2:8096").is_err());
+    }
+
+    #[test]
+    fn validate_smb_url_allows_lan_and_blocks_unsafe() {
+        let parsed = validate_smb_url("smb://192.168.9.165/Movies/Sci-Fi").unwrap();
+        assert_eq!(parsed.host, "192.168.9.165");
+        assert_eq!(parsed.port, 445);
+        assert_eq!(parsed.share, "Movies");
+        assert_eq!(parsed.base_subpath, "Sci-Fi");
+
+        assert!(validate_smb_url("smb://192.168.9.165").is_err());
+        assert!(validate_smb_url("smb://user:pass@192.168.9.165/share").is_err());
+        assert!(validate_smb_url("smb://169.254.169.254/share").is_err());
+        assert!(validate_smb_url("smb://192.168.9.165/share/../etc").is_err());
+        assert!(validate_smb_url("http://192.168.9.165/share").is_err());
     }
 
     #[test]

@@ -2,7 +2,7 @@ openapi: 3.1.0
 info:
   title: SmartMediaPlayer API
   version: 0.1.0
-  description: Unified self-hosted web media player API for Emby, Jellyfin, and Plex servers plus jailed local media file management (ADR-0002).
+  description: Unified self-hosted web media player API for Emby, Jellyfin, Plex, WebDAV, and Samba (SMB2/SMB3) sources plus jailed local media file management (ADR-0002, ADR-0003).
 servers:
   - url: /api/v1
 paths:
@@ -19,7 +19,7 @@ paths:
         '200':
           description: List of media servers (credentials redacted)
     post:
-      summary: Add and validate a media server (Emby, Jellyfin, or Plex)
+      summary: Add and validate a media source (Emby, Jellyfin, Plex, WebDAV, or Samba)
       responses:
         '201':
           description: Media server created
@@ -61,10 +61,23 @@ paths:
           description: Refresh requested
   /media:
     get:
-      summary: Browse (recursive or folder_mode) or search media items in a library
+      summary: Browse (recursive or folder_mode), sort (sort_by & sort_order), or search media items in a library
+      parameters:
+        - name: sort_by
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [title, date_added, date_modified, release_date, rating, runtime]
+        - name: sort_order
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [asc, desc]
       responses:
         '200':
-          description: Paginated media item list
+          description: Paginated media item list (items include date_added and date_modified)
   /media/{server_id}/{external_id}:
     get:
       summary: Get detailed media item metadata, sources, and streams
@@ -156,12 +169,20 @@ paths:
           description: Progress acknowledged
   /playback/sessions/{session_id}/stream:
     get:
-      summary: Credential-free Direct Play byte-range stream proxy
+      summary: Credential-free Direct Play byte-range stream proxy (HTTP upstream & Samba SMB)
       responses:
         '200':
           description: Media stream
         '206':
           description: Partial media stream
+  /internal/sessions/{session_id}/raw:
+    get:
+      summary: Internal-only raw session stream bridge for transcoder (requires X-Internal-Token)
+      responses:
+        '200':
+          description: Raw upstream/SMB byte stream
+        '401':
+          description: Invalid or missing X-Internal-Token
   /playback/sessions/{session_id}/hls/{*file}:
     get:
       summary: Proxy HLS manifest and segments from the internal transcoder

@@ -1801,6 +1801,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "smp-samba"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "chrono",
+ "serde",
+ "serde_json",
+ "smp-adapters",
+ "smp-core",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "smp-server"
 version = "0.1.0"
 dependencies = [
@@ -1822,8 +1838,10 @@ dependencies = [
  "smp-jellyfin",
  "smp-playback",
  "smp-plex",
+ "smp-samba",
  "smp-storage",
  "smp-transcoder",
+ "smp-webdav",
  "tokio",
  "tokio-util",
  "tower",
@@ -1866,6 +1884,25 @@ dependencies = [
  "tokio-util",
  "tracing",
  "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
+name = "smp-webdav"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "base64 0.22.1",
+ "chrono",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "smp-adapters",
+ "smp-core",
+ "tokio",
+ "tracing",
+ "url",
  "uuid",
 ]
 

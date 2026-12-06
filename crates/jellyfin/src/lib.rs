@@ -2,6 +2,7 @@
 //! 采用标准 MediaBrowser Authorization 请求头与根路径 REST 接口，支持直通、封装、字幕与文件夹管理。
 
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, AUTHORIZATION};
 use serde::Deserialize;
 use serde_json::json;
@@ -11,8 +12,9 @@ use smp_adapters::{
 };
 use smp_core::{
     validate_server_url, AdapterCapabilities, AppError, AppResult, AudioStream, Library, MediaItem,
-    MediaItemType, MediaServerType, MediaSource, MediaStream, ServerConnection, ServerInfo,
-    ServerUser, StreamKind, SubtitleStream, UpdateMediaItemMetadata, VideoStream,
+    MediaItemType, MediaServerType, MediaSortBy, MediaSource, MediaStream, ServerConnection,
+    ServerInfo, ServerUser, SortOrder, StreamKind, SubtitleStream, UpdateMediaItemMetadata,
+    VideoStream,
 };
 use tracing::warn;
 use uuid::Uuid;
@@ -134,6 +136,8 @@ struct JellyfinItemDto {
     genres: Option<Vec<String>>,
     child_count: Option<u64>,
     path: Option<String>,
+    date_created: Option<String>,
+    date_last_media_added: Option<String>,
     image_tags: Option<serde_json::Map<String, serde_json::Value>>,
     backdrop_image_tags: Option<Vec<String>>,
     user_data: Option<JellyfinUserDataDto>,
@@ -231,6 +235,18 @@ fn map_jellyfin_item(server_id: Uuid, dto: JellyfinItemDto) -> MediaItem {
         .map(map_jellyfin_source)
         .collect();
 
+    let date_added = dto
+        .date_created
+        .as_deref()
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|dt| dt.with_timezone(&Utc));
+    let date_modified = dto
+        .date_last_media_added
+        .as_deref()
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|dt| dt.with_timezone(&Utc))
+        .or(date_added);
+
     MediaItem {
         server_id,
         server_type: MediaServerType::Jellyfin,
@@ -252,6 +268,8 @@ fn map_jellyfin_item(server_id: Uuid, dto: JellyfinItemDto) -> MediaItem {
         has_poster,
         has_backdrop,
         file_path: dto.path,
+        date_added,
+        date_modified,
         media_sources,
     }
 }
@@ -631,7 +649,7 @@ impl MediaServerAdapter for JellyfinAdapter {
             let mut pairs = url.query_pairs_mut();
             pairs.append_pair(
                 "Fields",
-                "Overview,Genres,MediaSources,PrimaryImageAspectRatio,UserData,Path",
+                "Overview,Genres,MediaSources,PrimaryImageAspectRatio,UserData,Path,DateCreated",
             );
             pairs.append_pair("StartIndex", &query.start_index.to_string());
             pairs.append_pair("Limit", &limit.to_string());
@@ -639,22 +657,33 @@ impl MediaServerAdapter for JellyfinAdapter {
                 if let Some(parent) = query.parent_id.as_deref().or(query.library_id.as_deref()) {
                     pairs.append_pair("ParentId", parent);
                 }
+                let sort_field = match query.sort_by {
+                    Some(MediaSortBy::DateAdded) => "DateCreated,SortName",
+                    Some(MediaSortBy::DateModified) => "DateLastContentAdded,DateCreated,SortName",
+                    Some(MediaSortBy::ReleaseDate) => "ProductionYear,PremiereDate,SortName",
+                    Some(MediaSortBy::Rating) => "CommunityRating,SortName",
+                    Some(MediaSortBy::Runtime) => "Runtime,SortName",
+                    Some(MediaSortBy::Title) => "SortName",
+                    None if query.latest_only => "DateCreated,SortName",
+                    None => "SortName",
+                };
+                let sort_order = match query.sort_order {
+                    Some(SortOrder::Asc) => "Ascending",
+                    Some(SortOrder::Desc) => "Descending",
+                    None if query.latest_only => "Descending",
+                    None => "Ascending",
+                };
                 if query.folder_mode {
                     pairs.append_pair("Recursive", "false");
-                    pairs.append_pair("SortBy", "IsFolder,SortName");
-                    pairs.append_pair("SortOrder", "Ascending");
+                    pairs.append_pair("SortBy", &format!("IsFolder,{sort_field}"));
+                    pairs.append_pair("SortOrder", sort_order);
                 } else {
                     if query.parent_id.is_none() {
                         pairs.append_pair("Recursive", "true");
                         pairs.append_pair("IncludeItemTypes", "Movie,Series,Video,Episode");
                     }
-                    if query.latest_only {
-                        pairs.append_pair("SortBy", "DateCreated,SortName");
-                        pairs.append_pair("SortOrder", "Descending");
-                    } else {
-                        pairs.append_pair("SortBy", "SortName");
-                        pairs.append_pair("SortOrder", "Ascending");
-                    }
+                    pairs.append_pair("SortBy", sort_field);
+                    pairs.append_pair("SortOrder", sort_order);
                 }
             }
             if let Some(search) = query.search.as_deref().filter(|s| !s.trim().is_empty()) {
@@ -1175,6 +1204,7 @@ mod tests {
                     password: Some("secret".into()),
                     api_key: None,
                     access_token: None,
+                    domain: None,
                 },
             )
             .await

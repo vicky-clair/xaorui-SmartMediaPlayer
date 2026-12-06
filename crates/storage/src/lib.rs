@@ -351,6 +351,8 @@ fn row_to_server(row: sqlx::sqlite::SqliteRow) -> AppResult<MediaServer> {
         "emby" => MediaServerType::Emby,
         "plex" => MediaServerType::Plex,
         "jellyfin" => MediaServerType::Jellyfin,
+        "webdav" => MediaServerType::WebDav,
+        "samba" => MediaServerType::Samba,
         other => {
             return Err(AppError::Storage(format!(
                 "unknown server_type '{other}' in sqlite"
@@ -453,5 +455,32 @@ mod tests {
         let jf_loaded = storage.get_server_connection(jf_id).await.unwrap();
         assert_eq!(jf_loaded.server.server_type, MediaServerType::Jellyfin);
         assert_eq!(jf_loaded.access_token, "my-secret-jf-token");
+
+        // 验证 WebDAV 与 Samba 服务器类型迁移 (ADR-0003)
+        for (stype, url) in [
+            (MediaServerType::WebDav, "http://192.168.9.165:5244/dav"),
+            (MediaServerType::Samba, "smb://192.168.9.165/Movies"),
+        ] {
+            let sid = Uuid::new_v4();
+            let sconn = ServerConnection {
+                server: MediaServer {
+                    id: sid,
+                    name: format!("Test {stype:?}"),
+                    server_type: stype,
+                    base_url: url.into(),
+                    external_server_id: None,
+                    server_version: None,
+                    user_id: None,
+                    username: Some("nas".into()),
+                    created_at: now,
+                    updated_at: now,
+                },
+                access_token: "{\"username\":\"nas\",\"password\":\"pw\"}".into(),
+                client_id: "smp-client-3".into(),
+            };
+            storage.upsert_server(&sconn).await.unwrap();
+            let loaded = storage.get_server_connection(sid).await.unwrap();
+            assert_eq!(loaded.server.server_type, stype);
+        }
     }
 }

@@ -1,9 +1,11 @@
 # Media Server Adapters
 
 ## Isolation Rules
-- `smp-emby` contains only Emby API logic; zero Plex or Jellyfin types/endpoints.
-- `smp-jellyfin` contains only Jellyfin API logic; zero Emby or Plex types/endpoints.
-- `smp-plex` contains only Plex API logic; zero Emby or Jellyfin types/endpoints.
+- `smp-emby` contains only Emby API logic; zero Plex, Jellyfin, WebDAV, or Samba types/endpoints.
+- `smp-jellyfin` contains only Jellyfin API logic; zero Emby, Plex, WebDAV, or Samba types/endpoints.
+- `smp-plex` contains only Plex API logic; zero Emby, Jellyfin, WebDAV, or Samba types/endpoints.
+- `smp-webdav` contains only RFC 4918 WebDAV logic; zero vendor server or SMB logic.
+- `smp-samba` contains only SMB2/SMB3 `smbclient` adapter logic; zero HTTP vendor API logic.
 - None of the adapters leak raw vendor JSON/XML payloads to the frontend.
 - All external item IDs are paired with our internal `server_id` (UUID) as compound internal media references so vendor IDs are never assumed globally unique.
 
@@ -30,3 +32,16 @@
 - Lists library sections (`/library/sections`), section items (`/library/sections/{key}/all`), item metadata (`/library/metadata/{ratingKey}`) with full `Media`/`Part`/`Stream` details.
 - Resolves direct part stream URLs (`/library/parts/...`) and external subtitle stream URLs for backend proxying.
 - Reports playback timeline (`GET /:/timeline?ratingKey=...&state=...&time=...&duration=...`).
+
+## WebDAV Adapter (`crates/webdav`, ADR-0003)
+- Pure Rust WebDAV client using `reqwest` (`PROPFIND` Depth 1, `MOVE`, `DELETE`, `GET`) with SSRF validation on every hop.
+- Supports HTTP Basic Auth (stored encrypted in SQLite via `SecretVault`) and anonymous/guest endpoints.
+- Encodes normalized relative paths as URL-safe Base64 external IDs; discovers sibling external subtitle files (`.vtt`, `.srt`, `.ass`, `.ssa`, `.sub`).
+- Supports `date_modified` / `date_added` / `title` / `runtime` / `rating` sorting (`asc`/`desc`), folder browsing, rename (`MOVE`), and delete (`DELETE`).
+- Streams directly through `/api/v1/playback/sessions/{id}/stream` (HTTP 206 byte-range) or passes authenticated headers to `smart-media-transcoder` for Remux/Transcode.
+
+## Samba Adapter (`crates/samba`, ADR-0003)
+- Unprivileged SMB2/SMB3 adapter using Debian's `smbclient` inside the non-root application container (no `CAP_SYS_ADMIN` mount required).
+- Validates `smb://host[:port]/share[/subpath]` via `validate_smb_url` (blocks cloud metadata IPs, path traversal, embedded userinfo, quotes/control characters).
+- Passes credentials strictly via ephemeral `0600` temp auth files (`-A`, automatically removed on drop) and never puts passwords in CLI args or logs.
+- Streams Direct Play via `smbclient get "<path>" -` with HTTP 206 byte-range slicing and bridges Remux/Transcode & embedded subtitle extraction to `smart-media-transcoder` over `/api/v1/internal/sessions/{id}/raw` authenticated with `X-Internal-Token`.

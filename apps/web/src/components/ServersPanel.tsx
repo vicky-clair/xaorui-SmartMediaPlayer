@@ -1,10 +1,12 @@
 /**
- * 媒体服务器连接管理面板：支持新增、测试与移除 Emby / Jellyfin / Plex 服务器（含 Plex PIN 授权）。
+ * 媒体服务器连接管理面板：支持新增、测试与移除 Emby / Jellyfin / Plex / WebDAV / Samba (SMB) 媒体源。
  */
 import React, { useState } from 'react';
 import {
   CheckCircle2,
   ExternalLink,
+  FolderArchive,
+  Globe,
   Loader2,
   Plus,
   Server,
@@ -28,6 +30,7 @@ export const ServersPanel: React.FC<ServersPanelProps> = ({ servers, t, onRefres
   const [authMode, setAuthMode] = useState<'password' | 'apikey'>('password');
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
+  const [domain, setDomain] = useState('');
   const [apiKey, setApiKey] = useState('');
   const [plexToken, setPlexToken] = useState('');
   const [plexPin, setPlexPin] = useState<{
@@ -46,13 +49,21 @@ export const ServersPanel: React.FC<ServersPanelProps> = ({ servers, t, onRefres
     setStatusMsg(null);
     try {
       const isEmbyLike = serverType === 'emby' || serverType === 'jellyfin';
+      const isFileShare = serverType === 'webdav' || serverType === 'samba';
       const res = await api.testServer({
         server_type: serverType,
-        base_url: baseUrl,
-        username: isEmbyLike && authMode === 'password' ? username : undefined,
-        password: isEmbyLike && authMode === 'password' ? password : undefined,
+        base_url: baseUrl.trim(),
+        username:
+          (isEmbyLike && authMode === 'password') || (isFileShare && username.trim())
+            ? username.trim()
+            : undefined,
+        password:
+          (isEmbyLike && authMode === 'password') || (isFileShare && (username.trim() || password))
+            ? password
+            : undefined,
         api_key: isEmbyLike && authMode === 'apikey' ? apiKey : undefined,
         access_token: serverType === 'plex' ? plexToken : undefined,
+        domain: serverType === 'samba' && domain.trim() ? domain.trim() : undefined,
       });
       setStatusMsg({
         ok: true,
@@ -71,20 +82,29 @@ export const ServersPanel: React.FC<ServersPanelProps> = ({ servers, t, onRefres
     setStatusMsg(null);
     try {
       const isEmbyLike = serverType === 'emby' || serverType === 'jellyfin';
+      const isFileShare = serverType === 'webdav' || serverType === 'samba';
       await api.createServer({
         name: name.trim() || undefined,
         server_type: serverType,
         base_url: baseUrl.trim(),
-        username: isEmbyLike && authMode === 'password' ? username : undefined,
-        password: isEmbyLike && authMode === 'password' ? password : undefined,
+        username:
+          (isEmbyLike && authMode === 'password') || (isFileShare && username.trim())
+            ? username.trim()
+            : undefined,
+        password:
+          (isEmbyLike && authMode === 'password') || (isFileShare && (username.trim() || password))
+            ? password
+            : undefined,
         api_key: isEmbyLike && authMode === 'apikey' ? apiKey : undefined,
         access_token: serverType === 'plex' ? plexToken : undefined,
         client_id: plexPin?.client_id,
+        domain: serverType === 'samba' && domain.trim() ? domain.trim() : undefined,
       });
       setName('');
       setBaseUrl('');
       setUsername('');
       setPassword('');
+      setDomain('');
       setApiKey('');
       setPlexToken('');
       setPlexPin(null);
@@ -144,15 +164,25 @@ export const ServersPanel: React.FC<ServersPanelProps> = ({ servers, t, onRefres
               >
                 <div className="min-w-0">
                   <div className="flex items-center gap-2">
-                    <Server className="smp-accent-text h-4 w-4 shrink-0" />
+                    {srv.server_type === 'webdav' ? (
+                      <Globe className="smp-accent-text h-4 w-4 shrink-0" />
+                    ) : srv.server_type === 'samba' ? (
+                      <FolderArchive className="smp-accent-text h-4 w-4 shrink-0" />
+                    ) : (
+                      <Server className="smp-accent-text h-4 w-4 shrink-0" />
+                    )}
                     <span className="smp-text-strong truncate font-medium">{srv.name}</span>
-                    <span className="smp-accent-soft rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase">
+                    <span className="smp-accent-soft shrink-0 rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase">
                       {srv.server_type}
                     </span>
                   </div>
                   <div className="mt-1 truncate font-mono text-xs smp-muted">{srv.base_url}</div>
                   <div className="mt-1 text-[11px] smp-subtle">
-                    {srv.username ? `${t.servers.userPrefix}: ${srv.username}` : t.servers.tokenAuth}
+                    {srv.username
+                      ? `${t.servers.userPrefix}: ${srv.username}`
+                      : srv.server_type === 'webdav' || srv.server_type === 'samba'
+                        ? t.servers.guestAuth
+                        : t.servers.tokenAuth}
                     {srv.server_version ? ` · v${srv.server_version}` : ''}
                   </div>
                 </div>
@@ -172,8 +202,8 @@ export const ServersPanel: React.FC<ServersPanelProps> = ({ servers, t, onRefres
       <section className="smp-surface rounded-2xl border p-6 shadow-sm">
         <div className="mb-5 flex flex-wrap items-center justify-between gap-3">
           <h3 className="smp-text-strong text-base font-semibold">{t.servers.addTitle}</h3>
-          <div className="smp-surface-2 flex shrink-0 rounded-lg border p-1 text-xs">
-            {(['emby', 'jellyfin', 'plex'] as MediaServerType[]).map((type) => (
+          <div className="smp-surface-2 flex flex-wrap gap-1 rounded-lg border p-1 text-xs">
+            {(['emby', 'jellyfin', 'plex', 'webdav', 'samba'] as MediaServerType[]).map((type) => (
               <button
                 key={type}
                 type="button"
@@ -181,11 +211,11 @@ export const ServersPanel: React.FC<ServersPanelProps> = ({ servers, t, onRefres
                   setServerType(type);
                   setStatusMsg(null);
                 }}
-                className={`shrink-0 whitespace-nowrap rounded-md px-3.5 py-1.5 font-medium uppercase transition ${
+                className={`shrink-0 whitespace-nowrap rounded-md px-3 py-1.5 font-medium uppercase transition ${
                   serverType === type ? 'smp-btn-primary' : 'smp-muted'
                 }`}
               >
-                {type}
+                {type === 'webdav' ? 'WebDAV' : type === 'samba' ? 'Samba (SMB)' : type}
               </button>
             ))}
           </div>
@@ -204,7 +234,11 @@ export const ServersPanel: React.FC<ServersPanelProps> = ({ servers, t, onRefres
                     ? 'http://192.168.9.165:8077'
                     : serverType === 'jellyfin'
                       ? 'http://192.168.9.165:8096'
-                      : 'http://192.168.9.165:32400'
+                      : serverType === 'plex'
+                        ? 'http://192.168.9.165:32400'
+                        : serverType === 'webdav'
+                          ? t.servers.webdavUrlPlaceholder
+                          : t.servers.smbUrlPlaceholder
                 }
                 className="smp-input w-full rounded-lg border px-3 py-2 text-sm focus:outline-none"
               />
@@ -285,6 +319,48 @@ export const ServersPanel: React.FC<ServersPanelProps> = ({ servers, t, onRefres
                 </div>
               )}
             </div>
+          ) : serverType === 'webdav' || serverType === 'samba' ? (
+            <div className="space-y-3">
+              <div className="smp-surface-2 rounded-xl border px-3.5 py-2.5 text-xs smp-muted">
+                {serverType === 'webdav' ? t.servers.webdavHint : t.servers.smbHint}
+              </div>
+              <div
+                className={`grid gap-4 ${serverType === 'samba' ? 'sm:grid-cols-3' : 'sm:grid-cols-2'}`}
+              >
+                <div>
+                  <label className="mb-1.5 block text-xs smp-muted">
+                    {t.servers.username} <span className="smp-subtle">{t.servers.optionalAuthHint}</span>
+                  </label>
+                  <input
+                    value={username}
+                    onChange={(e) => setUsername(e.target.value)}
+                    className="smp-input w-full rounded-lg border px-3 py-2 text-sm focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1.5 block text-xs smp-muted">
+                    {t.servers.password} <span className="smp-subtle">{t.servers.optionalAuthHint}</span>
+                  </label>
+                  <input
+                    type="password"
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    className="smp-input w-full rounded-lg border px-3 py-2 text-sm focus:outline-none"
+                  />
+                </div>
+                {serverType === 'samba' && (
+                  <div>
+                    <label className="mb-1.5 block text-xs smp-muted">{t.servers.domainLabel}</label>
+                    <input
+                      value={domain}
+                      onChange={(e) => setDomain(e.target.value)}
+                      placeholder={t.servers.domainPlaceholder}
+                      className="smp-input w-full rounded-lg border px-3 py-2 text-sm focus:outline-none"
+                    />
+                  </div>
+                )}
+              </div>
+            </div>
           ) : (
             <div className="space-y-3">
               <div className="flex flex-wrap items-center gap-3">
@@ -340,7 +416,49 @@ export const ServersPanel: React.FC<ServersPanelProps> = ({ servers, t, onRefres
             >
               {statusMsg.ok ? (
                 <CheckCircle2 className="h-4 w-4 shrink-0" />
-              ) : (
+              ) : serverType === 'webdav' || serverType === 'samba' ? (
+            <div className="space-y-3">
+              <div className="smp-surface-2 rounded-xl border px-3.5 py-2.5 text-xs smp-muted">
+                {serverType === 'webdav' ? t.servers.webdavHint : t.servers.smbHint}
+              </div>
+              <div
+                className={`grid gap-4 ${serverType === 'samba' ? 'sm:grid-cols-3' : 'sm:grid-cols-2'}`}
+              >
+                <div>
+                  <label className="mb-1.5 block text-xs smp-muted">
+                    {t.servers.username} <span className="smp-subtle">{t.servers.optionalAuthHint}</span>
+                  </label>
+                  <input
+                    value={username}
+                    onChange={(e) => setUsername(e.target.value)}
+                    className="smp-input w-full rounded-lg border px-3 py-2 text-sm focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1.5 block text-xs smp-muted">
+                    {t.servers.password} <span className="smp-subtle">{t.servers.optionalAuthHint}</span>
+                  </label>
+                  <input
+                    type="password"
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    className="smp-input w-full rounded-lg border px-3 py-2 text-sm focus:outline-none"
+                  />
+                </div>
+                {serverType === 'samba' && (
+                  <div>
+                    <label className="mb-1.5 block text-xs smp-muted">{t.servers.domainLabel}</label>
+                    <input
+                      value={domain}
+                      onChange={(e) => setDomain(e.target.value)}
+                      placeholder={t.servers.domainPlaceholder}
+                      className="smp-input w-full rounded-lg border px-3 py-2 text-sm focus:outline-none"
+                    />
+                  </div>
+                )}
+              </div>
+            </div>
+          ) : (
                 <AlertCircle className="h-4 w-4 shrink-0" />
               )}
               <span>{statusMsg.text}</span>

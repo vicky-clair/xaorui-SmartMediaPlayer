@@ -5,7 +5,9 @@ use smp_core::{AppResult, MediaItem, MediaServerType, MediaSource, PlaybackSessi
 use smp_emby::EmbyAdapter;
 use smp_jellyfin::JellyfinAdapter;
 use smp_plex::PlexAdapter;
+use smp_samba::SambaAdapter;
 use smp_storage::Storage;
+use smp_webdav::WebDavAdapter;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -66,12 +68,16 @@ pub struct AppState {
     pub emby: EmbyAdapter,
     pub jellyfin: JellyfinAdapter,
     pub plex: PlexAdapter,
+    pub webdav: WebDavAdapter,
+    pub samba: SambaAdapter,
     pub transcoder: TranscoderClient,
     pub stream_http: reqwest::Client,
     pub sessions: Arc<RwLock<HashMap<Uuid, ActivePlaybackSession>>>,
     pub auth_rate_limiter: RateLimiter,
     pub fframes: FframesExtension,
     pub file_manager: FileManager,
+    pub internal_token: String,
+    pub internal_base_url: String,
 }
 
 impl AppState {
@@ -89,11 +95,17 @@ impl AppState {
         fframes: FframesExtension,
         file_manager: FileManager,
     ) -> AppResult<Self> {
+        let internal_token = std::env::var("SMP_INTERNAL_TOKEN")
+            .unwrap_or_else(|_| "smp-dev-internal-token".to_string());
+        let internal_base_url = std::env::var("SMP_SELF_URL")
+            .unwrap_or_else(|_| "http://smart-media-player:8080".to_string());
         Ok(Self {
             storage,
             emby: EmbyAdapter::new()?,
             jellyfin: JellyfinAdapter::new()?,
             plex: PlexAdapter::new()?,
+            webdav: WebDavAdapter::new()?,
+            samba: SambaAdapter::new()?,
             transcoder,
             // Long timeout for proxied Direct Play video streams (supports multi-hour movies)
             stream_http: build_safe_http_client(3600)?,
@@ -101,6 +113,8 @@ impl AppState {
             auth_rate_limiter: RateLimiter::new(20, Duration::from_secs(60)),
             fframes,
             file_manager,
+            internal_token,
+            internal_base_url,
         })
     }
 
@@ -109,6 +123,8 @@ impl AppState {
             MediaServerType::Emby => &self.emby,
             MediaServerType::Jellyfin => &self.jellyfin,
             MediaServerType::Plex => &self.plex,
+            MediaServerType::WebDav => &self.webdav,
+            MediaServerType::Samba => &self.samba,
         }
     }
 

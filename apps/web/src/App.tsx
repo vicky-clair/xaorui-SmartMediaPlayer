@@ -4,11 +4,16 @@
  */
 import React, { useCallback, useEffect, useState } from 'react';
 import {
+  ArrowDownWideNarrow,
+  ArrowUpNarrowWide,
   ChevronLeft,
   Cpu,
   FolderKanban,
   FolderOpen,
+  Grid3x3,
   Home,
+  LayoutGrid,
+  List,
   Loader2,
   Play,
   Search,
@@ -23,10 +28,13 @@ import type {
   FileEntryInfo,
   HardwareReport,
   Library,
+  LibraryViewMode,
   MediaItem,
   MediaServer,
+  MediaSortBy,
   PlaybackCapabilities,
   PlaybackSession,
+  SortOrder,
 } from './types';
 import { api } from './lib/api';
 import { probeClientCapabilities } from './lib/capabilities';
@@ -38,6 +46,7 @@ import {
 } from './lib/i18n';
 import { applyTheme, loadSavedTheme, type ThemeId } from './lib/theme';
 import { MediaCard } from './components/MediaCard';
+import { MediaListRow } from './components/MediaListRow';
 import { MediaDetailModal } from './components/MediaDetailModal';
 import { VideoPlayer } from './components/VideoPlayer';
 import { ServersPanel } from './components/ServersPanel';
@@ -60,6 +69,49 @@ const DEFAULT_SETTINGS: AppSettings = {
   subtitle_font_size: 22,
 };
 
+const SORT_BY_STORAGE_KEY = 'smp_library_sort_by_v1';
+const SORT_ORDER_STORAGE_KEY = 'smp_library_sort_order_v1';
+const VIEW_MODE_STORAGE_KEY = 'smp_library_view_mode_v1';
+
+function loadSavedSortBy(): MediaSortBy {
+  try {
+    const v = localStorage.getItem(SORT_BY_STORAGE_KEY) as MediaSortBy | null;
+    if (
+      v === 'title' ||
+      v === 'date_added' ||
+      v === 'date_modified' ||
+      v === 'release_date' ||
+      v === 'rating' ||
+      v === 'runtime'
+    ) {
+      return v;
+    }
+  } catch {
+    // ignore
+  }
+  return 'date_modified';
+}
+
+function loadSavedSortOrder(): SortOrder {
+  try {
+    const v = localStorage.getItem(SORT_ORDER_STORAGE_KEY);
+    if (v === 'asc' || v === 'desc') return v;
+  } catch {
+    // ignore
+  }
+  return 'desc';
+}
+
+function loadSavedViewMode(): LibraryViewMode {
+  try {
+    const v = localStorage.getItem(VIEW_MODE_STORAGE_KEY);
+    if (v === 'grid' || v === 'compact' || v === 'detail') return v;
+  } catch {
+    // ignore
+  }
+  return 'grid';
+}
+
 export const App: React.FC = () => {
   const [theme, setTheme] = useState<ThemeId>(loadSavedTheme);
   const [locale, setLocale] = useState<Locale>(loadSavedLocale);
@@ -71,6 +123,10 @@ export const App: React.FC = () => {
   const [resumeItems, setResumeItems] = useState<MediaItem[]>([]);
   const [latestItems, setLatestItems] = useState<MediaItem[]>([]);
   const [browseItems, setBrowseItems] = useState<MediaItem[]>([]);
+  const [browseTotalCount, setBrowseTotalCount] = useState<number>(0);
+  const [sortBy, setSortBy] = useState<MediaSortBy>(loadSavedSortBy);
+  const [sortOrder, setSortOrder] = useState<SortOrder>(loadSavedSortOrder);
+  const [viewMode, setViewMode] = useState<LibraryViewMode>(loadSavedViewMode);
   const [selectedLibrary, setSelectedLibrary] = useState<Library | null>(null);
   const [parentTrail, setParentTrail] = useState<{ id: string; title: string; serverId: string }[]>(
     [],
@@ -98,6 +154,16 @@ export const App: React.FC = () => {
   useEffect(() => {
     saveLocale(locale);
   }, [locale]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(SORT_BY_STORAGE_KEY, sortBy);
+      localStorage.setItem(SORT_ORDER_STORAGE_KEY, sortOrder);
+      localStorage.setItem(VIEW_MODE_STORAGE_KEY, viewMode);
+    } catch {
+      // ignore
+    }
+  }, [sortBy, sortOrder, viewMode]);
 
   const loadCoreData = useCallback(async () => {
     setLoading(true);
@@ -142,6 +208,8 @@ export const App: React.FC = () => {
       library?: Library | null;
       parent?: { id: string; serverId: string } | null;
       search?: string;
+      sortBy?: MediaSortBy;
+      sortOrder?: SortOrder;
     }) => {
       setLoading(true);
       try {
@@ -150,16 +218,19 @@ export const App: React.FC = () => {
           library_id: opts.parent ? undefined : opts.library?.external_id,
           parent_id: opts.parent?.id,
           search: opts.search?.trim() || undefined,
+          sort_by: opts.sortBy ?? sortBy,
+          sort_order: opts.sortOrder ?? sortOrder,
           limit: 60,
         });
         setBrowseItems(page.items);
+        setBrowseTotalCount(page.total_count || page.items.length);
       } catch (err) {
         setToastError(err instanceof Error ? err.message : t.home.loadMediaError);
       } finally {
         setLoading(false);
       }
     },
-    [t.home.loadMediaError],
+    [sortBy, sortOrder, t.home.loadMediaError],
   );
 
   const openLibrary = (lib: Library) => {
@@ -167,6 +238,33 @@ export const App: React.FC = () => {
     setParentTrail([]);
     setTab('library');
     void fetchBrowse({ library: lib });
+  };
+
+  const handleSortChange = (nextSortBy: MediaSortBy, nextSortOrder: SortOrder) => {
+    setSortBy(nextSortBy);
+    setSortOrder(nextSortOrder);
+    const currentParent =
+      parentTrail.length > 0
+        ? {
+            id: parentTrail[parentTrail.length - 1].id,
+            serverId: parentTrail[parentTrail.length - 1].serverId,
+          }
+        : null;
+    void fetchBrowse({
+      library: currentParent ? null : selectedLibrary,
+      parent: currentParent,
+      search: currentParent ? undefined : searchText,
+      sortBy: nextSortBy,
+      sortOrder: nextSortOrder,
+    });
+  };
+
+  const handleSelectLibraryItem = (item: MediaItem) => {
+    if (item.item_type === 'folder') {
+      handleBrowseChildren(item);
+    } else {
+      setDetailItem(item);
+    }
   };
 
   const handleSearchSubmit = (e: React.FormEvent) => {
@@ -640,9 +738,9 @@ export const App: React.FC = () => {
             )}
           </div>
         ) : tab === 'library' ? (
-          <div className="space-y-6">
+          <div className="space-y-5">
             <div className="flex flex-wrap items-center justify-between gap-3">
-              <div className="flex items-center gap-2 min-w-0">
+              <div className="flex items-center gap-2.5 min-w-0">
                 {parentTrail.length > 0 && (
                   <button
                     onClick={handleStepBack}
@@ -661,8 +759,84 @@ export const App: React.FC = () => {
                         ? `${t.home.searchPrefix}: ${searchText}`
                         : t.home.allMedia}
                 </h2>
+                {!loading && browseItems.length > 0 && (
+                  <span className="smp-surface-2 smp-subtle shrink-0 whitespace-nowrap rounded-full border px-2.5 py-0.5 text-[11px] font-medium">
+                    {t.library.totalCount(browseTotalCount)}
+                  </span>
+                )}
               </div>
 
+              {/* 排序方式 + 正序/倒序 + 多视图切换工具栏 */}
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="flex items-center gap-1.5">
+                  <select
+                    aria-label={t.library.sortLabel}
+                    value={sortBy}
+                    onChange={(e) => handleSortChange(e.target.value as MediaSortBy, sortOrder)}
+                    className="smp-input shrink-0 rounded-lg border px-2.5 py-1.5 text-xs font-medium focus:outline-none"
+                  >
+                    <option value="date_modified">{t.library.sortDateModified}</option>
+                    <option value="date_added">{t.library.sortDateAdded}</option>
+                    <option value="title">{t.library.sortTitle}</option>
+                    <option value="release_date">{t.library.sortReleaseDate}</option>
+                    <option value="runtime">{t.library.sortRuntime}</option>
+                    <option value="rating">{t.library.sortRating}</option>
+                  </select>
+
+                  <button
+                    type="button"
+                    onClick={() =>
+                      handleSortChange(sortBy, sortOrder === 'asc' ? 'desc' : 'asc')
+                    }
+                    className="smp-btn-ghost inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border px-2.5 py-1.5 text-xs font-medium transition"
+                    title={sortOrder === 'asc' ? t.library.sortAsc : t.library.sortDesc}
+                  >
+                    {sortOrder === 'asc' ? (
+                      <>
+                        <ArrowUpNarrowWide className="h-3.5 w-3.5 shrink-0 smp-accent-text" />
+                        <span>{t.library.sortAsc}</span>
+                      </>
+                    ) : (
+                      <>
+                        <ArrowDownWideNarrow className="h-3.5 w-3.5 shrink-0 smp-accent-text" />
+                        <span>{t.library.sortDesc}</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+
+                {/* 视图切换：海报网格 / 紧凑墙 / 详细列表 */}
+                <div className="smp-surface-2 flex shrink-0 items-center gap-0.5 rounded-lg border p-0.5 text-xs">
+                  {(
+                    [
+                      { id: 'grid', label: t.library.viewGrid, icon: LayoutGrid },
+                      { id: 'compact', label: t.library.viewCompact, icon: Grid3x3 },
+                      { id: 'detail', label: t.library.viewDetail, icon: List },
+                    ] as {
+                      id: LibraryViewMode;
+                      label: string;
+                      icon: React.ComponentType<{ className?: string }>;
+                    }[]
+                  ).map(({ id, label, icon: Icon }) => (
+                    <button
+                      key={id}
+                      type="button"
+                      onClick={() => setViewMode(id)}
+                      title={label}
+                      className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md px-2.5 py-1 text-xs font-medium transition ${
+                        viewMode === id ? 'smp-btn-primary' : 'smp-muted hover:opacity-100'
+                      }`}
+                    >
+                      <Icon className="h-3.5 w-3.5 shrink-0" />
+                      <span className="hidden sm:inline">{label}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+
+            {/* 媒体库快捷切换胶囊条 */}
+            {libraries.length > 0 && (
               <div className="no-scrollbar flex max-w-full items-center gap-1.5 overflow-x-auto pb-1">
                 {libraries.map((lib) => (
                   <button
@@ -679,7 +853,7 @@ export const App: React.FC = () => {
                   </button>
                 ))}
               </div>
-            </div>
+            )}
 
             {loading ? (
               <div className="flex h-48 items-center justify-center">
@@ -689,13 +863,39 @@ export const App: React.FC = () => {
               <div className="rounded-2xl border p-10 text-center text-sm smp-surface smp-muted">
                 {t.home.emptyLibrary}
               </div>
+            ) : viewMode === 'detail' ? (
+              <div className="space-y-2.5">
+                {browseItems.map((it) => (
+                  <MediaListRow
+                    key={`${it.server_id}-${it.external_id}`}
+                    item={it}
+                    t={t}
+                    onSelect={handleSelectLibraryItem}
+                    onQuickPlay={(media) =>
+                      void handleStartPlay(media, {
+                        startPositionSecs: media.resume_position_secs ?? 0,
+                      })
+                    }
+                  />
+                ))}
+              </div>
+            ) : viewMode === 'compact' ? (
+              <div className="grid grid-cols-3 gap-2.5 sm:grid-cols-4 md:grid-cols-6 lg:grid-cols-7 xl:grid-cols-8 2xl:grid-cols-9">
+                {browseItems.map((it) => (
+                  <MediaCard
+                    key={`${it.server_id}-${it.external_id}`}
+                    item={it}
+                    onSelect={handleSelectLibraryItem}
+                  />
+                ))}
+              </div>
             ) : (
               <div className="grid grid-cols-2 gap-3.5 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 2xl:grid-cols-7">
                 {browseItems.map((it) => (
                   <MediaCard
                     key={`${it.server_id}-${it.external_id}`}
                     item={it}
-                    onSelect={setDetailItem}
+                    onSelect={handleSelectLibraryItem}
                   />
                 ))}
               </div>

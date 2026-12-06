@@ -12,12 +12,14 @@ use axum::{
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use smp_adapters::{AuthCredentials, ImageKind, MediaQuery, PlaybackReport};
+use smp_adapters::{
+    sort_media_items, AuthCredentials, ImageKind, MediaQuery, PlaybackReport,
+};
 use smp_core::{
-    redact_url, validate_server_url, AppError, AppSettings, ErrorResponse, MediaServer,
-    MediaServerType, PlaybackCapabilities, PlaybackMethod, PlaybackSession, ServerConnection,
-    StreamDeliveryType, SubtitleMode, SubtitleTrackInfo, TranscodeTargetConfig,
-    UpdateMediaItemMetadata,
+    redact_url, validate_server_url, validate_smb_url, AppError, AppSettings, ErrorResponse,
+    MediaServer, MediaServerType, MediaSortBy, PlaybackCapabilities, PlaybackMethod,
+    PlaybackSession, ServerConnection, SortOrder, StreamDeliveryType, SubtitleMode,
+    SubtitleTrackInfo, TranscodeTargetConfig, UpdateMediaItemMetadata,
 };
 use smp_playback::{decide_playback, DecisionRequest};
 use smp_storage::PlaybackHistoryEntry;
@@ -73,6 +75,7 @@ pub fn build_app_router(state: AppState, static_dir: Option<PathBuf>) -> Router 
             post(report_playback_progress),
         )
         .route("/playback/sessions/{session_id}/stream", get(proxy_direct_stream))
+        .route("/internal/sessions/{session_id}/raw", get(internal_raw_session_stream))
         .route("/playback/sessions/{session_id}/hls/{filename}", get(proxy_hls_file))
         .route(
             "/playback/sessions/{session_id}/subtitles/{stream_index}",
@@ -148,6 +151,17 @@ struct CreateServerPayload {
     api_key: Option<String>,
     access_token: Option<String>,
     client_id: Option<String>,
+    domain: Option<String>,
+}
+
+fn validate_endpoint_for_type(server_type: MediaServerType, raw_url: &str) -> Result<String, AppError> {
+    if server_type == MediaServerType::Samba {
+        let _ = validate_smb_url(raw_url)?;
+        Ok(raw_url.trim().trim_end_matches('/').to_string())
+    } else {
+        let u = validate_server_url(raw_url)?;
+        Ok(u.as_str().trim_end_matches('/').to_string())
+    }
 }
 
 async fn list_servers(State(state): State<AppState>) -> Response {
@@ -172,8 +186,8 @@ async fn test_server(
             .into_response();
     }
 
-    let validated = match validate_server_url(&payload.base_url) {
-        Ok(u) => u.as_str().trim_end_matches('/').to_string(),
+    let validated = match validate_endpoint_for_type(payload.server_type, &payload.base_url) {
+        Ok(u) => u,
         Err(e) => return err_resp(e),
     };
 
@@ -187,12 +201,18 @@ async fn test_server(
         || payload.api_key.as_deref().map(|s| !s.is_empty()).unwrap_or(false)
         || payload.access_token.as_deref().map(|s| !s.is_empty()).unwrap_or(false);
 
-    if has_creds {
+    if has_creds
+        || matches!(
+            payload.server_type,
+            MediaServerType::WebDav | MediaServerType::Samba
+        )
+    {
         let creds = AuthCredentials {
             username: payload.username,
             password: payload.password,
             api_key: payload.api_key,
             access_token: payload.access_token,
+            domain: payload.domain,
         };
         match adapter.authenticate(&validated, &client_id, &creds).await {
             Ok(auth) => Json(json!({
@@ -232,8 +252,8 @@ async fn create_server(
             .into_response();
     }
 
-    let validated = match validate_server_url(&payload.base_url) {
-        Ok(u) => u.as_str().trim_end_matches('/').to_string(),
+    let validated = match validate_endpoint_for_type(payload.server_type, &payload.base_url) {
+        Ok(u) => u,
         Err(e) => return err_resp(e),
     };
 
@@ -247,6 +267,7 @@ async fn create_server(
         password: payload.password,
         api_key: payload.api_key,
         access_token: payload.access_token,
+        domain: payload.domain,
     };
 
     let adapter = state.adapter_for(payload.server_type);
@@ -378,6 +399,8 @@ struct MediaListQuery {
     latest: bool,
     #[serde(default)]
     folder_mode: bool,
+    sort_by: Option<MediaSortBy>,
+    sort_order: Option<SortOrder>,
 }
 
 fn default_limit() -> u32 {
@@ -411,6 +434,8 @@ async fn list_media(
         resume_only: q.resume,
         latest_only: q.latest,
         folder_mode: q.folder_mode,
+        sort_by: q.sort_by,
+        sort_order: q.sort_order,
     };
 
     if selected.len() == 1 {
@@ -421,7 +446,13 @@ async fn list_media(
         };
         let adapter = state.adapter_for(srv.server_type);
         return match adapter.list_media_items(&conn, &query).await {
-            Ok(page) => Json(page).into_response(),
+            Ok(mut page) => {
+                if let Some(sb) = query.sort_by {
+                    let order = query.sort_order.unwrap_or(SortOrder::Asc);
+                    sort_media_items(&mut page.items, sb, order, query.folder_mode);
+                }
+                Json(page).into_response()
+            }
             Err(e) => err_resp(e),
         };
     }
@@ -442,6 +473,13 @@ async fn list_media(
                 warn!(server_id = %srv.id, error = %e, "Failed querying items from server");
             }
         }
+    }
+
+    if let Some(sb) = query.sort_by {
+        let order = query.sort_order.unwrap_or(SortOrder::Asc);
+        sort_media_items(&mut combined_items, sb, order, query.folder_mode);
+    } else if query.latest_only {
+        sort_media_items(&mut combined_items, MediaSortBy::DateAdded, SortOrder::Desc, false);
     }
 
     Json(json!({ "items": combined_items, "total_count": total_count })).into_response()
@@ -780,6 +818,29 @@ async fn create_playback_session(
 
     let session_id = Uuid::new_v4();
     let mut transcode_job_id = None;
+    let is_smb_source = resolved_stream.url.starts_with("smp-smb://");
+
+    let subtitles: Vec<SubtitleTrackInfo> = source
+        .subtitle_streams
+        .iter()
+        .map(|s| SubtitleTrackInfo {
+            stream_index: s.index,
+            language: s.language.clone(),
+            title: s.title.clone(),
+            codec: s.codec.clone(),
+            is_default: s.is_default,
+            is_forced: s.is_forced,
+            is_text_based: s.is_text_based,
+            url: if s.is_text_based {
+                Some(format!(
+                    "/api/v1/playback/sessions/{session_id}/subtitles/{}",
+                    s.index
+                ))
+            } else {
+                None
+            },
+        })
+        .collect();
 
     let (stream_type, playback_url) = match decision.method {
         PlaybackMethod::DirectPlay => (
@@ -792,10 +853,52 @@ async fn create_playback_session(
                 .first()
                 .map(|v| v.codec.clone());
 
+            // 若媒体源为 Samba（smp-smb://），先预写入会话，再通过内部 HTTP 桥接端口提供给转码容器
+            let (transcode_source_url, transcode_source_headers) = if is_smb_source {
+                let provisional = PlaybackSession {
+                    session_id,
+                    server_id: conn.server.id,
+                    server_type: conn.server.server_type,
+                    external_item_id: item.external_id.clone(),
+                    media_source_id: source.external_id.clone(),
+                    decision: decision.clone(),
+                    stream_type: StreamDeliveryType::Hls,
+                    playback_url: format!("/api/v1/playback/sessions/{session_id}/hls/index.m3u8"),
+                    transcode_job_id: None,
+                    subtitles: subtitles.clone(),
+                    audio_tracks: source.audio_streams.clone(),
+                    duration_secs: source.duration_secs.or(item.runtime_secs),
+                    start_position_secs: payload.start_position_secs.max(0.0),
+                    created_at: Utc::now(),
+                };
+                {
+                    let mut guard = state.sessions.write().await;
+                    guard.insert(
+                        session_id,
+                        ActivePlaybackSession {
+                            session: provisional,
+                            item_title: item.title.clone(),
+                            source: source.clone(),
+                            upstream_stream_url: resolved_stream.url.clone(),
+                            upstream_headers: resolved_stream.headers.clone(),
+                        },
+                    );
+                }
+                (
+                    format!(
+                        "{}/api/v1/internal/sessions/{session_id}/raw",
+                        state.internal_base_url.trim_end_matches('/')
+                    ),
+                    vec![("X-Internal-Token".into(), state.internal_token.clone())],
+                )
+            } else {
+                (resolved_stream.url.clone(), resolved_stream.headers.clone())
+            };
+
             let job_req = StartJobRequest {
                 session_id,
-                source_url: resolved_stream.url.clone(),
-                source_headers: resolved_stream.headers.clone(),
+                source_url: transcode_source_url,
+                source_headers: transcode_source_headers,
                 source_video_codec,
                 duration_secs: source.duration_secs.or(item.runtime_secs),
                 target: TranscodeTargetConfig {
@@ -823,32 +926,16 @@ async fn create_playback_session(
                         format!("/api/v1/playback/sessions/{session_id}/hls/index.m3u8"),
                     )
                 }
-                Err(e) => return err_resp(e),
+                Err(e) => {
+                    if is_smb_source {
+                        let mut guard = state.sessions.write().await;
+                        guard.remove(&session_id);
+                    }
+                    return err_resp(e);
+                }
             }
         }
     };
-
-    let subtitles: Vec<SubtitleTrackInfo> = source
-        .subtitle_streams
-        .iter()
-        .map(|s| SubtitleTrackInfo {
-            stream_index: s.index,
-            language: s.language.clone(),
-            title: s.title.clone(),
-            codec: s.codec.clone(),
-            is_default: s.is_default,
-            is_forced: s.is_forced,
-            is_text_based: s.is_text_based,
-            url: if s.is_text_based {
-                Some(format!(
-                    "/api/v1/playback/sessions/{session_id}/subtitles/{}",
-                    s.index
-                ))
-            } else {
-                None
-            },
-        })
-        .collect();
 
     let session = PlaybackSession {
         session_id,
@@ -1050,12 +1137,158 @@ async fn stop_playback_session(
     StatusCode::NO_CONTENT.into_response()
 }
 
-/// Proxies byte-range HTTP streaming for Direct Play without exposing Emby/Plex tokens to the browser.
-async fn proxy_direct_stream(
+/// 将 `smbclient get ... -` 的标准输出、子进程与临时凭据守卫绑定到同一个 AsyncRead 中，
+/// 确保 HTTP 响应流读取完成或断开时自动终止子进程并删除 0600 临时凭据文件。
+struct SmbChildReader {
+    stdout: tokio::process::ChildStdout,
+    _child: tokio::process::Child,
+    _auth_guard: Option<smp_samba::TempAuthFile>,
+}
+
+impl tokio::io::AsyncRead for SmbChildReader {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.stdout).poll_read(cx, buf)
+    }
+}
+
+fn constant_time_eq(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() {
+        return false;
+    }
+    ab.iter().zip(bb.iter()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+fn parse_byte_range(header_val: &str, total_size: u64) -> Option<(u64, u64)> {
+    if total_size == 0 {
+        return None;
+    }
+    let spec = header_val.strip_prefix("bytes=")?;
+    let first = spec.split(',').next()?.trim();
+    let (start_s, end_s) = first.split_once('-')?;
+    if start_s.is_empty() {
+        // 后缀范围：bytes=-N
+        let suffix: u64 = end_s.parse().ok()?;
+        if suffix == 0 {
+            return None;
+        }
+        let start = total_size.saturating_sub(suffix);
+        return Some((start, total_size - 1));
+    }
+    let start: u64 = start_s.parse().ok()?;
+    let end: u64 = if end_s.is_empty() {
+        total_size - 1
+    } else {
+        end_s.parse::<u64>().ok()?.min(total_size - 1)
+    };
+    if start <= end && start < total_size {
+        Some((start, end))
+    } else {
+        None
+    }
+}
+
+/// 通过 `SambaAdapter::open_file_stream` 将 SMB 共享文件按 HTTP 200 / 206 流式转发给浏览器或内部转码器。
+async fn stream_smb_session(
+    state: &AppState,
+    active: &ActivePlaybackSession,
+    req_headers: &HeaderMap,
+) -> Response {
+    use tokio::io::AsyncReadExt;
+
+    let Some(rel_path) = active.upstream_stream_url.strip_prefix("smp-smb://") else {
+        return err_resp(AppError::Internal("invalid SMB session stream marker".into()));
+    };
+    let conn = match state
+        .storage
+        .get_server_connection(active.session.server_id)
+        .await
+    {
+        Ok(c) => c,
+        Err(e) => return err_resp(e),
+    };
+
+    let mut proc = match state.samba.open_file_stream(&conn, rel_path).await {
+        Ok(p) => p,
+        Err(e) => return err_resp(e),
+    };
+    let Some(mut stdout) = proc.child.stdout.take() else {
+        return err_resp(AppError::Upstream("smbclient stream missing stdout pipe".into()));
+    };
+
+    let ct = content_type_for_path(std::path::Path::new(rel_path));
+    let total_size = active.source.size_bytes;
+
+    if let (Some(total), Some(range_hdr)) = (
+        total_size,
+        req_headers.get(header::RANGE).and_then(|v| v.to_str().ok()),
+    ) {
+        if let Some((start, end)) = parse_byte_range(range_hdr, total) {
+            if start > 0 {
+                let mut skip = (&mut stdout).take(start);
+                if tokio::io::copy(&mut skip, &mut tokio::io::sink()).await.is_err() {
+                    return err_resp(AppError::Upstream(
+                        "failed seeking SMB stream to requested byte range".into(),
+                    ));
+                }
+            }
+            let len = end - start + 1;
+            let reader = SmbChildReader {
+                stdout,
+                _child: proc.child,
+                _auth_guard: proc._auth_guard,
+            };
+            let stream = ReaderStream::new(reader.take(len));
+            return Response::builder()
+                .status(StatusCode::PARTIAL_CONTENT)
+                .header(header::CONTENT_TYPE, ct)
+                .header(header::ACCEPT_RANGES, "bytes")
+                .header(header::CONTENT_RANGE, format!("bytes {start}-{end}/{total}"))
+                .header(header::CONTENT_LENGTH, len.to_string())
+                .body(Body::from_stream(stream))
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+        }
+    }
+
+    let reader = SmbChildReader {
+        stdout,
+        _child: proc.child,
+        _auth_guard: proc._auth_guard,
+    };
+    let stream = ReaderStream::new(reader);
+    let mut builder = Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, ct)
+        .header(header::ACCEPT_RANGES, "bytes");
+    if let Some(total) = total_size {
+        builder = builder.header(header::CONTENT_LENGTH, total.to_string());
+    }
+    builder
+        .body(Body::from_stream(stream))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+/// 仅限 Docker 内网转码服务调用的原始会话流桥接端点（须校验 X-Internal-Token）。
+async fn internal_raw_session_stream(
     State(state): State<AppState>,
     Path(session_id): Path<Uuid>,
     req_headers: HeaderMap,
 ) -> Response {
+    let token = req_headers
+        .get("x-internal-token")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if !constant_time_eq(token, &state.internal_token) {
+        return err_resp(AppError::Unauthorized(
+            "missing or invalid internal bridge token".into(),
+        ));
+    }
+
     let active = {
         let guard = state.sessions.read().await;
         guard.get(&session_id).cloned()
@@ -1064,6 +1297,18 @@ async fn proxy_direct_stream(
         return err_resp(AppError::NotFound("playback session not found".into()));
     };
 
+    if active.upstream_stream_url.starts_with("smp-smb://") {
+        return stream_smb_session(&state, &active, &req_headers).await;
+    }
+
+    proxy_http_upstream_stream(&state, &active, &req_headers).await
+}
+
+async fn proxy_http_upstream_stream(
+    state: &AppState,
+    active: &ActivePlaybackSession,
+    req_headers: &HeaderMap,
+) -> Response {
     let mut req = state.stream_http.get(&active.upstream_stream_url);
     for (k, v) in &active.upstream_headers {
         req = req.header(k.as_str(), v.as_str());
@@ -1102,6 +1347,27 @@ async fn proxy_direct_stream(
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
+/// Proxies byte-range HTTP/SMB streaming for Direct Play without exposing media server tokens to the browser.
+async fn proxy_direct_stream(
+    State(state): State<AppState>,
+    Path(session_id): Path<Uuid>,
+    req_headers: HeaderMap,
+) -> Response {
+    let active = {
+        let guard = state.sessions.read().await;
+        guard.get(&session_id).cloned()
+    };
+    let Some(active) = active else {
+        return err_resp(AppError::NotFound("playback session not found".into()));
+    };
+
+    if active.upstream_stream_url.starts_with("smp-smb://") {
+        return stream_smb_session(&state, &active, &req_headers).await;
+    }
+
+    proxy_http_upstream_stream(&state, &active, &req_headers).await
+}
+
 async fn proxy_hls_file(
     State(state): State<AppState>,
     Path((session_id, filename)): Path<(Uuid, String)>,
@@ -1127,6 +1393,25 @@ async fn proxy_hls_file(
     }
 }
 
+/// 轻量级 SRT → WebVTT 转换器，用于直接转换 WebDAV/Samba 的外挂 `.srt` 字幕。
+fn srt_to_webvtt(raw: &str) -> String {
+    let cleaned = raw.trim_start_matches('\u{feff}').replace("\r\n", "\n");
+    if cleaned.trim_start().starts_with("WEBVTT") {
+        return cleaned;
+    }
+    let mut out = String::with_capacity(cleaned.len() + 16);
+    out.push_str("WEBVTT\n\n");
+    for line in cleaned.lines() {
+        if line.contains("-->") {
+            out.push_str(&line.replace(',', "."));
+        } else {
+            out.push_str(line);
+        }
+        out.push('\n');
+    }
+    out
+}
+
 /// Serves normalized WebVTT subtitles for a session.
 /// Tries upstream server VTT first; falls back to FFmpeg extraction/conversion in the transcoder.
 async fn serve_session_subtitle(
@@ -1141,7 +1426,7 @@ async fn serve_session_subtitle(
         return err_resp(AppError::NotFound("playback session not found".into()));
     };
 
-    // 1. Try upstream server subtitle endpoint first (fast path for Emby VTT & Plex external subs)
+    // 1. Try upstream server subtitle endpoint first (fast path for Emby/Jellyfin VTT, Plex/WebDAV/Samba external subs)
     if let Ok(conn) = state.storage.get_server_connection(active.session.server_id).await {
         let adapter = state.adapter_for(conn.server.server_type);
         if let Ok(Some(sub_res)) = adapter.resolve_subtitle_stream(
@@ -1150,37 +1435,58 @@ async fn serve_session_subtitle(
             &active.source,
             stream_index,
         ) {
-            let mut req = state.stream_http.get(&sub_res.url);
-            for (k, v) in &sub_res.headers {
-                req = req.header(k.as_str(), v.as_str());
-            }
-            if let Ok(resp) = req.send().await {
-                if resp.status().is_success() {
-                    if let Ok(text) = resp.text().await {
-                        if text.trim_start().starts_with("WEBVTT") {
-                            return (
-                                StatusCode::OK,
-                                [(header::CONTENT_TYPE, "text/vtt; charset=utf-8")],
-                                text,
-                            )
-                                .into_response();
-                        }
-                        // If upstream returned SRT/ASS (e.g., Plex external SRT), convert via transcoder
-                        if let Ok(vtt) = state
-                            .transcoder
-                            .extract_subtitle_vtt(&ExtractSubtitleRequest {
-                                source_url: sub_res.url.clone(),
-                                source_headers: sub_res.headers.clone(),
-                                stream_index: None,
-                            })
-                            .await
-                        {
-                            return (
-                                StatusCode::OK,
-                                [(header::CONTENT_TYPE, "text/vtt; charset=utf-8")],
-                                vtt,
-                            )
-                                .into_response();
+            if let Some(smb_rel) = sub_res.url.strip_prefix("smp-smb://") {
+                if let Ok(bytes) = state.samba.read_small_file(&conn, smb_rel).await {
+                    let text = String::from_utf8_lossy(&bytes).into_owned();
+                    let vtt = srt_to_webvtt(&text);
+                    return (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, "text/vtt; charset=utf-8")],
+                        vtt,
+                    )
+                        .into_response();
+                }
+            } else {
+                let mut req = state.stream_http.get(&sub_res.url);
+                for (k, v) in &sub_res.headers {
+                    req = req.header(k.as_str(), v.as_str());
+                }
+                if let Ok(resp) = req.send().await {
+                    if resp.status().is_success() {
+                        if let Ok(text) = resp.text().await {
+                            if text.trim_start().starts_with("WEBVTT") {
+                                return (
+                                    StatusCode::OK,
+                                    [(header::CONTENT_TYPE, "text/vtt; charset=utf-8")],
+                                    text,
+                                )
+                                    .into_response();
+                            }
+                            // If upstream returned SRT/ASS (e.g., Plex/WebDAV external SRT), convert via transcoder or local SRT converter
+                            if let Ok(vtt) = state
+                                .transcoder
+                                .extract_subtitle_vtt(&ExtractSubtitleRequest {
+                                    source_url: sub_res.url.clone(),
+                                    source_headers: sub_res.headers.clone(),
+                                    stream_index: None,
+                                })
+                                .await
+                            {
+                                return (
+                                    StatusCode::OK,
+                                    [(header::CONTENT_TYPE, "text/vtt; charset=utf-8")],
+                                    vtt,
+                                )
+                                    .into_response();
+                            }
+                            if text.contains("-->") {
+                                return (
+                                    StatusCode::OK,
+                                    [(header::CONTENT_TYPE, "text/vtt; charset=utf-8")],
+                                    srt_to_webvtt(&text),
+                                )
+                                    .into_response();
+                            }
                         }
                     }
                 }
@@ -1189,11 +1495,23 @@ async fn serve_session_subtitle(
     }
 
     // 2. Fallback: extract embedded subtitle stream directly from the source media via transcoder FFmpeg
+    let (extract_url, extract_headers) = if active.upstream_stream_url.starts_with("smp-smb://") {
+        (
+            format!(
+                "{}/api/v1/internal/sessions/{session_id}/raw",
+                state.internal_base_url.trim_end_matches('/')
+            ),
+            vec![("X-Internal-Token".into(), state.internal_token.clone())],
+        )
+    } else {
+        (active.upstream_stream_url, active.upstream_headers)
+    };
+
     match state
         .transcoder
         .extract_subtitle_vtt(&ExtractSubtitleRequest {
-            source_url: active.upstream_stream_url,
-            source_headers: active.upstream_headers,
+            source_url: extract_url,
+            source_headers: extract_headers,
             stream_index: Some(stream_index),
         })
         .await
@@ -1516,5 +1834,46 @@ mod tests {
             .unwrap();
         assert_eq!(del_resp.status(), StatusCode::NO_CONTENT);
         let _ = std::fs::remove_dir_all(&tmp_media);
+    }
+
+    #[test]
+    fn byte_range_and_srt_helpers_work() {
+        assert_eq!(parse_byte_range("bytes=0-99", 500), Some((0, 99)));
+        assert_eq!(parse_byte_range("bytes=100-", 500), Some((100, 499)));
+        assert_eq!(parse_byte_range("bytes=-50", 500), Some((450, 499)));
+        assert_eq!(parse_byte_range("bytes=600-700", 500), None);
+
+        let srt = "\u{feff}1\r\n00:00:01,250 --> 00:00:04,500\r\n你好世界\r\n";
+        let vtt = srt_to_webvtt(srt);
+        assert!(vtt.starts_with("WEBVTT\n\n"));
+        assert!(vtt.contains("00:00:01.250 --> 00:00:04.500"));
+        assert!(vtt.contains("你好世界"));
+
+        assert!(constant_time_eq("secret-token", "secret-token"));
+        assert!(!constant_time_eq("secret-token", "secret-tokeN"));
+        assert!(!constant_time_eq("short", "longer"));
+    }
+
+    #[tokio::test]
+    async fn internal_raw_stream_requires_valid_token() {
+        let vault = SecretVault::from_raw_key(b"server-test-key-3");
+        let storage = Storage::connect_in_memory(vault).await.unwrap();
+        let transcoder =
+            TranscoderClient::new("http://127.0.0.1:1".into(), "test-token".into()).unwrap();
+        let fframes = FframesExtension::new(None, None, PathBuf::from("./cache/transcode/fframes"));
+        let state = AppState::new(storage, transcoder, fframes).unwrap();
+        let app = build_app_router(state, None);
+
+        let unauth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/v1/internal/sessions/{}/raw", Uuid::new_v4()))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
     }
 }

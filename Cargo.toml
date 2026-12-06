@@ -6,6 +6,8 @@ members = [
     "crates/emby",
     "crates/jellyfin",
     "crates/plex",
+    "crates/webdav",
+    "crates/samba",
     "crates/playback",
     "crates/hardware",
     "crates/storage",
@@ -51,6 +53,8 @@ smp-adapters = { path = "crates/adapters" }
 smp-emby = { path = "crates/emby" }
 smp-jellyfin = { path = "crates/jellyfin" }
 smp-plex = { path = "crates/plex" }
+smp-webdav = { path = "crates/webdav" }
+smp-samba = { path = "crates/samba" }
 smp-playback = { path = "crates/playback" }
 smp-hardware = { path = "crates/hardware" }
 smp-storage = { path = "crates/storage" }

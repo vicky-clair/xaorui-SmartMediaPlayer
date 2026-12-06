@@ -1,4 +1,16 @@
-export type MediaServerType = 'emby' | 'plex' | 'jellyfin';
+export type MediaServerType = 'emby' | 'plex' | 'jellyfin' | 'webdav' | 'samba';
+
+export type MediaSortBy =
+  | 'title'
+  | 'date_added'
+  | 'date_modified'
+  | 'release_date'
+  | 'rating'
+  | 'runtime';
+
+export type SortOrder = 'asc' | 'desc';
+
+export type LibraryViewMode = 'grid' | 'compact' | 'detail';
 
 export interface MediaServer {
   id: string;
@@ -94,6 +106,8 @@ export interface MediaItem {
   has_poster: boolean;
   has_backdrop: boolean;
   file_path?: string | null;
+  date_added?: string | null;
+  date_modified?: string | null;
   media_sources: MediaSource[];
 }
 

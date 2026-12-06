@@ -2,9 +2,10 @@
  * 海报网格媒体卡片组件：展示封面图、评分角标、续播进度条与所属服务器标识。
  */
 import React, { useState } from 'react';
-import { Film, Play, Star, Tv } from 'lucide-react';
+import { Film, Folder, FolderOpen, Play, Star, Tv } from 'lucide-react';
 import type { MediaItem } from '../types';
 import { api } from '../lib/api';
+import { formatTime } from '../lib/vtt';
 
 interface MediaCardProps {
   item: MediaItem;
@@ -14,9 +15,11 @@ interface MediaCardProps {
 export const MediaCard: React.FC<MediaCardProps> = ({ item, onSelect }) => {
   const [imgFailed, setImgFailed] = useState(false);
 
+  const isFolder = item.item_type === 'folder';
+  const durationSecs = item.runtime_secs ?? item.media_sources[0]?.duration_secs ?? null;
   const progressPct =
-    item.resume_position_secs && item.runtime_secs && item.runtime_secs > 0
-      ? Math.min(100, Math.round((item.resume_position_secs / item.runtime_secs) * 100))
+    item.resume_position_secs && durationSecs && durationSecs > 0
+      ? Math.min(100, Math.round((item.resume_position_secs / durationSecs) * 100))
       : 0;
 
   return (
@@ -35,7 +38,9 @@ export const MediaCard: React.FC<MediaCardProps> = ({ item, onSelect }) => {
           />
         ) : (
           <div className="flex h-full w-full flex-col items-center justify-center p-4 text-center">
-            {item.item_type === 'series' || item.item_type === 'episode' ? (
+            {isFolder ? (
+              <Folder className="mb-2 h-10 w-10 smp-accent-text" />
+            ) : item.item_type === 'series' || item.item_type === 'episode' ? (
               <Tv className="mb-2 h-9 w-9 smp-subtle" />
             ) : (
               <Film className="mb-2 h-9 w-9 smp-subtle" />
@@ -46,9 +51,19 @@ export const MediaCard: React.FC<MediaCardProps> = ({ item, onSelect }) => {
 
         <div className="absolute inset-0 flex items-center justify-center bg-black/45 opacity-0 transition-opacity duration-200 group-hover:opacity-100">
           <div className="smp-btn-primary flex h-12 w-12 items-center justify-center rounded-full shadow-xl">
-            <Play className="h-5 w-5 ml-0.5 fill-current" />
+            {isFolder ? (
+              <FolderOpen className="h-5 w-5" />
+            ) : (
+              <Play className="h-5 w-5 ml-0.5 fill-current" />
+            )}
           </div>
         </div>
+
+        {durationSecs != null && durationSecs > 0 && (
+          <div className="absolute bottom-2 right-2 rounded bg-black/75 px-1.5 py-0.5 font-mono text-[10px] font-medium text-white backdrop-blur-sm">
+            {formatTime(durationSecs)}
+          </div>
+        )}
 
         {item.rating != null && item.rating > 0 && (
           <div className="absolute right-2 top-2 flex items-center gap-1 rounded-md bg-black/70 px-1.5 py-0.5 text-[11px] font-medium text-amber-300 backdrop-blur-sm">

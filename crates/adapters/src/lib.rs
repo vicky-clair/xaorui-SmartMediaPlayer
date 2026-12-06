@@ -4,8 +4,9 @@ use async_trait::async_trait;
 use reqwest::redirect::Policy;
 use serde::{Deserialize, Serialize};
 use smp_core::{
-    validate_server_url, AdapterCapabilities, AppError, AppResult, Library, MediaItem, MediaSource,
-    ServerConnection, ServerInfo, ServerUser, UpdateMediaItemMetadata,
+    validate_server_url, AdapterCapabilities, AppError, AppResult, Library, MediaItem,
+    MediaItemType, MediaSortBy, MediaSource, ServerConnection, ServerInfo, ServerUser, SortOrder,
+    UpdateMediaItemMetadata,
 };
 use std::time::Duration;
 
@@ -15,6 +16,8 @@ pub struct AuthCredentials {
     pub password: Option<String>,
     pub api_key: Option<String>,
     pub access_token: Option<String>,
+    #[serde(default)]
+    pub domain: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -35,6 +38,56 @@ pub struct MediaQuery {
     pub latest_only: bool,
     #[serde(default)]
     pub folder_mode: bool,
+    #[serde(default)]
+    pub sort_by: Option<MediaSortBy>,
+    #[serde(default)]
+    pub sort_order: Option<SortOrder>,
+}
+
+/// 对媒体列表执行统一排序（文件夹在 folder_mode 下优先排在前面，文件按指定字段与正/倒序排列）。
+pub fn sort_media_items(
+    items: &mut [MediaItem],
+    sort_by: MediaSortBy,
+    order: SortOrder,
+    folders_first: bool,
+) {
+    items.sort_by(|a, b| {
+        if folders_first {
+            let a_dir = a.item_type == MediaItemType::Folder;
+            let b_dir = b.item_type == MediaItemType::Folder;
+            if a_dir != b_dir {
+                return b_dir.cmp(&a_dir);
+            }
+        }
+        let cmp = match sort_by {
+            MediaSortBy::Title => a.title.to_lowercase().cmp(&b.title.to_lowercase()),
+            MediaSortBy::DateAdded => a
+                .date_added
+                .or(a.date_modified)
+                .cmp(&b.date_added.or(b.date_modified)),
+            MediaSortBy::DateModified => a
+                .date_modified
+                .or(a.date_added)
+                .cmp(&b.date_modified.or(b.date_added)),
+            MediaSortBy::ReleaseDate => a
+                .year
+                .unwrap_or(0)
+                .cmp(&b.year.unwrap_or(0))
+                .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase())),
+            MediaSortBy::Rating => a
+                .rating
+                .unwrap_or(-1.0)
+                .total_cmp(&b.rating.unwrap_or(-1.0)),
+            MediaSortBy::Runtime => a
+                .runtime_secs
+                .unwrap_or(0.0)
+                .total_cmp(&b.runtime_secs.unwrap_or(0.0)),
+        };
+        match order {
+            SortOrder::Asc => cmp,
+            SortOrder::Desc => cmp.reverse(),
+        }
+    });
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

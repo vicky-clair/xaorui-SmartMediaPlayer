@@ -66,6 +66,26 @@ export interface Messages {
     loadMediaError: string;
     startPlayError: string;
   };
+  library: {
+    sortLabel: string;
+    sortTitle: string;
+    sortDateAdded: string;
+    sortDateModified: string;
+    sortReleaseDate: string;
+    sortRating: string;
+    sortRuntime: string;
+    sortAsc: string;
+    sortDesc: string;
+    viewGrid: string;
+    viewCompact: string;
+    viewDetail: string;
+    modifiedAt: string;
+    addedAt: string;
+    playNow: string;
+    openFolder: string;
+    folderTag: string;
+    totalCount: (n: number) => string;
+  };
   detail: {
     browseEpisodes: string;
     resumePlay: (t: string) => string;
@@ -215,6 +235,14 @@ export interface Messages {
     plexOpenAuth: (code: string) => string;
     plexCheckPin: string;
     plexTokenPlaceholder: string;
+    webdavUrlPlaceholder: string;
+    smbUrlPlaceholder: string;
+    webdavHint: string;
+    smbHint: string;
+    domainLabel: string;
+    domainPlaceholder: string;
+    optionalAuthHint: string;
+    guestAuth: string;
     testBtn: string;
     saveBtn: string;
     testOk: (name: string, ver: string, authed: boolean) => string;
@@ -328,8 +356,8 @@ const zh: Messages = {
   home: {
     welcomeTitle: '欢迎使用 SmartMediaPlayer',
     welcomeDesc:
-      '连接你现有的 Emby、Jellyfin 或 Plex 服务器，享受原生 Direct Play、无损 Remux、硬件加速转码、文件夹管理与多字幕同步播放体验。',
-    connectServer: '连接 Emby / Jellyfin / Plex',
+      '连接你现有的 Emby、Jellyfin、Plex、WebDAV 或 Samba (SMB) 共享，享受原生 Direct Play、无损 Remux、硬件加速转码、文件夹管理与多字幕同步播放体验。',
+    connectServer: '连接媒体服务器 / WebDAV / SMB',
     openStudio: '打开影院工坊',
     studioShowcase: '影院片头与同步校准测试',
     customizeRender: '自定义生成 →',
@@ -344,6 +372,26 @@ const zh: Messages = {
     preparingStream: '正在评估播放策略并准备流...',
     loadMediaError: '加载媒体列表失败',
     startPlayError: '启动播放失败',
+  },
+  library: {
+    sortLabel: '排序',
+    sortTitle: '按名称',
+    sortDateAdded: '按添加日期',
+    sortDateModified: '按修改时间',
+    sortReleaseDate: '按发行年份',
+    sortRating: '按评分',
+    sortRuntime: '按时长',
+    sortAsc: '正序',
+    sortDesc: '倒序',
+    viewGrid: '海报网格',
+    viewCompact: '紧凑墙',
+    viewDetail: '详细列表',
+    modifiedAt: '修改',
+    addedAt: '添加',
+    playNow: '播放',
+    openFolder: '打开',
+    folderTag: '文件夹',
+    totalCount: (n) => `共 ${n} 项`,
   },
   detail: {
     browseEpisodes: '浏览剧集',
@@ -479,7 +527,7 @@ const zh: Messages = {
   },
   servers: {
     connectedTitle: '已连接的媒体服务器',
-    emptyServers: '尚未添加 Emby、Jellyfin 或 Plex 服务器，请在下方配置连接。',
+    emptyServers: '尚未添加 Emby、Jellyfin、Plex、WebDAV 或 Samba (SMB) 媒体源，请在下方配置连接。',
     userPrefix: '用户',
     tokenAuth: 'Token 认证',
     deleteServer: '删除服务器',
@@ -499,6 +547,14 @@ const zh: Messages = {
     plexOpenAuth: (code) => `打开 Plex 授权页 (PIN: ${code})`,
     plexCheckPin: '检查授权状态',
     plexTokenPlaceholder: '通过 PIN 授权自动填充，或手动输入 X-Plex-Token',
+    webdavUrlPlaceholder: 'http://192.168.1.100:5244/dav/Movies',
+    smbUrlPlaceholder: 'smb://192.168.1.100/Movies',
+    webdavHint: '支持 Alist、Nextcloud、群晖/威联通/飞牛 WebDAV；如开启匿名访问，用户名和密码可留空。',
+    smbHint: '支持局域网 NAS / Windows SMB2/SMB3 共享（格式：smb://主机IP/共享名 或 smb://主机IP/共享名/子目录）；匿名/访客共享可将用户名和密码留空。',
+    domainLabel: '工作组 / 域（可选）',
+    domainPlaceholder: '例如：WORKGROUP',
+    optionalAuthHint: '（匿名访问可留空）',
+    guestAuth: '访客 / 匿名',
     testBtn: '测试连接',
     saveBtn: '保存服务器',
     testOk: (name, ver, authed) =>
@@ -545,10 +601,10 @@ const zh: Messages = {
   },
   files: {
     title: '媒体文件与文件夹管理',
-    desc: '按文件夹层级浏览 Emby / Jellyfin / Plex 媒体库，或直接管理容器挂载的受限媒体目录（新建、改名、移动、永久删除与即点即播）。',
+    desc: '按文件夹层级浏览 Emby / Jellyfin / Plex / WebDAV / Samba 媒体库，或直接管理容器挂载的受限媒体目录（新建、改名、移动、永久删除与即点即播）。',
     modeServer: '媒体库文件夹 (API)',
     modeLocal: '本地挂载目录',
-    noServers: '尚未连接 Emby、Jellyfin 或 Plex 服务器。',
+    noServers: '尚未连接 Emby、Jellyfin、Plex、WebDAV 或 Samba 媒体源。',
     goAddServer: '前往添加服务器',
     selectServer: '选择服务器',
     scanLibrary: '刷新扫库',
@@ -615,8 +671,8 @@ const en: Messages = {
   home: {
     welcomeTitle: 'Welcome to SmartMediaPlayer',
     welcomeDesc:
-      'Connect your Emby, Jellyfin, or Plex server for native Direct Play, lossless Remux, hardware-accelerated transcoding, folder management, and synced WebVTT subtitles.',
-    connectServer: 'Connect Emby / Jellyfin / Plex',
+      'Connect Emby, Jellyfin, Plex, WebDAV, or Samba (SMB) shares for native Direct Play, lossless Remux, hardware-accelerated transcoding, folder management, and synced WebVTT subtitles.',
+    connectServer: 'Connect Server / WebDAV / SMB',
     openStudio: 'Open Cinema Studio',
     studioShowcase: 'Cinema Intros & A/V Sync Calibration',
     customizeRender: 'Customize →',
@@ -631,6 +687,26 @@ const en: Messages = {
     preparingStream: 'Evaluating playback strategy and preparing stream...',
     loadMediaError: 'Failed to load media items',
     startPlayError: 'Failed to start playback',
+  },
+  library: {
+    sortLabel: 'Sort',
+    sortTitle: 'Title',
+    sortDateAdded: 'Date Added',
+    sortDateModified: 'Modified Time',
+    sortReleaseDate: 'Release Year',
+    sortRating: 'Rating',
+    sortRuntime: 'Duration',
+    sortAsc: 'Asc',
+    sortDesc: 'Desc',
+    viewGrid: 'Poster Grid',
+    viewCompact: 'Compact Wall',
+    viewDetail: 'Detailed List',
+    modifiedAt: 'Modified',
+    addedAt: 'Added',
+    playNow: 'Play',
+    openFolder: 'Open',
+    folderTag: 'Folder',
+    totalCount: (n) => `${n} items`,
   },
   detail: {
     browseEpisodes: 'Browse Episodes',
@@ -767,7 +843,7 @@ const en: Messages = {
   },
   servers: {
     connectedTitle: 'Connected Media Servers',
-    emptyServers: 'No Emby, Jellyfin, or Plex server configured yet. Add one below.',
+    emptyServers: 'No Emby, Jellyfin, Plex, WebDAV, or Samba (SMB) source configured yet. Add one below.',
     userPrefix: 'User',
     tokenAuth: 'Token Auth',
     deleteServer: 'Remove server',
@@ -787,6 +863,14 @@ const en: Messages = {
     plexOpenAuth: (code) => `Open Plex Auth (PIN: ${code})`,
     plexCheckPin: 'Check PIN Status',
     plexTokenPlaceholder: 'Filled automatically via PIN, or paste X-Plex-Token',
+    webdavUrlPlaceholder: 'http://192.168.1.100:5244/dav/Movies',
+    smbUrlPlaceholder: 'smb://192.168.1.100/Movies',
+    webdavHint: 'Works with Alist, Nextcloud, Synology/QNAP/fnOS WebDAV. Leave username & password empty for anonymous access.',
+    smbHint: 'Connects to LAN NAS / Windows SMB2/SMB3 shares (format: smb://host/share or smb://host/share/subdir). Leave credentials blank for guest access.',
+    domainLabel: 'Workgroup / Domain (optional)',
+    domainPlaceholder: 'e.g. WORKGROUP',
+    optionalAuthHint: '(optional for guest)',
+    guestAuth: 'Guest / Anonymous',
     testBtn: 'Test Connection',
     saveBtn: 'Save Server',
     testOk: (name, ver, authed) =>
@@ -833,10 +917,10 @@ const en: Messages = {
   },
   files: {
     title: 'Media & Folder File Manager',
-    desc: 'Browse Emby, Jellyfin, and Plex libraries as folders with metadata edit/delete, or manage jailed mounted media directories directly.',
+    desc: 'Browse Emby, Jellyfin, Plex, WebDAV, and Samba libraries as folders with edit/rename/delete, or manage jailed mounted media directories directly.',
     modeServer: 'Library Folders (API)',
     modeLocal: 'Mounted Media Dir',
-    noServers: 'No Emby, Jellyfin, or Plex server connected yet.',
+    noServers: 'No Emby, Jellyfin, Plex, WebDAV, or Samba source connected yet.',
     goAddServer: 'Add Media Server',
     selectServer: 'Server',
     scanLibrary: 'Scan Library',
@@ -903,8 +987,8 @@ const ja: Messages = {
   home: {
     welcomeTitle: 'SmartMediaPlayer へようこそ',
     welcomeDesc:
-      '既存の Emby / Jellyfin / Plex サーバーに接続し、Direct Play、無劣化 Remux、ハードウェア変換、フォルダ管理、字幕同期再生を快適に楽しめます。',
-    connectServer: 'Emby / Jellyfin / Plex を接続',
+      '既存の Emby / Jellyfin / Plex / WebDAV / Samba (SMB) に接続し、Direct Play、無劣化 Remux、ハードウェア変換、フォルダ管理、字幕同期再生を快適に楽しめます。',
+    connectServer: 'サーバー / WebDAV / SMB を接続',
     openStudio: 'シネマスタジオを開く',
     studioShowcase: 'シネマイントロ・同期キャリブレーション',
     customizeRender: 'カスタム作成 →',
@@ -919,6 +1003,26 @@ const ja: Messages = {
     preparingStream: '再生方式を判定しストリームを準備しています...',
     loadMediaError: 'メディア一覧の読み込みに失敗しました',
     startPlayError: '再生の開始に失敗しました',
+  },
+  library: {
+    sortLabel: '並び替え',
+    sortTitle: 'タイトル順',
+    sortDateAdded: '追加日時順',
+    sortDateModified: '更新日時順',
+    sortReleaseDate: '公開年順',
+    sortRating: '評価順',
+    sortRuntime: '再生時間順',
+    sortAsc: '昇順',
+    sortDesc: '降順',
+    viewGrid: 'ポスター表示',
+    viewCompact: 'コンパクト',
+    viewDetail: '詳細リスト',
+    modifiedAt: '更新',
+    addedAt: '追加',
+    playNow: '再生',
+    openFolder: '開く',
+    folderTag: 'フォルダ',
+    totalCount: (n) => `${n} 件`,
   },
   detail: {
     browseEpisodes: 'エピソード一覧',
@@ -1055,7 +1159,7 @@ const ja: Messages = {
   },
   servers: {
     connectedTitle: '接続済みメディアサーバー',
-    emptyServers: 'Emby / Jellyfin / Plex サーバーが未登録です。下から追加してください。',
+    emptyServers: 'Emby / Jellyfin / Plex / WebDAV / Samba (SMB) が未登録です。下から追加してください。',
     userPrefix: 'ユーザー',
     tokenAuth: 'トークン認証',
     deleteServer: 'サーバーを削除',
@@ -1075,6 +1179,14 @@ const ja: Messages = {
     plexOpenAuth: (code) => `Plex 認証ページを開く (PIN: ${code})`,
     plexCheckPin: '認証状態を確認',
     plexTokenPlaceholder: 'PIN 認証で自動入力、または X-Plex-Token を入力',
+    webdavUrlPlaceholder: 'http://192.168.1.100:5244/dav/Movies',
+    smbUrlPlaceholder: 'smb://192.168.1.100/Movies',
+    webdavHint: 'Alist / Nextcloud / Synology・QNAP WebDAV に対応。匿名アクセス時はユーザー名・パスワード空欄可。',
+    smbHint: 'LAN 内の NAS / Windows SMB2・SMB3 共有に接続します（形式: smb://ホスト/共有名 または サブフォルダ）。ゲスト共有は空欄可。',
+    domainLabel: 'ワークグループ / ドメイン（任意）',
+    domainPlaceholder: '例：WORKGROUP',
+    optionalAuthHint: '（ゲスト時は空欄可）',
+    guestAuth: 'ゲスト / 匿名',
     testBtn: '接続テスト',
     saveBtn: 'サーバーを保存',
     testOk: (name, ver, authed) =>
@@ -1121,10 +1233,10 @@ const ja: Messages = {
   },
   files: {
     title: 'メディア・フォルダ管理',
-    desc: 'Emby / Jellyfin / Plex のライブラリをフォルダ階層で閲覧・編集・削除したり、マウント済みメディアディレクトリを直接管理できます。',
+    desc: 'Emby / Jellyfin / Plex / WebDAV / Samba のライブラリをフォルダ階層で閲覧・編集・削除したり、マウント済みメディアディレクトリを直接管理できます。',
     modeServer: 'ライブラリフォルダ (API)',
     modeLocal: 'マウント済みディレクトリ',
-    noServers: '接続済みの Emby / Jellyfin / Plex サーバーがありません。',
+    noServers: '接続済みの Emby / Jellyfin / Plex / WebDAV / Samba がありません。',
     goAddServer: 'サーバーを追加',
     selectServer: 'サーバー選択',
     scanLibrary: 'ライブラリ再スキャン',

@@ -2,7 +2,7 @@
 
 独立自托管的现代化局域网 Web 媒体播放器，采用 **Rust (Axum) + React (TypeScript / Tailwind CSS / Shaka Player) + FFmpeg + Docker Compose** 构建。
 
-它可同时连接你现有的 **Emby、Jellyfin、Plex** 媒体服务器，并支持受限路径沙箱的 **本地挂载媒体目录管理与即点即播**。遵循「优先原画直通 → 其次无损封装 → 仅在必要时硬件/软件转码」的播放策略，兼具流畅度、低资源占用与清晰清爽的现代影院界面。
+它可同时连接你现有的 **Emby、Jellyfin、Plex** 媒体服务器以及 **WebDAV、Samba (SMB2/SMB3)** 网络共享，并支持受限路径沙箱的 **本地挂载媒体目录管理与即点即播**。遵循「优先原画直通 → 其次无损封装 → 仅在必要时硬件/软件转码」的播放策略，兼具流畅度、低资源占用与清晰清爽的现代影院界面。
 
 ---
 
@@ -12,6 +12,8 @@
 - **Emby**：支持用户名密码登录与 API Key，完整支持媒体库/文件夹浏览、字幕提取、元数据修改、授权删除、扫库与播放进度同步。
 - **Jellyfin**：独立 `smp-jellyfin` 适配器（ADR-0002），支持账号密码与 API Key，兼容 Jellyfin 10.8–10.10+ REST API。
 - **Plex**：支持现代 **Plex PIN OAuth 网页授权登录** 与直接 `X-Plex-Token` 接入，支持时间线进度同步与文件夹模式。
+- **WebDAV**（ADR-0003）：纯 Rust 独立 `smp-webdav` 适配器，兼容 Alist、Nextcloud、群晖/威联通/飞牛 WebDAV，支持匿名或 Basic Auth、递归/文件夹浏览、自动识别同目录外挂字幕（`.vtt`/`.srt`/`.ass`）、重命名、删除与 HTTP 206 原画直通/转码。
+- **Samba (SMB2/SMB3)**（ADR-0003）：独立 `smp-samba` 无特权适配器（无需 `CAP_SYS_ADMIN`），支持 `smb://主机[:端口]/共享名[/子目录]`、账号密码/域或访客模式、0600 进程级临时凭据文件、目录浏览/改名/删除、外挂字幕自动转换，以及内网 `X-Internal-Token` 桥接转码。
 - **零凭据泄漏**：所有媒体服务器密码/令牌使用 **AES-256-GCM** 加密存入 SQLite；视频流、海报与字幕全部由后端代理解析转发，浏览器端绝不接触原始厂商 Token。
 
 ### 2. 智能三级播放引擎与硬件加速
@@ -24,12 +26,15 @@
 - **三种视窗模式**：支持 **影院模式 (`T`)**、**网页全屏 (`W`)**、**系统全屏 (`F`)** 与 **画中画 (`PiP`)** 一键切换。
 - **主流播放设置**：画面比例（自适应 / 铺满裁剪 / 拉伸填满）、单集循环 (`L`)、水平镜像翻转、亮度/对比度/饱和度微调与一键重置、单帧 PNG 截图、倍速（0.5x–2x）、实时播放诊断 HUD (`I`) 与 OSD 操作浮层提示。
 - **全分辨率自适应**：适配 360px 手机、平板、笔记本到 2K/4K 宽屏，所有按钮与胶囊标签防折行防挤压。
+- **媒体库多维排序与多布局视图（ADR-0003）**：
+  - 支持按 **修改时间 / 添加日期 / 名称 / 发行年份 / 时长 / 评分** 进行 **正序 (`asc`) / 倒序 (`desc`)** 排序（跨 Emby / Jellyfin / Plex / WebDAV / Samba 及多源合并视图统一生效）；
+  - 提供 **海报网格**、**紧凑墙** 与 **详细列表** 三种视图切换并持久化：详细列表左侧展示 16:9 缩略图与时长角标，右侧展示标题、时长、修改/添加时间、年份、评分、分辨率/编码/封装/文件大小、简介或路径与一键播放按钮。
 - **首页沉浸式轮播 + 6 套背景色 + 中/英/日三语**：
   - 首页自动轮播继续观看、精选影片、影院工坊片源与本地目录入口；
   - 顶栏提供 6 套斜拼双色主题（午夜蓝、纯黑 OLED、深林翠绿、丝绒紫夜、霜白浅色、暖纸陶土）与 `中文 / English / 日本語` 即时切换并持久化。
 
 ### 4. 双模式文件夹与媒体文件管理（ADR-0002）
-- **媒体库文件夹模式 (API)**：按文件夹层级浏览 Emby / Jellyfin / Plex，支持在线编辑标题/年份/简介、二次确认授权删除以及一键刷新扫库。
+- **媒体库文件夹模式 (API)**：按文件夹层级浏览 Emby / Jellyfin / Plex / WebDAV / Samba，支持在线编辑元数据或重命名、二次确认授权删除以及一键刷新扫库。
 - **本地挂载目录模式**：显式挂载指定媒体目录（容器内 `/app/media`），支持面包屑导航、搜索筛选、新建文件夹、重命名、移动到目标目录、HTTP 206 流式即点即播（自动匹配同目录 `.vtt` 字幕）与**二次确认永久删除**。
 
 ### 5. 可选 `fframes` 影院工坊扩展
@@ -46,7 +51,7 @@
           ▼
 smart-media-player (Rust + Axum 轻量非 root 容器)
   ├── smp-core       统一领域模型、AES-256-GCM 密文保险箱、SSRF 校验
-  ├── smp-emby / smp-jellyfin / smp-plex  严格隔离的三方适配器
+  ├── smp-emby / smp-jellyfin / smp-plex / smp-webdav / smp-samba  严格隔离的媒体源适配器
   ├── smp-playback   可观测播放决策引擎 (Direct Play / Remux / Transcode)
   ├── smp-storage    SQLite + SQLx 版本化迁移
   ├── file_manager   受限路径沙箱本地媒体文件管理器
@@ -130,10 +135,12 @@ curl -fsS http://127.0.0.1:18085/api/v1/health
 
 ## 使用说明与重要注意事项
 
-### 1. 连接媒体服务器（Emby / Jellyfin / Plex）
-- 打开顶部「**服务器**」页，选择对应类型（`EMBY` / `JELLYFIN` / `PLEX`）：
+### 1. 连接媒体源（Emby / Jellyfin / Plex / WebDAV / Samba）
+- 打开顶部「**服务器**」页，选择对应类型（`EMBY` / `JELLYFIN` / `PLEX` / `WebDAV` / `Samba (SMB)`）：
   - **Emby / Jellyfin**：填写局域网地址（如 `http://192.168.1.100:8096`），可使用用户名密码或 API Key 登录，建议先点「测试连接」再保存。
   - **Plex**：推荐点击「使用 Plex PIN 授权登录」，在弹出页确认后点「检查授权状态」自动填入令牌，也可直接粘贴局域网 `X-Plex-Token`。
+  - **WebDAV**：填写 WebDAV 目录地址（如 `http://192.168.1.100:5244/dav/Movies`），支持 Alist、Nextcloud 与各类 NAS WebDAV；若开启匿名访问可留空用户名密码。
+  - **Samba (SMB)**：填写 `smb://主机IP/共享名` 或 `smb://主机IP/共享名/子目录`（默认端口 445，可写 `smb://host:445/share`），支持账号密码、可选 Workgroup/Domain 或访客共享。
 
 ### 2. 挂载宿主机现有影片目录时的权限说明（重要！）
 - 如果你要把宿主机上已有的硬盘/媒体目录（例如 `/media/usb/视频文件`）通过 `SMP_MEDIA_DIR` 挂载进来，请先用 `stat /你的媒体目录` 查看目录属主 `Uid / Gid`：
@@ -196,12 +203,12 @@ npm run build
 
 - [系统架构总览](docs/architecture/system-overview.md)
 - [播放决策与字幕管线](docs/architecture/playback-pipeline.md)
-- [媒体服务器适配器设计（Emby / Jellyfin / Plex）](docs/architecture/media-server-adapters.md)
+- [媒体服务器适配器设计（Emby / Jellyfin / Plex / WebDAV / Samba）](docs/architecture/media-server-adapters.md)
 - [硬件加速与软解回退架构](docs/architecture/hardware-acceleration.md)
 - [Docker Compose 部署说明](docs/architecture/docker-deployment.md)
 - [OpenAPI 3.1 接口规范](docs/api/openapi.yaml)
 - [实测格式兼容性矩阵](docs/compatibility/playback-matrix.md)
-- [架构决策记录 ADR-0001](docs/adr/0001-initial-architecture.md) & [ADR-0002](docs/adr/0002-jellyfin-and-file-management.md)
+- [架构决策记录 ADR-0001](docs/adr/0001-initial-architecture.md)、[ADR-0002](docs/adr/0002-jellyfin-and-file-management.md) & [ADR-0003](docs/adr/0003-webdav-samba-and-library-views.md)
 - [第三方组件与许可证清单](docs/THIRD-PARTY-LICENSES.md)
 - [可选 fframes 影院工坊扩展说明](extensions/fframes-studio/README.md)
 

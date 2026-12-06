@@ -11,6 +11,8 @@ pub enum MediaServerType {
     Emby,
     Plex,
     Jellyfin,
+    WebDav,
+    Samba,
 }
 
 impl MediaServerType {
@@ -19,8 +21,30 @@ impl MediaServerType {
             MediaServerType::Emby => "emby",
             MediaServerType::Plex => "plex",
             MediaServerType::Jellyfin => "jellyfin",
+            MediaServerType::WebDav => "webdav",
+            MediaServerType::Samba => "samba",
         }
     }
+}
+
+/// 媒体库排序字段。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaSortBy {
+    Title,
+    DateAdded,
+    DateModified,
+    ReleaseDate,
+    Rating,
+    Runtime,
+}
+
+/// 排序方向（正序 / 倒序）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SortOrder {
+    Asc,
+    Desc,
 }
 
 /// 媒体服务器元信息（不包含任何明文密码或访问令牌）。
@@ -127,6 +151,10 @@ pub struct MediaItem {
     pub has_backdrop: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub date_added: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub date_modified: Option<DateTime<Utc>>,
     pub media_sources: Vec<MediaSource>,
 }
 

@@ -1,6 +1,6 @@
 /**
  * SmartMediaPlayer 统一前端 API 客户端（/api/v1/*）。
- * 前端不直接接触任何 Emby / Jellyfin / Plex 厂商凭据或原始接口。
+ * 前端不直接接触任何 Emby / Jellyfin / Plex / WebDAV / Samba 厂商凭据或原始接口。
  */
 import type {
   AppSettings,
@@ -15,10 +15,12 @@ import type {
   MediaRootInfo,
   MediaServer,
   MediaServerType,
+  MediaSortBy,
   PlaybackCapabilities,
   PlaybackHistoryItem,
   PlaybackMethod,
   PlaybackSession,
+  SortOrder,
   TranscodeJob,
 } from '../types';
 
@@ -62,6 +64,7 @@ export const api = {
     password?: string;
     api_key?: string;
     access_token?: string;
+    domain?: string;
   }) =>
     request<{
       reachable: boolean;
@@ -82,6 +85,7 @@ export const api = {
     api_key?: string;
     access_token?: string;
     client_id?: string;
+    domain?: string;
   }) =>
     request<MediaServer>('/api/v1/servers', {
       method: 'POST',
@@ -121,6 +125,8 @@ export const api = {
     resume?: boolean;
     latest?: boolean;
     folder_mode?: boolean;
+    sort_by?: MediaSortBy;
+    sort_order?: SortOrder;
     start_index?: number;
     limit?: number;
   }) => {
@@ -132,6 +138,8 @@ export const api = {
     if (params.resume) sp.set('resume', 'true');
     if (params.latest) sp.set('latest', 'true');
     if (params.folder_mode) sp.set('folder_mode', 'true');
+    if (params.sort_by) sp.set('sort_by', params.sort_by);
+    if (params.sort_order) sp.set('sort_order', params.sort_order);
     if (params.start_index) sp.set('start_index', String(params.start_index));
     if (params.limit) sp.set('limit', String(params.limit));
     return request<MediaListPage>(`/api/v1/media?${sp.toString()}`);

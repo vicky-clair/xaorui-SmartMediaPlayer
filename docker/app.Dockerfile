@@ -30,7 +30,7 @@ FROM debian:bookworm-slim AS runtime
 ARG APT_MIRROR=mirrors.aliyun.com
 RUN sed -i "s|deb.debian.org|${APT_MIRROR}|g" /etc/apt/sources.list.d/debian.sources 2>/dev/null || true \
     && apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl libx264-164 \
+    && apt-get install -y --no-install-recommends ca-certificates curl libx264-164 smbclient \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd -g 10001 smp && useradd -u 10001 -g smp -m -s /usr/sbin/nologin smp \
     && mkdir -p /app/data /app/config /app/logs /app/web /app/cache/transcode /app/extensions /app/media \
