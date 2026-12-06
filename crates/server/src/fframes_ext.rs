@@ -26,6 +26,7 @@ pub struct FframesClipInfo {
     pub duration_secs: f64,
     pub size_bytes: u64,
     pub playback_url: String,
+    pub download_url: String,
     pub poster_url: Option<String>,
     pub subtitle_url: Option<String>,
     pub created_at: String,
@@ -136,6 +137,7 @@ impl FframesExtension {
 
                 clips.push(FframesClipInfo {
                     playback_url: format!("/api/v1/extensions/fframes/clips/{filename}"),
+                    download_url: format!("/api/v1/extensions/fframes/clips/{filename}?download=1"),
                     filename,
                     preset,
                     title,
@@ -306,6 +308,7 @@ impl FframesExtension {
 
         Ok(FframesClipInfo {
             playback_url: format!("/api/v1/extensions/fframes/clips/{filename}"),
+            download_url: format!("/api/v1/extensions/fframes/clips/{filename}?download=1"),
             filename,
             preset: preset.to_string(),
             title: clean_title.to_string(),
@@ -316,6 +319,104 @@ impl FframesExtension {
             subtitle_url,
             created_at,
         })
+    }
+
+    pub fn clips_dir(&self) -> &Path {
+        &self.clips_dir
+    }
+
+    pub fn is_available(&self) -> bool {
+        self.binary_path.is_some()
+    }
+
+    /// 渲染一个临时 6 秒影院片头至指定路径，供上传短视频前置拼接使用。
+    pub async fn render_temp_intro(
+        &self,
+        out_path: &Path,
+        title: &str,
+        subtitle: &str,
+    ) -> AppResult<()> {
+        let Some(ref bin) = self.binary_path else {
+            return Err(AppError::NotFound(
+                "fframes-studio binary is not installed; disable prepend_intro to render directly"
+                    .into(),
+            ));
+        };
+        let mut args: Vec<String> = vec![
+            "--preset".into(),
+            "cinema-intro".into(),
+            "--title".into(),
+            title.chars().take(60).collect(),
+            "--subtitle".into(),
+            subtitle.chars().take(80).collect(),
+        ];
+        if let Some(ref mdir) = self.media_dir {
+            args.push("--media-dir".into());
+            args.push(mdir.to_string_lossy().into_owned());
+        }
+        args.extend([
+            "render".into(),
+            "-o".into(),
+            out_path.to_string_lossy().into_owned(),
+        ]);
+
+        let output = Command::new(bin)
+            .args(&args)
+            .stdin(Stdio::null())
+            .output()
+            .await
+            .map_err(|e| AppError::Internal(format!("failed running fframes-studio: {e}")))?;
+
+        if !output.status.success() {
+            let err = String::from_utf8_lossy(&output.stderr);
+            return Err(AppError::Internal(format!(
+                "fframes intro render failed: {}",
+                err.lines().last().unwrap_or("unknown error")
+            )));
+        }
+        Ok(())
+    }
+
+    /// 为用户上传并渲染完成的短视频写入 sidecar JSON 并返回统一 `FframesClipInfo`。
+    pub async fn register_uploaded_clip(
+        &self,
+        stem: &str,
+        title: String,
+        subtitle: String,
+        duration_secs: f64,
+        size_bytes: u64,
+        has_poster: bool,
+    ) -> FframesClipInfo {
+        let filename = format!("{stem}.mp4");
+        let created_at = chrono::Utc::now().to_rfc3339();
+        let meta_obj = ClipMeta {
+            preset: "upload".to_string(),
+            title: title.clone(),
+            subtitle: subtitle.clone(),
+            duration_secs,
+            created_at: created_at.clone(),
+        };
+        if let Ok(meta_json) = serde_json::to_string_pretty(&meta_obj) {
+            let _ = tokio::fs::write(self.clips_dir.join(format!("{stem}.json")), meta_json).await;
+        }
+        let poster_url = if has_poster {
+            Some(format!("/api/v1/extensions/fframes/assets/{stem}.png"))
+        } else {
+            None
+        };
+        FframesClipInfo {
+            playback_url: format!("/api/v1/extensions/fframes/clips/{filename}"),
+            download_url: format!("/api/v1/extensions/fframes/clips/{filename}?download=1"),
+            filename,
+            preset: "upload".to_string(),
+            title,
+            subtitle,
+            duration_secs,
+            size_bytes,
+            poster_url,
+            subtitle_url: None,
+            created_at,
+        }
     }
 
     pub async fn delete_clip(&self, filename: &str) -> AppResult<()> {

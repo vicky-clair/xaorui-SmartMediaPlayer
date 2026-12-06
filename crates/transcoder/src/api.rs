@@ -16,7 +16,9 @@ use smp_core::{AppError, ErrorResponse};
 use tokio_util::io::ReaderStream;
 use uuid::Uuid;
 
-use crate::manager::{ExtractSubtitleRequest, StartJobRequest, TranscodeManager};
+use crate::manager::{
+    ExtractSubtitleRequest, RenderStudioClipRequest, StartJobRequest, TranscodeManager,
+};
 
 #[derive(Clone)]
 pub struct TranscoderApiState {
@@ -33,6 +35,7 @@ pub fn build_router(state: TranscoderApiState) -> Router {
         .route("/internal/jobs/{job_id}/cancel", post(cancel_job))
         .route("/internal/jobs/{job_id}/files/{filename}", get(serve_job_file))
         .route("/internal/subtitles/extract", post(extract_subtitle))
+        .route("/internal/studio/render-clip", post(render_studio_clip))
         .layer(middleware::from_fn_with_state(state.clone(), require_internal_token));
 
     Router::new()
@@ -168,6 +171,16 @@ async fn extract_subtitle(
             vtt,
         )
             .into_response(),
+        Err(e) => error_response(e),
+    }
+}
+
+async fn render_studio_clip(
+    State(state): State<TranscoderApiState>,
+    Json(req): Json<RenderStudioClipRequest>,
+) -> Response {
+    match state.manager.render_studio_clip(req).await {
+        Ok(res) => Json(res).into_response(),
         Err(e) => error_response(e),
     }
 }

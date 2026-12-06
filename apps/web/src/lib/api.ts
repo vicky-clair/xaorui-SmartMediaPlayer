@@ -261,6 +261,57 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+  uploadAndRenderStudioClip: (
+    payload: {
+      file: File;
+      title?: string;
+      subtitle?: string;
+      maxHeight: number;
+      prependIntro: boolean;
+      startSecs?: string;
+      durationSecs?: string;
+    },
+    onUploadProgress?: (pct: number) => void,
+  ): Promise<FframesClipInfo> =>
+    new Promise((resolve, reject) => {
+      const form = new FormData();
+      form.append('file', payload.file);
+      if (payload.title?.trim()) form.append('title', payload.title.trim());
+      if (payload.subtitle?.trim()) form.append('subtitle', payload.subtitle.trim());
+      form.append('max_height', String(payload.maxHeight));
+      form.append('prepend_intro', payload.prependIntro ? 'true' : 'false');
+      if (payload.startSecs?.trim()) form.append('start_secs', payload.startSecs.trim());
+      if (payload.durationSecs?.trim()) form.append('duration_secs', payload.durationSecs.trim());
+
+      const xhr = new XMLHttpRequest();
+      xhr.open('POST', '/api/v1/extensions/fframes/render-upload');
+      xhr.upload.onprogress = (evt) => {
+        if (evt.lengthComputable && onUploadProgress) {
+          onUploadProgress(Math.min(100, Math.round((evt.loaded / evt.total) * 100)));
+        }
+      };
+      xhr.onload = () => {
+        const text = xhr.responseText || '';
+        if (xhr.status >= 200 && xhr.status < 300) {
+          try {
+            resolve(JSON.parse(text) as FframesClipInfo);
+          } catch {
+            reject(new Error('无法解析渲染结果'));
+          }
+          return;
+        }
+        let msg = `上传渲染失败 (${xhr.status})`;
+        try {
+          const parsed = JSON.parse(text);
+          if (parsed?.message) msg = parsed.message;
+        } catch {
+          if (text) msg = text;
+        }
+        reject(new Error(msg));
+      };
+      xhr.onerror = () => reject(new Error('网络异常，上传中断'));
+      xhr.send(form);
+    }),
   deleteFframesClip: (filename: string) =>
     request<void>(`/api/v1/extensions/fframes/clips/${encodeURIComponent(filename)}`, {
       method: 'DELETE',

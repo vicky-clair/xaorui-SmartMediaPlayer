@@ -206,8 +206,29 @@ export interface Messages {
     emptyClips: string;
     syncTag: string;
     introTag: string;
+    uploadTag: string;
     vttTag: string;
+    downloadClip: string;
+    copyLink: string;
+    linkCopied: string;
     deleteClip: string;
+    uploadTitle: string;
+    uploadSubtitle: string;
+    pickFileLabel: string;
+    pickFileHint: string;
+    changeFile: string;
+    outputResolution: string;
+    startSecsLabel: string;
+    durationSecsLabel: string;
+    prependIntroLabel: string;
+    uploadAndRenderBtn: string;
+    uploadingPct: (pct: number) => string;
+    renderingUpload: string;
+    uploadSuccessTitle: string;
+    downloadUrlLabel: string;
+    playRenderedNow: string;
+    uploadFailed: string;
+    fileTooLarge: string;
     renderIntroFailed: string;
     renderSyncFailed: string;
     deleteFailed: string;
@@ -514,8 +535,29 @@ const zh: Messages = {
     emptyClips: '尚未生成片头或校准测试片，点击上方按钮即可渲染。',
     syncTag: '同步校准',
     introTag: '影院片头',
+    uploadTag: '本地渲染',
     vttTag: 'WebVTT 字幕',
+    downloadClip: '下载 MP4',
+    copyLink: '复制下载链接',
+    linkCopied: '已复制链接',
     deleteClip: '删除片段',
+    uploadTitle: '上传本地短视频渲染与导出',
+    uploadSubtitle: '从电脑选择短视频上传（≤ 200 MB），经服务器 VAAPI / H.264 渲染封装为快启 MP4，可选拼接 6 秒私人影院片头并生成直链下载',
+    pickFileLabel: '点击或拖拽选择电脑内的短视频',
+    pickFileHint: '支持 MP4 / MOV / MKV / WebM / FLV / TS，单个文件上限 200 MB',
+    changeFile: '更换视频',
+    outputResolution: '输出分辨率',
+    startSecsLabel: '起始秒数（可选）',
+    durationSecsLabel: '截取时长秒（可选）',
+    prependIntroLabel: '在视频开头自动拼接 6 秒自定义影院片头',
+    uploadAndRenderBtn: '上传并渲染成片',
+    uploadingPct: (pct) => `正在上传 ${pct}%...`,
+    renderingUpload: '正在服务器渲染封装成片...',
+    uploadSuccessTitle: '渲染完成，可直接下载或在下方片源库播放/删除',
+    downloadUrlLabel: '下载地址',
+    playRenderedNow: '立即播放',
+    uploadFailed: '上传渲染失败',
+    fileTooLarge: '所选文件超过 200 MB 上限，请选择更小的短视频',
     renderIntroFailed: '渲染影院片头失败',
     renderSyncFailed: '渲染同步校准片失败',
     deleteFailed: '删除失败',
@@ -830,8 +872,29 @@ const en: Messages = {
     emptyClips: 'No rendered clips yet. Generate one above to preview.',
     syncTag: 'Sync Test',
     introTag: 'Cinema Intro',
+    uploadTag: 'Rendered',
     vttTag: 'WebVTT Subs',
+    downloadClip: 'Download MP4',
+    copyLink: 'Copy URL',
+    linkCopied: 'Copied',
     deleteClip: 'Delete clip',
+    uploadTitle: 'Upload & Render Local Short Video',
+    uploadSubtitle: 'Pick a short video from your PC (≤ 200 MB) to render into fast-start H.264/AAC MP4 via VAAPI/x264, optionally prepending a 6s cinema intro with a direct download URL',
+    pickFileLabel: 'Click or drag a local short video here',
+    pickFileHint: 'Supports MP4 / MOV / MKV / WebM / FLV / TS (max 200 MB)',
+    changeFile: 'Change file',
+    outputResolution: 'Target Resolution',
+    startSecsLabel: 'Start sec (optional)',
+    durationSecsLabel: 'Clip length sec (optional)',
+    prependIntroLabel: 'Prepend 6s custom cinema intro before video',
+    uploadAndRenderBtn: 'Upload & Render',
+    uploadingPct: (pct) => `Uploading ${pct}%...`,
+    renderingUpload: 'Rendering on server...',
+    uploadSuccessTitle: 'Render complete! Download below or play/delete in the studio library.',
+    downloadUrlLabel: 'Download URL',
+    playRenderedNow: 'Play Now',
+    uploadFailed: 'Failed to upload and render video',
+    fileTooLarge: 'File exceeds the 200 MB upload limit',
     renderIntroFailed: 'Failed to render cinema intro',
     renderSyncFailed: 'Failed to render sync calibration clip',
     deleteFailed: 'Failed to delete clip',
@@ -1146,8 +1209,29 @@ const ja: Messages = {
     emptyClips: '生成済みクリップはまだありません。上から作成できます。',
     syncTag: '同期テスト',
     introTag: 'シネマイントロ',
+    uploadTag: 'カスタム出力',
     vttTag: 'WebVTT 字幕',
+    downloadClip: 'MP4 ダウンロード',
+    copyLink: 'URL コピー',
+    linkCopied: 'コピー済み',
     deleteClip: '削除',
+    uploadTitle: 'ローカル短編動画をアップロードしてレンダリング',
+    uploadSubtitle: 'PC 内の短編動画（200 MB 以下）をサーバーで H.264/AAC MP4 に変換・任意で 6 秒イントロを結合し、ダウンロード URL を発行します',
+    pickFileLabel: 'クリックまたはドラッグして動画を選択',
+    pickFileHint: 'MP4 / MOV / MKV / WebM / FLV / TS 対応（最大 200 MB）',
+    changeFile: '変更',
+    outputResolution: '出力解像度',
+    startSecsLabel: '開始秒（任意）',
+    durationSecsLabel: '長さ秒（任意）',
+    prependIntroLabel: '先頭に 6 秒のカスタムイントロを自動結合',
+    uploadAndRenderBtn: 'アップロードして生成',
+    uploadingPct: (pct) => `アップロード中 ${pct}%...`,
+    renderingUpload: 'サーバーでレンダリング中...',
+    uploadSuccessTitle: 'レンダリング完了！すぐダウンロードまたは下で再生・削除できます。',
+    downloadUrlLabel: 'ダウンロード URL',
+    playRenderedNow: '今すぐ再生',
+    uploadFailed: 'アップロード・レンダリングに失敗しました',
+    fileTooLarge: 'ファイルサイズが上限（200 MB）を超えています',
     renderIntroFailed: 'イントロの生成に失敗しました',
     renderSyncFailed: '同期テスト映像の生成に失敗しました',
     deleteFailed: '削除に失敗しました',

@@ -231,12 +231,13 @@ export interface AppSettings {
 
 export interface FframesClipInfo {
   filename: string;
-  preset: 'cinema-intro' | 'av-sync' | string;
+  preset: 'cinema-intro' | 'av-sync' | 'upload' | string;
   title: string;
   subtitle: string;
   duration_secs: number;
   size_bytes: number;
   playback_url: string;
+  download_url: string;
   poster_url?: string | null;
   subtitle_url?: string | null;
   created_at: string;

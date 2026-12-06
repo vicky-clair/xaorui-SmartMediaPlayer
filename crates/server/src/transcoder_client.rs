@@ -3,7 +3,9 @@
 
 use bytes::Bytes;
 use smp_core::{AppError, AppResult, HardwareReport, TranscodeJob};
-use smp_transcoder::manager::{ExtractSubtitleRequest, StartJobRequest};
+use smp_transcoder::manager::{
+    ExtractSubtitleRequest, RenderStudioClipRequest, RenderStudioClipResponse, StartJobRequest,
+};
 use std::time::Duration;
 use uuid::Uuid;
 
@@ -226,5 +228,33 @@ impl TranscoderClient {
         resp.text()
             .await
             .map_err(|e| AppError::Transcoder(format!("failed reading extracted VTT: {e}")))
+    }
+
+    /// 调用转码服务渲染工坊上传的短视频（最长 5 分钟超时）。
+    pub async fn render_studio_clip(
+        &self,
+        req: &RenderStudioClipRequest,
+    ) -> AppResult<RenderStudioClipResponse> {
+        let url = format!("{}/internal/studio/render-clip", self.base_url);
+        let resp = self
+            .http
+            .post(&url)
+            .timeout(Duration::from_secs(315))
+            .header("X-Internal-Token", &self.internal_token)
+            .json(req)
+            .send()
+            .await
+            .map_err(|e| AppError::Transcoder(format!("failed invoking studio render: {e}")))?;
+
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(AppError::Transcoder(format!(
+                "studio render failed (HTTP {status}): {text}"
+            )));
+        }
+        resp.json()
+            .await
+            .map_err(|e| AppError::Transcoder(format!("invalid studio render response: {e}")))
     }
 }

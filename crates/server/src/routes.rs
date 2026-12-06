@@ -3,7 +3,7 @@
 
 use axum::{
     body::Body,
-    extract::{Path, Query, State},
+    extract::{DefaultBodyLimit, Multipart, Path, Query, State},
     http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::{delete, get, post},
@@ -23,7 +23,9 @@ use smp_core::{
 };
 use smp_playback::{decide_playback, DecisionRequest};
 use smp_storage::PlaybackHistoryEntry;
-use smp_transcoder::manager::{ExtractSubtitleRequest, StartJobRequest};
+use smp_transcoder::manager::{
+    ExtractSubtitleRequest, RenderStudioClipRequest, StartJobRequest,
+};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use tokio::task::JoinSet;
@@ -91,6 +93,10 @@ pub fn build_app_router(state: AppState, static_dir: Option<PathBuf>) -> Router 
         .route("/settings", get(get_settings).put(update_settings))
         .route("/extensions/fframes", get(fframes_status))
         .route("/extensions/fframes/render", post(fframes_render))
+        .route(
+            "/extensions/fframes/render-upload",
+            post(fframes_render_upload).layer(DefaultBodyLimit::max(210 * 1024 * 1024)),
+        )
         .route(
             "/extensions/fframes/clips/{filename}",
             get(fframes_serve_clip).delete(fframes_delete_clip),
@@ -1777,13 +1783,266 @@ async fn fframes_delete_clip(
     }
 }
 
+const MAX_STUDIO_UPLOAD_BYTES: u64 = 200 * 1024 * 1024;
+
+/// 接收浏览器上传的本地短视频（multipart/form-data，上限 200MB），
+/// 落盘至隔离临时目录后交由内部转码容器渲染为快启 MP4 与封面图，返回可直接播放与下载的成片信息。
+async fn fframes_render_upload(
+    State(state): State<AppState>,
+    mut multipart: Multipart,
+) -> Response {
+    use tokio::io::AsyncWriteExt;
+
+    let uploads_dir = state.fframes.clips_dir().join("_uploads");
+    if let Err(e) = tokio::fs::create_dir_all(&uploads_dir).await {
+        return err_resp(AppError::Internal(format!(
+            "failed preparing studio upload dir: {e}"
+        )));
+    }
+
+    let upload_id = Uuid::new_v4();
+    let mut uploaded_rel: Option<String> = None;
+    let mut uploaded_abs: Option<PathBuf> = None;
+    let mut orig_filename: Option<String> = None;
+    let mut title = String::new();
+    let mut subtitle = String::new();
+    let mut max_height: u32 = 1080;
+    let mut prepend_intro = false;
+    let mut start_secs: Option<f64> = None;
+    let mut duration_secs: Option<f64> = None;
+
+    while let Ok(Some(mut field)) = multipart.next_field().await {
+        let field_name = field.name().unwrap_or("").to_string();
+        match field_name.as_str() {
+            "file" => {
+                let fname = field.file_name().unwrap_or("video.mp4").to_string();
+                let ext = std::path::Path::new(&fname)
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("mp4")
+                    .to_ascii_lowercase();
+                if !matches!(
+                    ext.as_str(),
+                    "mp4" | "mov" | "mkv" | "webm" | "m4v" | "flv" | "ts" | "avi"
+                ) {
+                    if let Some(p) = uploaded_abs.take() {
+                        let _ = tokio::fs::remove_file(p).await;
+                    }
+                    return err_resp(AppError::BadRequest(format!(
+                        "unsupported video extension '.{ext}'; allowed: mp4, mov, mkv, webm, m4v, flv, ts, avi"
+                    )));
+                }
+                orig_filename = Some(fname);
+                let tmp_name = format!("src-{upload_id}.{ext}");
+                let tmp_abs = uploads_dir.join(&tmp_name);
+                let mut file = match tokio::fs::File::create(&tmp_abs).await {
+                    Ok(f) => f,
+                    Err(e) => {
+                        return err_resp(AppError::Internal(format!(
+                            "failed creating temp upload file: {e}"
+                        )));
+                    }
+                };
+                let mut written: u64 = 0;
+                loop {
+                    match field.chunk().await {
+                        Ok(Some(chunk)) => {
+                            written += chunk.len() as u64;
+                            if written > MAX_STUDIO_UPLOAD_BYTES {
+                                drop(file);
+                                let _ = tokio::fs::remove_file(&tmp_abs).await;
+                                return err_resp(AppError::BadRequest(
+                                    "uploaded video exceeds 200 MB limit".into(),
+                                ));
+                            }
+                            if let Err(e) = file.write_all(&chunk).await {
+                                drop(file);
+                                let _ = tokio::fs::remove_file(&tmp_abs).await;
+                                return err_resp(AppError::Internal(format!(
+                                    "failed saving uploaded video: {e}"
+                                )));
+                            }
+                        }
+                        Ok(None) => break,
+                        Err(e) => {
+                            drop(file);
+                            let _ = tokio::fs::remove_file(&tmp_abs).await;
+                            return err_resp(AppError::BadRequest(format!(
+                                "failed reading uploaded file stream: {e}"
+                            )));
+                        }
+                    }
+                }
+                let _ = file.flush().await;
+                if written == 0 {
+                    let _ = tokio::fs::remove_file(&tmp_abs).await;
+                    return err_resp(AppError::BadRequest("uploaded file is empty".into()));
+                }
+                uploaded_rel = Some(format!("_uploads/{tmp_name}"));
+                uploaded_abs = Some(tmp_abs);
+            }
+            "title" => {
+                if let Ok(v) = field.text().await {
+                    title = v.trim().chars().take(60).collect();
+                }
+            }
+            "subtitle" => {
+                if let Ok(v) = field.text().await {
+                    subtitle = v.trim().chars().take(80).collect();
+                }
+            }
+            "max_height" => {
+                if let Ok(v) = field.text().await {
+                    if let Ok(h) = v.trim().parse::<u32>() {
+                        max_height = match h {
+                            0..=540 => 480,
+                            541..=800 => 720,
+                            _ => 1080,
+                        };
+                    }
+                }
+            }
+            "prepend_intro" => {
+                if let Ok(v) = field.text().await {
+                    prepend_intro = matches!(v.trim(), "true" | "1" | "on" | "yes");
+                }
+            }
+            "start_secs" => {
+                if let Ok(v) = field.text().await {
+                    start_secs = v.trim().parse::<f64>().ok().filter(|n| n.is_finite() && *n > 0.0);
+                }
+            }
+            "duration_secs" => {
+                if let Ok(v) = field.text().await {
+                    duration_secs =
+                        v.trim().parse::<f64>().ok().filter(|n| n.is_finite() && *n >= 1.0);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let Some(input_rel_path) = uploaded_rel else {
+        return err_resp(AppError::BadRequest(
+            "missing 'file' field in multipart upload".into(),
+        ));
+    };
+
+    if title.is_empty() {
+        title = orig_filename
+            .as_deref()
+            .and_then(|n| std::path::Path::new(n).file_stem().and_then(|s| s.to_str()))
+            .unwrap_or("自定义短视频")
+            .chars()
+            .take(60)
+            .collect();
+    }
+
+    // 若用户勾选了前置影院片头，先使用 fframes 生成临时 6 秒片头
+    let mut intro_rel_path: Option<String> = None;
+    let mut intro_abs: Option<PathBuf> = None;
+    if prepend_intro && state.fframes.is_available() {
+        let intro_name = format!("intro-{upload_id}.mp4");
+        let intro_path = uploads_dir.join(&intro_name);
+        let intro_sub = if subtitle.is_empty() {
+            format!("{max_height}p  ·  H.264 / AAC  ·  SmartMediaPlayer")
+        } else {
+            subtitle.clone()
+        };
+        if let Err(e) = state
+            .fframes
+            .render_temp_intro(&intro_path, &title, &intro_sub)
+            .await
+        {
+            if let Some(p) = uploaded_abs {
+                let _ = tokio::fs::remove_file(p).await;
+            }
+            return err_resp(e);
+        }
+        intro_rel_path = Some(format!("_uploads/{intro_name}"));
+        intro_abs = Some(intro_path);
+    }
+
+    let ts = Utc::now().timestamp();
+    let short_id = &upload_id.simple().to_string()[..6];
+    let stem = format!("upload-{ts}-{short_id}");
+    let output_filename = format!("{stem}.mp4");
+    let poster_filename = format!("{stem}.png");
+
+    let render_res = state
+        .transcoder
+        .render_studio_clip(&RenderStudioClipRequest {
+            input_rel_path,
+            intro_rel_path,
+            output_filename,
+            poster_filename,
+            max_height,
+            start_secs,
+            duration_secs,
+        })
+        .await;
+
+    // 无论渲染成功或失败，立刻清理上传与临时片头源文件
+    if let Some(p) = uploaded_abs {
+        let _ = tokio::fs::remove_file(p).await;
+    }
+    if let Some(p) = intro_abs {
+        let _ = tokio::fs::remove_file(p).await;
+    }
+
+    match render_res {
+        Ok(res) => {
+            let accel_label = format!("{:?}", res.acceleration).to_uppercase();
+            let final_subtitle = if subtitle.is_empty() {
+                if prepend_intro && state.fframes.is_available() {
+                    format!("{max_height}p · 含影院片头 · {accel_label}")
+                } else {
+                    format!("{max_height}p · H.264 / AAC · {accel_label}")
+                }
+            } else {
+                subtitle
+            };
+            let clip = state
+                .fframes
+                .register_uploaded_clip(
+                    &stem,
+                    title,
+                    final_subtitle,
+                    res.duration_secs,
+                    res.size_bytes,
+                    res.poster_generated,
+                )
+                .await;
+            (StatusCode::CREATED, Json(clip)).into_response()
+        }
+        Err(e) => err_resp(e),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct ClipServeQuery {
+    #[serde(default)]
+    download: Option<String>,
+}
+
+impl ClipServeQuery {
+    fn is_download(&self) -> bool {
+        matches!(
+            self.download.as_deref().map(str::trim),
+            Some("1") | Some("true") | Some("TRUE") | Some("yes")
+        )
+    }
+}
+
 async fn fframes_serve_clip(
     State(state): State<AppState>,
     Path(filename): Path<String>,
+    Query(q): Query<ClipServeQuery>,
     req_headers: HeaderMap,
 ) -> Response {
     use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
+    let is_download = q.is_download();
     let path = match state.fframes.resolve_clip(&filename) {
         Ok(p) => p,
         Err(e) => return err_resp(e),
@@ -1797,31 +2056,33 @@ async fn fframes_serve_clip(
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
 
-    if let Some(range_hdr) = req_headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
-        if let Some(spec) = range_hdr.strip_prefix("bytes=") {
-            let first = spec.split(',').next().unwrap_or("");
-            if let Some((start_s, end_s)) = first.split_once('-') {
-                let start: u64 = start_s.parse().unwrap_or(0);
-                let end: u64 = end_s
-                    .parse::<u64>()
-                    .unwrap_or_else(|_| total_size.saturating_sub(1))
-                    .min(total_size.saturating_sub(1));
-                if start <= end && start < total_size {
-                    let len = end - start + 1;
-                    if file.seek(std::io::SeekFrom::Start(start)).await.is_ok() {
-                        let limited = file.take(len);
-                        let stream = ReaderStream::new(limited);
-                        return Response::builder()
-                            .status(StatusCode::PARTIAL_CONTENT)
-                            .header(header::CONTENT_TYPE, "video/mp4")
-                            .header(header::ACCEPT_RANGES, "bytes")
-                            .header(
-                                header::CONTENT_RANGE,
-                                format!("bytes {start}-{end}/{total_size}"),
-                            )
-                            .header(header::CONTENT_LENGTH, len.to_string())
-                            .body(Body::from_stream(stream))
-                            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    if !is_download {
+        if let Some(range_hdr) = req_headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
+            if let Some(spec) = range_hdr.strip_prefix("bytes=") {
+                let first = spec.split(',').next().unwrap_or("");
+                if let Some((start_s, end_s)) = first.split_once('-') {
+                    let start: u64 = start_s.parse().unwrap_or(0);
+                    let end: u64 = end_s
+                        .parse::<u64>()
+                        .unwrap_or_else(|_| total_size.saturating_sub(1))
+                        .min(total_size.saturating_sub(1));
+                    if start <= end && start < total_size {
+                        let len = end - start + 1;
+                        if file.seek(std::io::SeekFrom::Start(start)).await.is_ok() {
+                            let limited = file.take(len);
+                            let stream = ReaderStream::new(limited);
+                            return Response::builder()
+                                .status(StatusCode::PARTIAL_CONTENT)
+                                .header(header::CONTENT_TYPE, "video/mp4")
+                                .header(header::ACCEPT_RANGES, "bytes")
+                                .header(
+                                    header::CONTENT_RANGE,
+                                    format!("bytes {start}-{end}/{total_size}"),
+                                )
+                                .header(header::CONTENT_LENGTH, len.to_string())
+                                .body(Body::from_stream(stream))
+                                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+                        }
                     }
                 }
             }
@@ -1829,11 +2090,18 @@ async fn fframes_serve_clip(
     }
 
     let stream = ReaderStream::new(file);
-    Response::builder()
+    let mut builder = Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "video/mp4")
         .header(header::ACCEPT_RANGES, "bytes")
-        .header(header::CONTENT_LENGTH, total_size.to_string())
+        .header(header::CONTENT_LENGTH, total_size.to_string());
+    if is_download {
+        builder = builder.header(
+            header::CONTENT_DISPOSITION,
+            format!("attachment; filename=\"{filename}\""),
+        );
+    }
+    builder
         .body(Body::from_stream(stream))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }

@@ -64,6 +64,41 @@ pub struct ExtractSubtitleRequest {
     pub stream_index: Option<i32>,
 }
 
+/// 工坊上传短视频渲染请求（由主服务经内网调用，所有路径严格限定在 `transcode_dir/fframes` 沙箱内）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RenderStudioClipRequest {
+    /// 相对于 `transcode_dir/fframes` 的上传临时文件路径（如 `_uploads/<uuid>.mp4`）
+    pub input_rel_path: String,
+    /// 可选前置拼接的 6 秒影院片头相对路径（如 `_uploads/intro-<uuid>.mp4`）
+    #[serde(default)]
+    pub intro_rel_path: Option<String>,
+    /// 输出成片文件名（单级文件名，如 `upload-1796540000.mp4`）
+    pub output_filename: String,
+    /// 输出封面图文件名（单级文件名，如 `upload-1796540000.png`）
+    pub poster_filename: String,
+    /// 目标分辨率高度（480 / 720 / 1080）
+    #[serde(default = "default_render_height")]
+    pub max_height: u32,
+    /// 可选裁剪起始秒数
+    #[serde(default)]
+    pub start_secs: Option<f64>,
+    /// 可选裁剪持续秒数
+    #[serde(default)]
+    pub duration_secs: Option<f64>,
+}
+
+fn default_render_height() -> u32 {
+    1080
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RenderStudioClipResponse {
+    pub duration_secs: f64,
+    pub size_bytes: u64,
+    pub acceleration: AccelerationMethod,
+    pub poster_generated: bool,
+}
+
 struct ActiveJobRecord {
     job: TranscodeJob,
     cancel_tx: Option<oneshot::Sender<()>>,
@@ -645,6 +680,256 @@ impl TranscodeManager {
             .map_err(|e| AppError::Transcoder(format!("failed to read extracted WebVTT: {e}")))
     }
 
+    /// 渲染工坊上传的本地短视频为快启 H.264/AAC MP4（可选裁剪、可选前置拼接 6 秒影院片头、自动生成 16:9 封面）。
+    /// 优先使用已验证的 Intel VAAPI 硬件编码，失败时自动回退至软件 `libx264`。
+    pub async fn render_studio_clip(
+        &self,
+        req: RenderStudioClipRequest,
+    ) -> AppResult<RenderStudioClipResponse> {
+        let fframes_dir = self.config.transcode_dir.join("fframes");
+        tokio::fs::create_dir_all(&fframes_dir)
+            .await
+            .map_err(|e| AppError::Transcoder(format!("failed creating fframes dir: {e}")))?;
+
+        let input_path = resolve_safe_fframes_rel(&fframes_dir, &req.input_rel_path)?;
+        if !input_path.is_file() {
+            return Err(AppError::NotFound("uploaded source video not found".into()));
+        }
+        let intro_path = match req.intro_rel_path.as_deref().filter(|s| !s.is_empty()) {
+            Some(rel) => {
+                let p = resolve_safe_fframes_rel(&fframes_dir, rel)?;
+                if !p.is_file() {
+                    return Err(AppError::NotFound("intro clip for concatenation not found".into()));
+                }
+                Some(p)
+            }
+            None => None,
+        };
+
+        let out_name = sanitize_single_filename(&req.output_filename, "mp4")?;
+        let poster_name = sanitize_single_filename(&req.poster_filename, "png")?;
+        let out_path = fframes_dir.join(&out_name);
+        let poster_path = fframes_dir.join(&poster_name);
+
+        let target_h = match req.max_height {
+            0..=540 => 480u32,
+            541..=800 => 720u32,
+            _ => 1080u32,
+        };
+        let target_w = match target_h {
+            480 => 854u32,
+            720 => 1280u32,
+            _ => 1920u32,
+        };
+
+        let (src_duration, has_audio) = probe_local_video(&input_path).await?;
+        let start_secs = req.start_secs.filter(|v| v.is_finite() && *v > 0.0);
+        let dur_secs = req
+            .duration_secs
+            .filter(|v| v.is_finite() && *v >= 1.0)
+            .map(|v| v.min(1800.0));
+
+        let hw_report = self.hardware.read().await.clone();
+        let vaapi_dev = first_vaapi_device(&hw_report);
+        let try_vaapi = hw_report.recommended_acceleration == AccelerationMethod::Vaapi
+            && vaapi_dev.is_some();
+
+        let mut active_accel = if try_vaapi {
+            AccelerationMethod::Vaapi
+        } else {
+            AccelerationMethod::Software
+        };
+
+        let build_args = |use_vaapi: bool| -> Vec<String> {
+            let mut args = vec![
+                "-hide_banner".to_string(),
+                "-loglevel".to_string(),
+                "warning".to_string(),
+                "-nostdin".to_string(),
+                "-y".to_string(),
+            ];
+            if use_vaapi {
+                if let Some(ref dev) = vaapi_dev {
+                    args.extend(["-vaapi_device".into(), dev.clone()]);
+                }
+            }
+
+            if let Some(ref intro) = intro_path {
+                args.extend(["-i".into(), intro.to_string_lossy().into_owned()]);
+                if let Some(ss) = start_secs {
+                    args.extend(["-ss".into(), format!("{ss:.3}")]);
+                }
+                if let Some(t) = dur_secs {
+                    args.extend(["-t".into(), format!("{t:.3}")]);
+                }
+                args.extend(["-i".into(), input_path.to_string_lossy().into_owned()]);
+
+                let v_norm = format!(
+                    "scale={target_w}:{target_h}:force_original_aspect_ratio=decrease,pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2:black,setsar=1,fps=30,format=yuv420p"
+                );
+                let v_post = if use_vaapi {
+                    ",format=nv12,hwupload"
+                } else {
+                    ",format=yuv420p"
+                };
+
+                let filter = if has_audio {
+                    format!(
+                        "[0:v]{v_norm}[v0];[1:v]{v_norm}[v1];[0:a]aformat=sample_rates=48000:channel_layouts=stereo[a0];[1:a]aformat=sample_rates=48000:channel_layouts=stereo[a1];[v0][a0][v1][a1]concat=n=2:v=1:a=1[vcat][aout];[vcat]null{v_post}[vout]"
+                    )
+                } else {
+                    let clip_dur = dur_secs.unwrap_or(src_duration.max(1.0));
+                    format!(
+                        "[0:v]{v_norm}[v0];[1:v]{v_norm}[v1];[0:a]aformat=sample_rates=48000:channel_layouts=stereo[a0];anullsrc=r=48000:cl=stereo,atrim=duration={clip_dur:.3}[a1];[v0][a0][v1][a1]concat=n=2:v=1:a=1[vcat][aout];[vcat]null{v_post}[vout]"
+                    )
+                };
+                args.extend([
+                    "-filter_complex".into(),
+                    filter,
+                    "-map".into(),
+                    "[vout]".into(),
+                    "-map".into(),
+                    "[aout]".into(),
+                ]);
+            } else {
+                if let Some(ss) = start_secs {
+                    args.extend(["-ss".into(), format!("{ss:.3}")]);
+                }
+                if let Some(t) = dur_secs {
+                    args.extend(["-t".into(), format!("{t:.3}")]);
+                }
+                args.extend(["-i".into(), input_path.to_string_lossy().into_owned()]);
+                args.extend(["-map".into(), "0:v:0".into()]);
+                if has_audio {
+                    args.extend(["-map".into(), "0:a:0?".into()]);
+                }
+                let vf = if use_vaapi {
+                    format!("scale=-2:'min(ih,{target_h})',format=nv12,hwupload")
+                } else {
+                    format!("scale=-2:'min(ih,{target_h})',format=yuv420p")
+                };
+                args.extend(["-vf".into(), vf]);
+            }
+
+            if use_vaapi {
+                let qp = match target_h {
+                    480 => "26",
+                    720 => "24",
+                    _ => "22",
+                };
+                args.extend([
+                    "-c:v".into(),
+                    "h264_vaapi".into(),
+                    "-rc_mode".into(),
+                    "CQP".into(),
+                    "-qp".into(),
+                    qp.into(),
+                ]);
+            } else {
+                let crf = match target_h {
+                    480 => "24",
+                    720 => "22",
+                    _ => "21",
+                };
+                args.extend([
+                    "-c:v".into(),
+                    "libx264".into(),
+                    "-preset".into(),
+                    "veryfast".into(),
+                    "-profile:v".into(),
+                    "high".into(),
+                    "-level".into(),
+                    "4.1".into(),
+                    "-crf".into(),
+                    crf.into(),
+                ]);
+            }
+
+            if has_audio || intro_path.is_some() {
+                args.extend([
+                    "-c:a".into(),
+                    "aac".into(),
+                    "-ac".into(),
+                    "2".into(),
+                    "-b:a".into(),
+                    "192k".into(),
+                    "-ar".into(),
+                    "48000".into(),
+                ]);
+            } else {
+                args.push("-an".into());
+            }
+
+            args.extend([
+                "-sn".into(),
+                "-movflags".into(),
+                "+faststart".into(),
+                out_path.to_string_lossy().into_owned(),
+            ]);
+            args
+        };
+
+        info!(
+            output = %out_name,
+            max_height = target_h,
+            prepend_intro = intro_path.is_some(),
+            accel = ?active_accel,
+            "Rendering uploaded studio clip via FFmpeg"
+        );
+
+        let first_out = run_ffmpeg_with_timeout(&build_args(try_vaapi), 300).await;
+        if let Err(hw_err) = first_out {
+            if try_vaapi {
+                warn!(error = %hw_err, "VAAPI studio render failed; retrying with software libx264");
+                let _ = tokio::fs::remove_file(&out_path).await;
+                active_accel = AccelerationMethod::Software;
+                run_ffmpeg_with_timeout(&build_args(false), 300).await?;
+            } else {
+                return Err(hw_err);
+            }
+        }
+
+        let (final_dur, _) = probe_local_video(&out_path)
+            .await
+            .unwrap_or((src_duration.max(1.0), has_audio));
+
+        // 抽取一帧 16:9 缩略图封面（若前置拼接了 6 秒片头，优先取正片第 1 秒）
+        let poster_ts = if intro_path.is_some() && final_dur > 7.5 {
+            7.0
+        } else {
+            (final_dur * 0.2).clamp(0.2, 2.0)
+        };
+        let poster_args = vec![
+            "-hide_banner".to_string(),
+            "-loglevel".to_string(),
+            "error".to_string(),
+            "-nostdin".to_string(),
+            "-y".to_string(),
+            "-ss".to_string(),
+            format!("{poster_ts:.2}"),
+            "-i".to_string(),
+            out_path.to_string_lossy().into_owned(),
+            "-frames:v".to_string(),
+            "1".to_string(),
+            "-vf".to_string(),
+            "scale=640:-2".to_string(),
+            poster_path.to_string_lossy().into_owned(),
+        ];
+        let poster_generated =
+            run_ffmpeg_with_timeout(&poster_args, 25).await.is_ok() && poster_path.exists();
+
+        let meta = tokio::fs::metadata(&out_path)
+            .await
+            .map_err(|e| AppError::Transcoder(format!("rendered output missing: {e}")))?;
+
+        Ok(RenderStudioClipResponse {
+            duration_secs: final_dur,
+            size_bytes: meta.len(),
+            acceleration: active_accel,
+            poster_generated,
+        })
+    }
+
     async fn update_job<F: FnOnce(&mut TranscodeJob)>(&self, job_id: Uuid, f: F) {
         let mut guard = self.jobs.write().await;
         if let Some(rec) = guard.get_mut(&job_id) {
@@ -730,9 +1015,134 @@ async fn sweep_orphan_job_dirs(transcode_dir: &Path) {
     }
 }
 
+async fn run_ffmpeg_with_timeout(args: &[String], timeout_secs: u64) -> AppResult<()> {
+    let output = tokio::time::timeout(
+        Duration::from_secs(timeout_secs),
+        Command::new("ffmpeg")
+            .args(args)
+            .stdin(Stdio::null())
+            .output(),
+    )
+    .await
+    .map_err(|_| AppError::Transcoder("studio render timed out".into()))?
+    .map_err(|e| AppError::Transcoder(format!("failed spawning ffmpeg: {e}")))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let tail = stderr
+            .lines()
+            .rev()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("ffmpeg exited with non-zero status");
+        return Err(AppError::Transcoder(format!("studio render failed: {tail}")));
+    }
+    Ok(())
+}
+
+/// 使用 ffprobe 检测本地上传短视频的时长与是否包含音轨。
+async fn probe_local_video(path: &Path) -> AppResult<(f64, bool)> {
+    let out = tokio::time::timeout(
+        Duration::from_secs(20),
+        Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration:stream=codec_type",
+                "-of",
+                "json",
+                &path.to_string_lossy(),
+            ])
+            .stdin(Stdio::null())
+            .output(),
+    )
+    .await
+    .map_err(|_| AppError::Transcoder("ffprobe timed out on uploaded file".into()))?
+    .map_err(|e| AppError::Transcoder(format!("failed invoking ffprobe: {e}")))?;
+
+    if !out.status.success() {
+        return Err(AppError::BadRequest(
+            "uploaded file is not a valid video readable by FFmpeg".into(),
+        ));
+    }
+
+    let val: serde_json::Value = serde_json::from_slice(&out.stdout)
+        .map_err(|e| AppError::Transcoder(format!("invalid ffprobe json: {e}")))?;
+    let duration = val["format"]["duration"]
+        .as_str()
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|d| d.is_finite() && *d > 0.0)
+        .unwrap_or(0.0);
+    let streams = val["streams"].as_array();
+    let has_video = streams
+        .map(|arr| arr.iter().any(|s| s["codec_type"].as_str() == Some("video")))
+        .unwrap_or(false);
+    if !has_video {
+        return Err(AppError::BadRequest(
+            "uploaded file contains no video stream".into(),
+        ));
+    }
+    let has_audio = streams
+        .map(|arr| arr.iter().any(|s| s["codec_type"].as_str() == Some("audio")))
+        .unwrap_or(false);
+    Ok((duration, has_audio))
+}
+
+fn sanitize_single_filename(name: &str, expected_ext: &str) -> AppResult<String> {
+    if name.is_empty()
+        || name.contains("..")
+        || name.contains('/')
+        || name.contains('\\')
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        || !name.ends_with(&format!(".{expected_ext}"))
+    {
+        return Err(AppError::SecurityViolation(format!(
+            "invalid studio filename '{name}'"
+        )));
+    }
+    Ok(name.to_string())
+}
+
+fn resolve_safe_fframes_rel(fframes_dir: &Path, rel: &str) -> AppResult<PathBuf> {
+    if rel.is_empty() || rel.contains("..") || rel.contains('\\') || rel.starts_with('/') {
+        return Err(AppError::SecurityViolation(
+            "invalid studio relative path".into(),
+        ));
+    }
+    let mut path = fframes_dir.to_path_buf();
+    for seg in rel.split('/') {
+        if seg.is_empty()
+            || seg == "."
+            || seg == ".."
+            || !seg
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        {
+            return Err(AppError::SecurityViolation(
+                "invalid studio path segment".into(),
+            ));
+        }
+        path.push(seg);
+    }
+    Ok(path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn studio_path_sanitizers_block_traversal() {
+        let base = PathBuf::from("/app/cache/transcode/fframes");
+        assert!(resolve_safe_fframes_rel(&base, "_uploads/test-123.mp4").is_ok());
+        assert!(resolve_safe_fframes_rel(&base, "../secret.key").is_err());
+        assert!(resolve_safe_fframes_rel(&base, "/etc/passwd").is_err());
+        assert!(sanitize_single_filename("upload-123.mp4", "mp4").is_ok());
+        assert!(sanitize_single_filename("upload-123.sh", "mp4").is_err());
+        assert!(sanitize_single_filename("../evil.mp4", "mp4").is_err());
+    }
 
     #[tokio::test]
     async fn sweep_orphan_dirs_keeps_fframes_and_subtitles() {

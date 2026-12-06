@@ -23,7 +23,7 @@ license = "MIT"
 [workspace.dependencies]
 anyhow = "1.0"
 async-trait = "0.1"
-axum = { version = "0.8", features = ["macros"] }
+axum = { version = "0.8", features = ["macros", "multipart"] }
 aes-gcm = "0.10"
 base64 = "0.22"
 bytes = "1.10"

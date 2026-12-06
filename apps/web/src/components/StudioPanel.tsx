@@ -1,16 +1,24 @@
 /**
- * 影院工坊面板（可选 fframes 扩展 UI）：在线定制私人影院片头与音画/WebVTT 字幕同步校准测试片。
+ * 影院工坊面板（可选 fframes 扩展 UI）：
+ * 1) 支持从电脑上传短视频并渲染导出（可选拼接 6 秒影院片头、缩放分辨率与时间裁剪），提供直链下载；
+ * 2) 在线定制私人影院片头与音画/WebVTT 字幕同步校准测试片；
+ * 3) 在片源列表中统一展示、播放、下载与删除全部成片。
  */
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Captions,
+  Check,
   Clapperboard,
   Clock,
+  Copy,
+  Download,
+  Film,
   Loader2,
   Play,
   Radio,
   Sparkles,
   Trash2,
+  Upload,
   Volume2,
 } from 'lucide-react';
 import type { FframesClipInfo, FframesStatus } from '../types';
@@ -40,8 +48,79 @@ export const StudioPanel: React.FC<StudioPanelProps> = ({
   const [introSubtitle, setIntroSubtitle] = useState(t.studio.templates[0].subtitle);
   const [dirty, setDirty] = useState(false);
   const [draftMode, setDraftMode] = useState(false);
-  const [renderingPreset, setRenderingPreset] = useState<'cinema-intro' | 'av-sync' | null>(null);
+  const [renderingPreset, setRenderingPreset] = useState<'cinema-intro' | 'av-sync' | 'upload' | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  // 本地短视频上传渲染表单状态
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const [uploadFile, setUploadFile] = useState<File | null>(null);
+  const [uploadTitle, setUploadTitle] = useState('');
+  const [uploadSubtitle, setUploadSubtitle] = useState('');
+  const [uploadHeight, setUploadHeight] = useState<number>(1080);
+  const [uploadStartSecs, setUploadStartSecs] = useState('');
+  const [uploadDurationSecs, setUploadDurationSecs] = useState('');
+  const [prependIntro, setPrependIntro] = useState(false);
+  const [uploadPct, setUploadPct] = useState<number>(0);
+  const [dragOver, setDragOver] = useState(false);
+  const [lastRenderedClip, setLastRenderedClip] = useState<FframesClipInfo | null>(null);
+  const [copiedUrl, setCopiedUrl] = useState(false);
+
+  const pickVideoFile = (file: File | null | undefined) => {
+    if (!file) return;
+    if (file.size > 200 * 1024 * 1024) {
+      setErrorMsg(t.studio.fileTooLarge);
+      return;
+    }
+    setErrorMsg(null);
+    setUploadFile(file);
+    const stem = file.name.replace(/\.[^.]+$/, '').slice(0, 60);
+    setUploadTitle(stem);
+  };
+
+  const handleUploadRender = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!uploadFile) return;
+    setRenderingPreset('upload');
+    setUploadPct(0);
+    setErrorMsg(null);
+    setLastRenderedClip(null);
+    try {
+      const clip = await api.uploadAndRenderStudioClip(
+        {
+          file: uploadFile,
+          title: uploadTitle.trim() || undefined,
+          subtitle: uploadSubtitle.trim() || undefined,
+          maxHeight: uploadHeight,
+          prependIntro: prependIntro && available,
+          startSecs: uploadStartSecs.trim() || undefined,
+          durationSecs: uploadDurationSecs.trim() || undefined,
+        },
+        (pct) => setUploadPct(pct),
+      );
+      setLastRenderedClip(clip);
+      setUploadFile(null);
+      setUploadStartSecs('');
+      setUploadDurationSecs('');
+      if (fileInputRef.current) fileInputRef.current.value = '';
+      await onRefresh();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : t.studio.uploadFailed);
+    } finally {
+      setRenderingPreset(null);
+      setUploadPct(0);
+    }
+  };
+
+  const handleCopyDownloadUrl = async (downloadUrl: string) => {
+    const absUrl = `${window.location.origin}${downloadUrl}`;
+    try {
+      await navigator.clipboard.writeText(absUrl);
+      setCopiedUrl(true);
+      window.setTimeout(() => setCopiedUrl(false), 2000);
+    } catch {
+      // ignore clipboard errors on non-https LAN origins
+    }
+  };
 
   useEffect(() => {
     if (!dirty) {
@@ -135,6 +214,255 @@ export const StudioPanel: React.FC<StudioPanelProps> = ({
           {errorMsg}
         </div>
       )}
+
+      {/* Upload Local Short Video & Render Export Card */}
+      <form
+        onSubmit={handleUploadRender}
+        className="rounded-2xl border p-5 sm:p-6 shadow-sm smp-surface space-y-4"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-violet-500/30 bg-violet-500/15 text-violet-400">
+              <Upload className="h-5 w-5" />
+            </div>
+            <div>
+              <h2 className="text-base font-semibold smp-text-strong">{t.studio.uploadTitle}</h2>
+              <p className="text-xs smp-muted">{t.studio.uploadSubtitle}</p>
+            </div>
+          </div>
+        </div>
+
+        {/* File Dropzone */}
+        <input
+          ref={fileInputRef}
+          type="file"
+          accept=".mp4,.mov,.mkv,.webm,.m4v,.flv,.ts,.avi,video/*"
+          className="hidden"
+          onChange={(e) => pickVideoFile(e.target.files?.[0])}
+        />
+        <div
+          role="button"
+          tabIndex={0}
+          onClick={() => fileInputRef.current?.click()}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              fileInputRef.current?.click();
+            }
+          }}
+          onDragOver={(e) => {
+            e.preventDefault();
+            setDragOver(true);
+          }}
+          onDragLeave={() => setDragOver(false)}
+          onDrop={(e) => {
+            e.preventDefault();
+            setDragOver(false);
+            pickVideoFile(e.dataTransfer.files?.[0]);
+          }}
+          className={`flex cursor-pointer flex-wrap items-center justify-between gap-3 rounded-xl border-2 border-dashed px-4 py-4 transition ${
+            dragOver ? 'smp-accent-soft' : 'smp-surface-2 hover:opacity-95'
+          }`}
+          style={{ borderColor: dragOver ? 'var(--smp-accent)' : 'var(--smp-border-strong)' }}
+        >
+          <div className="flex items-center gap-3 min-w-0">
+            <Film className="h-6 w-6 shrink-0 smp-accent-text" />
+            <div className="min-w-0">
+              {uploadFile ? (
+                <>
+                  <div className="truncate text-sm font-semibold smp-text-strong">
+                    {uploadFile.name}
+                  </div>
+                  <div className="text-xs smp-muted">{formatBytes(uploadFile.size)}</div>
+                </>
+              ) : (
+                <>
+                  <div className="text-sm font-medium smp-text-strong">
+                    {t.studio.pickFileLabel}
+                  </div>
+                  <div className="text-xs smp-subtle">{t.studio.pickFileHint}</div>
+                </>
+              )}
+            </div>
+          </div>
+          {uploadFile && (
+            <span className="shrink-0 whitespace-nowrap rounded-lg border px-3 py-1 text-xs font-medium smp-btn-ghost">
+              {t.studio.changeFile}
+            </span>
+          )}
+        </div>
+
+        {/* Render Options Grid */}
+        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
+          <div className="lg:col-span-2">
+            <label className="mb-1 block text-xs smp-muted">{t.studio.mainTitleLabel}</label>
+            <input
+              maxLength={60}
+              value={uploadTitle}
+              onChange={(e) => setUploadTitle(e.target.value)}
+              placeholder={t.studio.mainTitlePlaceholder}
+              className="w-full rounded-xl border px-3 py-2 text-sm focus:outline-none smp-input"
+            />
+          </div>
+          <div>
+            <label className="mb-1 block text-xs smp-muted">{t.studio.outputResolution}</label>
+            <select
+              value={uploadHeight}
+              onChange={(e) => setUploadHeight(Number(e.target.value))}
+              className="w-full rounded-xl border px-3 py-2 text-sm focus:outline-none smp-input"
+            >
+              <option value={1080}>1080p (Full HD)</option>
+              <option value={720}>720p (HD)</option>
+              <option value={480}>480p (SD)</option>
+            </select>
+          </div>
+          <div>
+            <label className="mb-1 block text-xs smp-muted">{t.studio.startSecsLabel}</label>
+            <input
+              type="number"
+              min="0"
+              step="0.5"
+              value={uploadStartSecs}
+              onChange={(e) => setUploadStartSecs(e.target.value)}
+              placeholder="0"
+              className="w-full rounded-xl border px-3 py-2 text-sm focus:outline-none smp-input"
+            />
+          </div>
+          <div>
+            <label className="mb-1 block text-xs smp-muted">{t.studio.durationSecsLabel}</label>
+            <input
+              type="number"
+              min="1"
+              max="1800"
+              step="1"
+              value={uploadDurationSecs}
+              onChange={(e) => setUploadDurationSecs(e.target.value)}
+              placeholder="全片"
+              className="w-full rounded-xl border px-3 py-2 text-sm focus:outline-none smp-input"
+            />
+          </div>
+        </div>
+
+        <div className="grid gap-3 sm:grid-cols-2 items-center">
+          <div>
+            <label className="mb-1 block text-xs smp-muted">{t.studio.subTitleLabel}</label>
+            <input
+              maxLength={80}
+              value={uploadSubtitle}
+              onChange={(e) => setUploadSubtitle(e.target.value)}
+              placeholder={t.studio.subTitlePlaceholder}
+              className="w-full rounded-xl border px-3 py-2 text-sm focus:outline-none smp-input"
+            />
+          </div>
+          {available && (
+            <label className="mt-4 flex items-center gap-2 text-xs cursor-pointer smp-muted">
+              <input
+                type="checkbox"
+                checked={prependIntro}
+                onChange={(e) => setPrependIntro(e.target.checked)}
+                style={{ accentColor: 'var(--smp-accent)' }}
+              />
+              <span>{t.studio.prependIntroLabel}</span>
+            </label>
+          )}
+        </div>
+
+        {/* Upload / Render Progress Bar */}
+        {renderingPreset === 'upload' && (
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between text-xs smp-muted">
+              <span>
+                {uploadPct < 100 ? t.studio.uploadingPct(uploadPct) : t.studio.renderingUpload}
+              </span>
+              <span className="font-mono">{uploadPct}%</span>
+            </div>
+            <div className="h-2 w-full overflow-hidden rounded-full smp-surface-2">
+              <div
+                className="h-full transition-all duration-200"
+                style={{
+                  width: `${uploadPct < 100 ? uploadPct : 100}%`,
+                  backgroundColor: 'var(--smp-accent)',
+                }}
+              />
+            </div>
+          </div>
+        )}
+
+        {/* Render Success Banner with Direct Download URL */}
+        {lastRenderedClip && (
+          <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-4 space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="text-xs font-semibold text-emerald-500">
+                {t.studio.uploadSuccessTitle}
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => onPlayClip(lastRenderedClip)}
+                  className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-3 py-1.5 text-xs font-semibold smp-btn-primary"
+                >
+                  <Play className="h-3.5 w-3.5 fill-current" />
+                  {t.studio.playRenderedNow}
+                </button>
+                <a
+                  href={lastRenderedClip.download_url}
+                  download={lastRenderedClip.filename}
+                  className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg bg-emerald-500 px-3 py-1.5 text-xs font-semibold text-slate-950 hover:bg-emerald-400 transition"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  {t.studio.downloadClip} ({formatBytes(lastRenderedClip.size_bytes)})
+                </a>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 rounded-lg border border-emerald-500/20 bg-black/20 px-3 py-2 text-xs">
+              <span className="shrink-0 smp-muted">{t.studio.downloadUrlLabel}:</span>
+              <code className="min-w-0 flex-1 truncate font-mono text-emerald-400">
+                {`${window.location.origin}${lastRenderedClip.download_url}`}
+              </code>
+              <button
+                type="button"
+                onClick={() => void handleCopyDownloadUrl(lastRenderedClip.download_url)}
+                className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border px-2 py-1 text-[11px] font-medium smp-btn-ghost"
+              >
+                {copiedUrl ? (
+                  <>
+                    <Check className="h-3 w-3 text-emerald-400" />
+                    {t.studio.linkCopied}
+                  </>
+                ) : (
+                  <>
+                    <Copy className="h-3 w-3" />
+                    {t.studio.copyLink}
+                  </>
+                )}
+              </button>
+            </div>
+          </div>
+        )}
+
+        <div
+          className="flex items-center justify-end border-t pt-4"
+          style={{ borderColor: 'var(--smp-border)' }}
+        >
+          <button
+            type="submit"
+            disabled={!uploadFile || renderingPreset !== null}
+            className="inline-flex shrink-0 items-center gap-2 whitespace-nowrap rounded-xl px-5 py-2 text-xs font-semibold disabled:opacity-50 transition smp-btn-primary"
+          >
+            {renderingPreset === 'upload' ? (
+              <>
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                {uploadPct < 100 ? t.studio.uploadingPct(uploadPct) : t.studio.renderingUpload}
+              </>
+            ) : (
+              <>
+                <Upload className="h-3.5 w-3.5" />
+                {t.studio.uploadAndRenderBtn}
+              </>
+            )}
+          </button>
+        </div>
+      </form>
 
       {/* Two Clean Generator Cards */}
       <div className="grid gap-5 lg:grid-cols-2">
@@ -329,6 +657,8 @@ export const StudioPanel: React.FC<StudioPanelProps> = ({
           <div className="grid gap-5 sm:grid-cols-2 lg:grid-cols-3">
             {clips.map((clip) => {
               const isSync = clip.preset === 'av-sync';
+              const isUpload = clip.preset === 'upload';
+              const dlUrl = clip.download_url || `${clip.playback_url}?download=1`;
               return (
                 <div
                   key={clip.filename}
@@ -348,6 +678,8 @@ export const StudioPanel: React.FC<StudioPanelProps> = ({
                       <div className="flex h-full w-full items-center justify-center">
                         {isSync ? (
                           <Radio className="h-10 w-10 text-amber-400/60" />
+                        ) : isUpload ? (
+                          <Film className="h-10 w-10 text-violet-400/60" />
                         ) : (
                           <Clapperboard className="h-10 w-10 text-sky-400/60" />
                         )}
@@ -368,10 +700,16 @@ export const StudioPanel: React.FC<StudioPanelProps> = ({
                         className={`rounded-md px-2 py-0.5 text-[11px] font-medium backdrop-blur-md ${
                           isSync
                             ? 'bg-amber-500/30 text-amber-100 border border-amber-400/35'
-                            : 'bg-sky-500/30 text-sky-100 border border-sky-400/35'
+                            : isUpload
+                              ? 'bg-violet-500/30 text-violet-100 border border-violet-400/35'
+                              : 'bg-sky-500/30 text-sky-100 border border-sky-400/35'
                         }`}
                       >
-                        {isSync ? t.studio.syncTag : t.studio.introTag}
+                        {isSync
+                          ? t.studio.syncTag
+                          : isUpload
+                            ? t.studio.uploadTag
+                            : t.studio.introTag}
                       </span>
                       {clip.subtitle_url && (
                         <span className="rounded-md bg-emerald-500/30 border border-emerald-400/35 px-2 py-0.5 text-[11px] text-emerald-100 backdrop-blur-md">
@@ -397,14 +735,25 @@ export const StudioPanel: React.FC<StudioPanelProps> = ({
                         H.264 / AAC · {formatBytes(clip.size_bytes)}
                       </div>
                     </div>
-                    <button
-                      type="button"
-                      onClick={(e) => handleDelete(e, clip.filename)}
-                      className="rounded-lg p-1.5 smp-subtle hover:bg-red-500/15 hover:text-red-500 transition"
-                      title={t.studio.deleteClip}
-                    >
-                      <Trash2 className="h-4 w-4" />
-                    </button>
+                    <div className="flex shrink-0 items-center gap-1">
+                      <a
+                        href={dlUrl}
+                        download={clip.filename}
+                        onClick={(e) => e.stopPropagation()}
+                        className="rounded-lg p-1.5 smp-subtle hover:bg-emerald-500/15 hover:text-emerald-500 transition"
+                        title={t.studio.downloadClip}
+                      >
+                        <Download className="h-4 w-4" />
+                      </a>
+                      <button
+                        type="button"
+                        onClick={(e) => handleDelete(e, clip.filename)}
+                        className="rounded-lg p-1.5 smp-subtle hover:bg-red-500/15 hover:text-red-500 transition"
+                        title={t.studio.deleteClip}
+                      >
+                        <Trash2 className="h-4 w-4" />
+                      </button>
+                    </div>
                   </div>
                 </div>
               );
