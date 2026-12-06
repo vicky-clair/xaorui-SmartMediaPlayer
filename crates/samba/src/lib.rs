@@ -58,10 +58,19 @@ impl TempAuthFile {
         let filename = format!("smp-smb-{}.auth", Uuid::new_v4());
         let path = std::env::temp_dir().join(filename);
         let mut content = String::new();
-        content.push_str(&format!("username={}\n", creds.username.replace(['\r', '\n'], "")));
-        content.push_str(&format!("password={}\n", creds.password.replace(['\r', '\n'], "")));
+        content.push_str(&format!(
+            "username={}\n",
+            creds.username.replace(['\r', '\n'], "")
+        ));
+        content.push_str(&format!(
+            "password={}\n",
+            creds.password.replace(['\r', '\n'], "")
+        ));
         if !creds.domain.trim().is_empty() {
-            content.push_str(&format!("domain={}\n", creds.domain.replace(['\r', '\n'], "")));
+            content.push_str(&format!(
+                "domain={}\n",
+                creds.domain.replace(['\r', '\n'], "")
+            ));
         }
         tokio::fs::write(&path, content.as_bytes())
             .await
@@ -633,7 +642,9 @@ impl MediaServerAdapter for SambaAdapter {
                 .map(|e| Self::entry_to_media_item(conn.server.id, e, Vec::new()))
                 .collect()
         } else {
-            let entries = self.list_recursive_entries(conn, &base_dir, 3, None).await?;
+            let entries = self
+                .list_recursive_entries(conn, &base_dir, 3, None)
+                .await?;
             entries
                 .iter()
                 .map(|e| Self::entry_to_media_item(conn.server.id, e, Vec::new()))
@@ -650,7 +661,12 @@ impl MediaServerAdapter for SambaAdapter {
         } else {
             SortOrder::Asc
         });
-        sort_media_items(&mut items, sort_by, sort_order, query.folder_mode || has_search);
+        sort_media_items(
+            &mut items,
+            sort_by,
+            sort_order,
+            query.folder_mode || has_search,
+        );
 
         let total = items.len() as u64;
         let start = query.start_index as usize;
@@ -674,7 +690,9 @@ impl MediaServerAdapter for SambaAdapter {
     ) -> AppResult<MediaItem> {
         let rel_path = Self::decode_id(external_item_id)?;
         if rel_path.is_empty() {
-            return Err(AppError::NotFound("cannot inspect SMB root as media item".into()));
+            return Err(AppError::NotFound(
+                "cannot inspect SMB root as media item".into(),
+            ));
         }
         let creds = Self::parse_creds(&conn.access_token);
         let parent_dir = parent_rel_path(&rel_path);
@@ -732,7 +750,9 @@ impl MediaServerAdapter for SambaAdapter {
         _external_item_id: &str,
         _kind: ImageKind,
     ) -> AppResult<ResolvedUpstreamStream> {
-        Err(AppError::NotFound("Samba does not provide poster images".into()))
+        Err(AppError::NotFound(
+            "Samba does not provide poster images".into(),
+        ))
     }
 
     async fn report_playback_started(
@@ -765,7 +785,11 @@ impl MediaServerAdapter for SambaAdapter {
         external_item_id: &str,
         update: &UpdateMediaItemMetadata,
     ) -> AppResult<MediaItem> {
-        let Some(new_title) = update.title.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        let Some(new_title) = update
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
         else {
             return self.get_media_item(conn, external_item_id).await;
         };
@@ -787,8 +811,12 @@ impl MediaServerAdapter for SambaAdapter {
         };
         let old_full = Self::full_share_subpath(&target, &rel_path)?.replace('/', "\\");
         let new_full = Self::full_share_subpath(&target, &new_rel)?.replace('/', "\\");
-        Self::run_smb_cmd(&target, &creds, &format!("rename \"{old_full}\" \"{new_full}\""))
-            .await?;
+        Self::run_smb_cmd(
+            &target,
+            &creds,
+            &format!("rename \"{old_full}\" \"{new_full}\""),
+        )
+        .await?;
         self.invalidate_cache(&conn.server.base_url).await;
 
         let new_id = Self::encode_id(&new_rel);
@@ -830,7 +858,9 @@ impl MediaServerAdapter for SambaAdapter {
 
 fn sanitize_smb_rel_path(raw: &str) -> AppResult<String> {
     if raw.contains('\0') || raw.contains('"') || raw.contains('\r') || raw.contains('\n') {
-        return Err(AppError::SecurityViolation("invalid characters in SMB path".into()));
+        return Err(AppError::SecurityViolation(
+            "invalid characters in SMB path".into(),
+        ));
     }
     let normalized = raw.replace('\\', "/");
     let trimmed = normalized.trim().trim_matches('/');
@@ -843,7 +873,9 @@ fn sanitize_smb_rel_path(raw: &str) -> AppResult<String> {
             continue;
         }
         if seg == ".." {
-            return Err(AppError::SecurityViolation("SMB path traversal blocked".into()));
+            return Err(AppError::SecurityViolation(
+                "SMB path traversal blocked".into(),
+            ));
         }
         clean.push(seg);
     }
@@ -985,10 +1017,7 @@ fn strip_trailing_whitespace_tokens(s: &str, count: usize) -> Option<&str> {
             return None;
         }
         // 剥离最后一个非空白 token
-        let idx = rest
-            .rfind(|c: char| c.is_whitespace())
-            .map(|pos| pos)
-            .unwrap_or(0);
+        let idx = rest.rfind(|c: char| c.is_whitespace()).unwrap_or(0);
         if idx == 0 && !rest.starts_with(char::is_whitespace) {
             return None;
         }
@@ -1109,7 +1138,10 @@ mod tests {
     #[test]
     fn encode_decode_smb_id_blocks_traversal() {
         let id = SambaAdapter::encode_id("Movies/2025/test.mp4");
-        assert_eq!(SambaAdapter::decode_id(&id).unwrap(), "Movies/2025/test.mp4");
+        assert_eq!(
+            SambaAdapter::decode_id(&id).unwrap(),
+            "Movies/2025/test.mp4"
+        );
         let bad = B64_URL.encode(b"../etc/passwd");
         assert!(SambaAdapter::decode_id(&bad).is_err());
     }

@@ -242,14 +242,34 @@ impl SubtitleStream {
     pub fn codec_is_text_based(codec: &str) -> bool {
         matches!(
             codec.to_ascii_lowercase().as_str(),
-            "srt" | "subrip" | "vtt" | "webvtt" | "ass" | "ssa" | "mov_text" | "tx3g" | "smi" | "sami" | "ttml" | "dfxp" | "text"
+            "srt"
+                | "subrip"
+                | "vtt"
+                | "webvtt"
+                | "ass"
+                | "ssa"
+                | "mov_text"
+                | "tx3g"
+                | "smi"
+                | "sami"
+                | "ttml"
+                | "dfxp"
+                | "text"
         )
     }
 
     pub fn codec_is_image_based(codec: &str) -> bool {
         matches!(
             codec.to_ascii_lowercase().as_str(),
-            "pgs" | "pgssub" | "hdmv_pgs_subtitle" | "vobsub" | "dvdsub" | "dvd_subtitle" | "dvbsub" | "dvb_subtitle" | "xsub"
+            "pgs"
+                | "pgssub"
+                | "hdmv_pgs_subtitle"
+                | "vobsub"
+                | "dvdsub"
+                | "dvd_subtitle"
+                | "dvbsub"
+                | "dvb_subtitle"
+                | "xsub"
         )
     }
 }

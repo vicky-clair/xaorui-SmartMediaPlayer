@@ -280,7 +280,10 @@ fn map_emby_source(dto: EmbyMediaSourceDto) -> MediaSource {
     let mut subtitle_streams = Vec::new();
 
     for st in dto.media_streams.unwrap_or_default() {
-        let codec = st.codec.unwrap_or_else(|| "unknown".into()).to_ascii_lowercase();
+        let codec = st
+            .codec
+            .unwrap_or_else(|| "unknown".into())
+            .to_ascii_lowercase();
         let title = st.display_title.or(st.title);
         let is_default = st.is_default.unwrap_or(false);
         let is_forced = st.is_forced.unwrap_or(false);
@@ -307,7 +310,10 @@ fn map_emby_source(dto: EmbyMediaSourceDto) -> MediaSource {
                 let is_hdr = st
                     .video_range
                     .as_deref()
-                    .map(|r| r.to_ascii_uppercase().contains("HDR") || r.to_ascii_uppercase().contains("DOVI"))
+                    .map(|r| {
+                        r.to_ascii_uppercase().contains("HDR")
+                            || r.to_ascii_uppercase().contains("DOVI")
+                    })
                     .unwrap_or(false)
                     || matches!(
                         st.color_transfer.as_deref(),
@@ -578,7 +584,9 @@ impl MediaServerAdapter for EmbyAdapter {
             .map_err(|e| AppError::Upstream(format!("failed to fetch Emby libraries: {e}")))?;
 
         if resp.status().as_u16() == 401 {
-            return Err(AppError::Unauthorized("Emby token expired or rejected".into()));
+            return Err(AppError::Unauthorized(
+                "Emby token expired or rejected".into(),
+            ));
         }
         if !resp.status().is_success() {
             return Err(AppError::Upstream(format!(
@@ -617,7 +625,11 @@ impl MediaServerAdapter for EmbyAdapter {
         query: &MediaQuery,
     ) -> AppResult<MediaListPage> {
         let uid = self.resolve_user_id(conn)?;
-        let requested_limit = if query.limit == 0 { 48 } else { query.limit.min(200) };
+        let requested_limit = if query.limit == 0 {
+            48
+        } else {
+            query.limit.min(200)
+        };
         let search_tokens = query
             .search
             .as_deref()
@@ -850,8 +862,12 @@ impl MediaServerAdapter for EmbyAdapter {
         kind: ImageKind,
     ) -> AppResult<ResolvedUpstreamStream> {
         let path = match kind {
-            ImageKind::Poster => format!("/emby/Items/{external_item_id}/Images/Primary?maxWidth=480&quality=88"),
-            ImageKind::Backdrop => format!("/emby/Items/{external_item_id}/Images/Backdrop/0?maxWidth=1280&quality=85"),
+            ImageKind::Poster => {
+                format!("/emby/Items/{external_item_id}/Images/Primary?maxWidth=480&quality=88")
+            }
+            ImageKind::Backdrop => {
+                format!("/emby/Items/{external_item_id}/Images/Backdrop/0?maxWidth=1280&quality=85")
+            }
         };
         let url = Self::endpoint(&conn.server.base_url, &path)?;
         Ok(ResolvedUpstreamStream {
@@ -1087,7 +1103,10 @@ impl MediaServerAdapter for EmbyAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::{routing::{get, post}, Json, Router};
+    use axum::{
+        routing::{get, post},
+        Json, Router,
+    };
     use chrono::Utc;
     use smp_core::MediaServer;
 

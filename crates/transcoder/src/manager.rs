@@ -120,7 +120,9 @@ impl TranscodeManager {
             .map_err(|e| AppError::Transcoder(format!("failed to create transcode dir: {e}")))?;
         tokio::fs::create_dir_all(config.transcode_dir.join("subtitles"))
             .await
-            .map_err(|e| AppError::Transcoder(format!("failed to create subtitle cache dir: {e}")))?;
+            .map_err(|e| {
+                AppError::Transcoder(format!("failed to create subtitle cache dir: {e}"))
+            })?;
 
         // 启动时自动清理上次运行残留的孤儿转码 UUID 目录（严格跳过 fframes 与 subtitles）
         sweep_orphan_job_dirs(&config.transcode_dir).await;
@@ -197,7 +199,9 @@ impl TranscodeManager {
                 .filter(|r| {
                     matches!(
                         r.job.status,
-                        TranscodeStatus::Queued | TranscodeStatus::Preparing | TranscodeStatus::Running
+                        TranscodeStatus::Queued
+                            | TranscodeStatus::Preparing
+                            | TranscodeStatus::Running
                     )
                 })
                 .count();
@@ -260,8 +264,15 @@ impl TranscodeManager {
         let mgr = self.clone();
         let out_dir_clone = output_dir.clone();
         tokio::spawn(async move {
-            mgr.run_job_with_fallback(job_id, req, out_dir_clone, initial_accel, vaapi_device, cancel_rx)
-                .await;
+            mgr.run_job_with_fallback(
+                job_id,
+                req,
+                out_dir_clone,
+                initial_accel,
+                vaapi_device,
+                cancel_rx,
+            )
+            .await;
         });
 
         // Wait up to 10 seconds for index.m3u8 to become ready (containing at least one segment)
@@ -275,7 +286,10 @@ impl TranscodeManager {
                 }
             }
             if let Some(current) = self.get_job(job_id).await {
-                if matches!(current.status, TranscodeStatus::Failed | TranscodeStatus::Cancelled) {
+                if matches!(
+                    current.status,
+                    TranscodeStatus::Failed | TranscodeStatus::Cancelled
+                ) {
                     return Err(AppError::Transcoder(
                         current
                             .error_details
@@ -500,7 +514,8 @@ impl TranscodeManager {
                             if total_dur > 1.0 && us >= 0 {
                                 let encoded_secs = (us as f64) / 1_000_000.0;
                                 let remaining = (total_dur - start_offset).max(1.0);
-                                let pct = ((encoded_secs / remaining) * 100.0).clamp(0.0, 99.9) as f32;
+                                let pct =
+                                    ((encoded_secs / remaining) * 100.0).clamp(0.0, 99.9) as f32;
                                 mgr_prog
                                     .update_job(job_id, |j| {
                                         j.progress_percent = Some(pct);
@@ -563,7 +578,11 @@ impl TranscodeManager {
         outcome
     }
 
-    pub async fn cancel_job(&self, job_id: Uuid, session_id: Option<Uuid>) -> AppResult<TranscodeJob> {
+    pub async fn cancel_job(
+        &self,
+        job_id: Uuid,
+        session_id: Option<Uuid>,
+    ) -> AppResult<TranscodeJob> {
         let (job_snapshot, out_dir) = {
             let mut guard = self.jobs.write().await;
             let rec = guard
@@ -612,7 +631,9 @@ impl TranscodeManager {
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
         {
-            return Err(AppError::SecurityViolation("invalid segment filename".into()));
+            return Err(AppError::SecurityViolation(
+                "invalid segment filename".into(),
+            ));
         }
 
         {
@@ -620,13 +641,21 @@ impl TranscodeManager {
             if let Some(rec) = guard.get_mut(&job_id) {
                 rec.last_accessed = Utc::now();
             } else {
-                return Err(AppError::NotFound(format!("transcode job {job_id} not found")));
+                return Err(AppError::NotFound(format!(
+                    "transcode job {job_id} not found"
+                )));
             }
         }
 
-        let path = self.config.transcode_dir.join(job_id.to_string()).join(filename);
+        let path = self
+            .config
+            .transcode_dir
+            .join(job_id.to_string())
+            .join(filename);
         if !path.exists() {
-            return Err(AppError::NotFound(format!("segment '{filename}' not ready")));
+            return Err(AppError::NotFound(format!(
+                "segment '{filename}' not ready"
+            )));
         }
         Ok(path)
     }
@@ -699,7 +728,9 @@ impl TranscodeManager {
             Some(rel) => {
                 let p = resolve_safe_fframes_rel(&fframes_dir, rel)?;
                 if !p.is_file() {
-                    return Err(AppError::NotFound("intro clip for concatenation not found".into()));
+                    return Err(AppError::NotFound(
+                        "intro clip for concatenation not found".into(),
+                    ));
                 }
                 Some(p)
             }
@@ -731,8 +762,8 @@ impl TranscodeManager {
 
         let hw_report = self.hardware.read().await.clone();
         let vaapi_dev = first_vaapi_device(&hw_report);
-        let try_vaapi = hw_report.recommended_acceleration == AccelerationMethod::Vaapi
-            && vaapi_dev.is_some();
+        let try_vaapi =
+            hw_report.recommended_acceleration == AccelerationMethod::Vaapi && vaapi_dev.is_some();
 
         let mut active_accel = if try_vaapi {
             AccelerationMethod::Vaapi
@@ -1011,7 +1042,10 @@ async fn sweep_orphan_job_dirs(transcode_dir: &Path) {
         }
     }
     if removed > 0 {
-        info!(removed_dirs = removed, "Swept orphan transcode directories on startup");
+        info!(
+            removed_dirs = removed,
+            "Swept orphan transcode directories on startup"
+        );
     }
 }
 
@@ -1034,7 +1068,9 @@ async fn run_ffmpeg_with_timeout(args: &[String], timeout_secs: u64) -> AppResul
             .rev()
             .find(|l| !l.trim().is_empty())
             .unwrap_or("ffmpeg exited with non-zero status");
-        return Err(AppError::Transcoder(format!("studio render failed: {tail}")));
+        return Err(AppError::Transcoder(format!(
+            "studio render failed: {tail}"
+        )));
     }
     Ok(())
 }
@@ -1075,7 +1111,10 @@ async fn probe_local_video(path: &Path) -> AppResult<(f64, bool)> {
         .unwrap_or(0.0);
     let streams = val["streams"].as_array();
     let has_video = streams
-        .map(|arr| arr.iter().any(|s| s["codec_type"].as_str() == Some("video")))
+        .map(|arr| {
+            arr.iter()
+                .any(|s| s["codec_type"].as_str() == Some("video"))
+        })
         .unwrap_or(false);
     if !has_video {
         return Err(AppError::BadRequest(
@@ -1083,7 +1122,10 @@ async fn probe_local_video(path: &Path) -> AppResult<(f64, bool)> {
         ));
     }
     let has_audio = streams
-        .map(|arr| arr.iter().any(|s| s["codec_type"].as_str() == Some("audio")))
+        .map(|arr| {
+            arr.iter()
+                .any(|s| s["codec_type"].as_str() == Some("audio"))
+        })
         .unwrap_or(false);
     Ok((duration, has_audio))
 }

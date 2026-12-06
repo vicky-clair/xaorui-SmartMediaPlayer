@@ -214,8 +214,8 @@ impl Storage {
     }
 
     pub async fn upsert_transcode_job(&self, job: &TranscodeJob) -> AppResult<()> {
-        let target_json = serde_json::to_string(&job.target)
-            .map_err(|e| AppError::Internal(e.to_string()))?;
+        let target_json =
+            serde_json::to_string(&job.target).map_err(|e| AppError::Internal(e.to_string()))?;
         let status_str = serde_json::to_value(job.status)
             .ok()
             .and_then(|v| v.as_str().map(str::to_string))
@@ -428,7 +428,10 @@ mod tests {
         let mut settings = storage.get_settings().await.unwrap();
         settings.max_transcode_height = 720;
         storage.save_settings(&settings).await.unwrap();
-        assert_eq!(storage.get_settings().await.unwrap().max_transcode_height, 720);
+        assert_eq!(
+            storage.get_settings().await.unwrap().max_transcode_height,
+            720
+        );
 
         storage.delete_server(id).await.unwrap();
         assert!(storage.list_servers().await.unwrap().is_empty());

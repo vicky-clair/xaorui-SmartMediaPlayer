@@ -42,7 +42,8 @@ pub async fn probe_hardware() -> HardwareReport {
             &encoders_raw,
             &["h264_vaapi", "hevc_vaapi", "vp9_vaapi", "av1_vaapi"],
         );
-        let vaapi_decoders = filter_codecs(&decoders_raw, &["h264", "hevc", "vp9", "av1", "mpeg2video"]);
+        let vaapi_decoders =
+            filter_codecs(&decoders_raw, &["h264", "hevc", "vp9", "av1", "mpeg2video"]);
 
         if hwaccels.iter().any(|h| h == "vaapi") && !vaapi_encoders.is_empty() {
             let (verified, note) = verify_vaapi_encoder(node).await;
@@ -67,7 +68,10 @@ pub async fn probe_hardware() -> HardwareReport {
 
         if vendor == "Intel" && hwaccels.iter().any(|h| h == "qsv") {
             let qsv_encoders = filter_codecs(&encoders_raw, &["h264_qsv", "hevc_qsv", "av1_qsv"]);
-            let qsv_decoders = filter_codecs(&decoders_raw, &["h264_qsv", "hevc_qsv", "vp9_qsv", "av1_qsv"]);
+            let qsv_decoders = filter_codecs(
+                &decoders_raw,
+                &["h264_qsv", "hevc_qsv", "vp9_qsv", "av1_qsv"],
+            );
             if !qsv_encoders.is_empty() {
                 let (verified, note) = verify_qsv_encoder().await;
                 devices.push(HardwareDevice {
@@ -89,7 +93,10 @@ pub async fn probe_hardware() -> HardwareReport {
     let has_nvidia_dev = Path::new("/dev/nvidia0").exists() || Path::new("/dev/nvidiactl").exists();
     let nvenc_encoders = filter_codecs(&encoders_raw, &["h264_nvenc", "hevc_nvenc", "av1_nvenc"]);
     if has_nvidia_dev && !nvenc_encoders.is_empty() {
-        let nvdec_decoders = filter_codecs(&decoders_raw, &["h264_cuvid", "hevc_cuvid", "vp9_cuvid", "av1_cuvid"]);
+        let nvdec_decoders = filter_codecs(
+            &decoders_raw,
+            &["h264_cuvid", "hevc_cuvid", "vp9_cuvid", "av1_cuvid"],
+        );
         let (verified, note) = verify_nvenc_encoder().await;
         devices.push(HardwareDevice {
             kind: AccelerationMethod::Nvenc,
@@ -115,7 +122,13 @@ pub async fn probe_hardware() -> HardwareReport {
         available: sw_available,
         verified: sw_available,
         supported_encoders: sw_encoders,
-        supported_decoders: vec!["h264".into(), "hevc".into(), "vp9".into(), "av1".into(), "mpeg2video".into()],
+        supported_decoders: vec![
+            "h264".into(),
+            "hevc".into(),
+            "vp9".into(),
+            "av1".into(),
+            "mpeg2video".into(),
+        ],
         notes: Some("Always-available software fallback".into()),
     });
 

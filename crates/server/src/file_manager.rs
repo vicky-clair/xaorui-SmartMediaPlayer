@@ -118,7 +118,11 @@ impl FileManager {
             let id = if idx == 0 && !slug.is_empty() {
                 slug
             } else {
-                format!("{}-{}", if slug.is_empty() { "root" } else { &slug }, idx + 1)
+                format!(
+                    "{}-{}",
+                    if slug.is_empty() { "root" } else { &slug },
+                    idx + 1
+                )
             };
             roots.push(RootConfig {
                 id,
@@ -245,7 +249,9 @@ impl FileManager {
         let root = self.find_root(root_id)?;
         let (target_dir, current_path) = self.resolve_existing(root_id, rel_path)?;
         if !target_dir.is_dir() {
-            return Err(AppError::BadRequest("target path is not a directory".into()));
+            return Err(AppError::BadRequest(
+                "target path is not a directory".into(),
+            ));
         }
 
         let parent_path = if current_path.is_empty() {
@@ -338,7 +344,9 @@ impl FileManager {
         let root = self.find_root(root_id)?;
         let (target_dir, current_path) = self.resolve_existing(root_id, rel_path)?;
         if !target_dir.is_dir() {
-            return Err(AppError::BadRequest("target path is not a directory".into()));
+            return Err(AppError::BadRequest(
+                "target path is not a directory".into(),
+            ));
         }
         let tokens: Vec<String> = search
             .split_whitespace()
@@ -454,7 +462,9 @@ impl FileManager {
         let name = Self::validate_single_name(&req.name)?;
         let (parent_abs, parent_rel) = self.resolve_existing(&req.root_id, &req.parent_path)?;
         if !parent_abs.is_dir() {
-            return Err(AppError::BadRequest("parent path is not a directory".into()));
+            return Err(AppError::BadRequest(
+                "parent path is not a directory".into(),
+            ));
         }
         let target = parent_abs.join(&name);
         if target.exists() {
@@ -488,7 +498,9 @@ impl FileManager {
         let new_name = Self::validate_single_name(&req.new_name)?;
         let (src_abs, src_rel) = self.resolve_existing(&req.root_id, &req.path)?;
         if src_rel.is_empty() {
-            return Err(AppError::BadRequest("cannot rename configured media root".into()));
+            return Err(AppError::BadRequest(
+                "cannot rename configured media root".into(),
+            ));
         }
         let parent_abs = src_abs
             .parent()
@@ -550,7 +562,9 @@ impl FileManager {
     pub async fn move_entry(&self, req: &MoveRequest) -> AppResult<FileEntryInfo> {
         let (src_abs, src_rel) = self.resolve_existing(&req.root_id, &req.path)?;
         if src_rel.is_empty() {
-            return Err(AppError::BadRequest("cannot move configured media root".into()));
+            return Err(AppError::BadRequest(
+                "cannot move configured media root".into(),
+            ));
         }
         let (dst_dir_abs, dst_dir_rel) = self.resolve_existing(&req.root_id, &req.target_dir)?;
         if !dst_dir_abs.is_dir() {

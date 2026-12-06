@@ -22,7 +22,9 @@ impl TranscoderClient {
             .timeout(Duration::from_secs(60))
             .connect_timeout(Duration::from_secs(5))
             .build()
-            .map_err(|e| AppError::Internal(format!("failed creating transcoder http client: {e}")))?;
+            .map_err(|e| {
+                AppError::Internal(format!("failed creating transcoder http client: {e}"))
+            })?;
 
         Ok(Self {
             base_url: base_url.trim_end_matches('/').to_string(),
@@ -144,7 +146,11 @@ impl TranscoderClient {
             .map_err(|e| AppError::Transcoder(format!("invalid job json: {e}")))
     }
 
-    pub async fn cancel_job(&self, job_id: Uuid, session_id: Option<Uuid>) -> AppResult<TranscodeJob> {
+    pub async fn cancel_job(
+        &self,
+        job_id: Uuid,
+        session_id: Option<Uuid>,
+    ) -> AppResult<TranscodeJob> {
         let mut url = format!("{}/internal/jobs/{job_id}/cancel", self.base_url);
         if let Some(sid) = session_id {
             url.push_str(&format!("?session_id={sid}"));
@@ -181,7 +187,9 @@ impl TranscoderClient {
             .await
             .map_err(|e| AppError::Transcoder(format!("failed fetching HLS file: {e}")))?;
         if resp.status().as_u16() == 404 {
-            return Err(AppError::NotFound(format!("segment '{filename}' not ready")));
+            return Err(AppError::NotFound(format!(
+                "segment '{filename}' not ready"
+            )));
         }
         if !resp.status().is_success() {
             return Err(AppError::Transcoder(format!(

@@ -64,7 +64,11 @@ struct ClipMeta {
 }
 
 impl FframesExtension {
-    pub fn new(binary_path: Option<PathBuf>, media_dir: Option<PathBuf>, clips_dir: PathBuf) -> Self {
+    pub fn new(
+        binary_path: Option<PathBuf>,
+        media_dir: Option<PathBuf>,
+        clips_dir: PathBuf,
+    ) -> Self {
         let resolved_bin = binary_path.filter(|p| p.exists());
         let resolved_media = media_dir.filter(|p| p.exists());
         Self {
@@ -92,12 +96,11 @@ impl FframesExtension {
                     .unwrap_or("clip")
                     .to_string();
 
-                let sidecar_meta: Option<ClipMeta> = tokio::fs::read_to_string(
-                    self.clips_dir.join(format!("{stem}.json")),
-                )
-                .await
-                .ok()
-                .and_then(|s| serde_json::from_str(&s).ok());
+                let sidecar_meta: Option<ClipMeta> =
+                    tokio::fs::read_to_string(self.clips_dir.join(format!("{stem}.json")))
+                        .await
+                        .ok()
+                        .and_then(|s| serde_json::from_str(&s).ok());
 
                 let (preset, title, subtitle, duration_secs, created_at) = match sidecar_meta {
                     Some(m) => (m.preset, m.title, m.subtitle, m.duration_secs, m.created_at),
@@ -283,7 +286,10 @@ impl FframesExtension {
         let mut subtitle_url = None;
         if preset == "av-sync" {
             let vtt_path = self.clips_dir.join(format!("{stem}.vtt"));
-            if tokio::fs::write(&vtt_path, build_av_sync_vtt()).await.is_ok() {
+            if tokio::fs::write(&vtt_path, build_av_sync_vtt())
+                .await
+                .is_ok()
+            {
                 subtitle_url = Some(format!("/api/v1/extensions/fframes/assets/{stem}.vtt"));
             }
         }
@@ -470,7 +476,9 @@ fn validate_safe_filename(filename: &str, allowed_exts: &[&str]) -> AppResult<()
         .and_then(|e| e.to_str())
         .unwrap_or("");
     if !allowed_exts.contains(&ext) {
-        return Err(AppError::SecurityViolation("unsupported asset extension".into()));
+        return Err(AppError::SecurityViolation(
+            "unsupported asset extension".into(),
+        ));
     }
     Ok(())
 }
@@ -478,7 +486,11 @@ fn validate_safe_filename(filename: &str, allowed_exts: &[&str]) -> AppResult<()
 pub fn build_av_sync_vtt() -> String {
     let mut vtt = String::from("WEBVTT\n\n");
     for beat in 1..=9 {
-        let tone = if beat == 5 { "1.5kHz 中点基准音" } else { "1kHz 校准滴声" };
+        let tone = if beat == 5 {
+            "1.5kHz 中点基准音"
+        } else {
+            "1kHz 校准滴声"
+        };
         vtt.push_str(&format!(
             "00:00:{beat:02}.000 --> 00:00:{beat:02}.420\n● 同步点 #{beat} ({beat}.0s) · {tone}\n如字幕早/晚于整秒闪光，请用右下角字幕偏移 ±0.25s 微调\n\n"
         ));

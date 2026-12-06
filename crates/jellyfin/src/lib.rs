@@ -73,9 +73,7 @@ impl JellyfinAdapter {
             .user_id
             .as_deref()
             .filter(|s| !s.is_empty())
-            .ok_or_else(|| {
-                AppError::BadRequest("jellyfin server connection has no user_id".into())
-            })
+            .ok_or_else(|| AppError::BadRequest("jellyfin server connection has no user_id".into()))
     }
 }
 
@@ -282,7 +280,10 @@ fn map_jellyfin_source(dto: JellyfinMediaSourceDto) -> MediaSource {
     let mut subtitle_streams = Vec::new();
 
     for st in dto.media_streams.unwrap_or_default() {
-        let codec = st.codec.unwrap_or_else(|| "unknown".into()).to_ascii_lowercase();
+        let codec = st
+            .codec
+            .unwrap_or_else(|| "unknown".into())
+            .to_ascii_lowercase();
         let title = st.display_title.or(st.title);
         let is_default = st.is_default.unwrap_or(false);
         let is_forced = st.is_forced.unwrap_or(false);
@@ -715,9 +716,7 @@ impl MediaServerAdapter for JellyfinAdapter {
             .headers(self.headers_for(conn)?)
             .send()
             .await
-            .map_err(|e| {
-                AppError::Upstream(format!("failed to list Jellyfin media items: {e}"))
-            })?;
+            .map_err(|e| AppError::Upstream(format!("failed to list Jellyfin media items: {e}")))?;
 
         if !resp.status().is_success() {
             return Err(AppError::Upstream(format!(
@@ -985,7 +984,9 @@ impl MediaServerAdapter for JellyfinAdapter {
             .headers(self.headers_for(conn)?)
             .send()
             .await
-            .map_err(|e| AppError::Upstream(format!("failed to load Jellyfin item for edit: {e}")))?;
+            .map_err(|e| {
+                AppError::Upstream(format!("failed to load Jellyfin item for edit: {e}"))
+            })?;
 
         if resp.status().as_u16() == 404 {
             return Err(AppError::NotFound(format!(
@@ -1028,7 +1029,8 @@ impl MediaServerAdapter for JellyfinAdapter {
             obj.entry("ProviderIds").or_insert_with(|| json!({}));
         }
 
-        let post_url = Self::endpoint(&conn.server.base_url, &format!("/Items/{external_item_id}"))?;
+        let post_url =
+            Self::endpoint(&conn.server.base_url, &format!("/Items/{external_item_id}"))?;
         let post_resp = self
             .http
             .post(&post_url)
@@ -1279,7 +1281,10 @@ mod tests {
             .unwrap();
         assert_eq!(page.items.len(), 2);
         assert_eq!(page.items[0].item_type, MediaItemType::Folder);
-        assert_eq!(page.items[0].file_path.as_deref(), Some("/media/movies/Sci-Fi"));
+        assert_eq!(
+            page.items[0].file_path.as_deref(),
+            Some("/media/movies/Sci-Fi")
+        );
 
         let updated = adapter
             .update_media_item(

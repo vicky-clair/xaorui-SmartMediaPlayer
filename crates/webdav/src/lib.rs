@@ -553,7 +553,9 @@ impl MediaServerAdapter for WebDavAdapter {
                 .map(|e| Self::entry_to_media_item(conn.server.id, e, Vec::new()))
                 .collect()
         } else {
-            let entries = self.list_recursive_entries(conn, &base_dir, 3, None).await?;
+            let entries = self
+                .list_recursive_entries(conn, &base_dir, 3, None)
+                .await?;
             entries
                 .iter()
                 .map(|e| Self::entry_to_media_item(conn.server.id, e, Vec::new()))
@@ -570,7 +572,12 @@ impl MediaServerAdapter for WebDavAdapter {
         } else {
             SortOrder::Asc
         });
-        sort_media_items(&mut items, sort_by, sort_order, query.folder_mode || has_search);
+        sort_media_items(
+            &mut items,
+            sort_by,
+            sort_order,
+            query.folder_mode || has_search,
+        );
 
         let total = items.len() as u64;
         let start = query.start_index as usize;
@@ -594,7 +601,9 @@ impl MediaServerAdapter for WebDavAdapter {
     ) -> AppResult<MediaItem> {
         let rel_path = Self::decode_id(external_item_id)?;
         if rel_path.is_empty() {
-            return Err(AppError::NotFound("cannot inspect WebDAV root as media item".into()));
+            return Err(AppError::NotFound(
+                "cannot inspect WebDAV root as media item".into(),
+            ));
         }
         let creds = Self::parse_creds(&conn.access_token);
         let parent_dir = parent_rel_path(&rel_path);
@@ -665,7 +674,9 @@ impl MediaServerAdapter for WebDavAdapter {
         _external_item_id: &str,
         _kind: ImageKind,
     ) -> AppResult<ResolvedUpstreamStream> {
-        Err(AppError::NotFound("WebDAV does not provide poster images".into()))
+        Err(AppError::NotFound(
+            "WebDAV does not provide poster images".into(),
+        ))
     }
 
     async fn report_playback_started(
@@ -698,12 +709,18 @@ impl MediaServerAdapter for WebDavAdapter {
         external_item_id: &str,
         update: &UpdateMediaItemMetadata,
     ) -> AppResult<MediaItem> {
-        let Some(new_title) = update.title.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        let Some(new_title) = update
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
         else {
             return self.get_media_item(conn, external_item_id).await;
         };
         if new_title.contains('/') || new_title.contains('\\') || new_title.contains("..") {
-            return Err(AppError::BadRequest("invalid WebDAV target filename".into()));
+            return Err(AppError::BadRequest(
+                "invalid WebDAV target filename".into(),
+            ));
         }
         let rel_path = Self::decode_id(external_item_id)?;
         let parent = parent_rel_path(&rel_path);
@@ -792,7 +809,9 @@ impl MediaServerAdapter for WebDavAdapter {
 
 fn sanitize_rel_path(raw: &str) -> AppResult<String> {
     if raw.contains('\0') || raw.contains('\\') {
-        return Err(AppError::BadRequest("invalid characters in WebDAV path".into()));
+        return Err(AppError::BadRequest(
+            "invalid characters in WebDAV path".into(),
+        ));
     }
     let trimmed = raw.trim().trim_matches('/');
     if trimmed.is_empty() {
@@ -973,8 +992,8 @@ fn parse_multistatus_xml(xml: &str, base_path_prefix: &str) -> Vec<DavEntry> {
             .filter(|s| !s.trim().is_empty())
             .or_else(|| rel_path.rsplit('/').next().map(str::to_string))
             .unwrap_or_else(|| "Root".into());
-        let size_bytes = extract_tag_text(&block, "getcontentlength")
-            .and_then(|s| s.trim().parse::<u64>().ok());
+        let size_bytes =
+            extract_tag_text(&block, "getcontentlength").and_then(|s| s.trim().parse::<u64>().ok());
         let modified_at = extract_tag_text(&block, "getlastmodified")
             .and_then(|s| DateTime::parse_from_rfc2822(s.trim()).ok())
             .map(|dt| dt.with_timezone(&Utc));

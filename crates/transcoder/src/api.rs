@@ -33,10 +33,16 @@ pub fn build_router(state: TranscoderApiState) -> Router {
         .route("/internal/jobs", get(list_jobs).post(start_job))
         .route("/internal/jobs/{job_id}", get(get_job))
         .route("/internal/jobs/{job_id}/cancel", post(cancel_job))
-        .route("/internal/jobs/{job_id}/files/{filename}", get(serve_job_file))
+        .route(
+            "/internal/jobs/{job_id}/files/{filename}",
+            get(serve_job_file),
+        )
         .route("/internal/subtitles/extract", post(extract_subtitle))
         .route("/internal/studio/render-clip", post(render_studio_clip))
-        .layer(middleware::from_fn_with_state(state.clone(), require_internal_token));
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_internal_token,
+        ));
 
     Router::new()
         .route("/internal/health", get(health))
@@ -93,10 +99,7 @@ async fn start_job(
     }
 }
 
-async fn get_job(
-    State(state): State<TranscoderApiState>,
-    Path(job_id): Path<Uuid>,
-) -> Response {
+async fn get_job(State(state): State<TranscoderApiState>, Path(job_id): Path<Uuid>) -> Response {
     match state.manager.get_job(job_id).await {
         Some(job) => Json(job).into_response(),
         None => error_response(AppError::NotFound(format!("job {job_id} not found"))),
@@ -186,6 +189,7 @@ async fn render_studio_clip(
 }
 
 fn error_response(err: AppError) -> Response {
-    let status = StatusCode::from_u16(err.status_code()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let status =
+        StatusCode::from_u16(err.status_code()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     (status, Json(ErrorResponse::from(&err))).into_response()
 }

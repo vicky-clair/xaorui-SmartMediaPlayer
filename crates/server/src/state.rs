@@ -1,4 +1,5 @@
-//! 应用全局运行态（AppState）：汇总存储层、三方媒体服务器适配器、转码客户端、活跃会话与文件管理器。
+//! 应用全局运行态（AppState）：汇总 SQLite 存储层、五大媒体源适配器（Emby / Jellyfin / Plex / WebDAV / Samba）、
+//! 转码客户端、条目详情与硬件报告内存 TTL 缓存、活跃播放会话及受限沙箱文件管理器。
 
 use smp_adapters::{build_safe_http_client, MediaServerAdapter};
 use smp_core::{

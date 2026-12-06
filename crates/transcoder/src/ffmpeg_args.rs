@@ -144,7 +144,10 @@ pub fn build_hls_ffmpeg_args(input: &FfmpegBuildInput<'_>) -> Vec<String> {
     // Video encoding / copy
     let use_fmp4 = !is_transcode
         && matches!(
-            input.source_video_codec.map(|s| s.to_ascii_lowercase()).as_deref(),
+            input
+                .source_video_codec
+                .map(|s| s.to_ascii_lowercase())
+                .as_deref(),
             Some("hevc") | Some("h265") | Some("hvc1") | Some("hev1") | Some("av1") | Some("vp9")
         );
 
@@ -154,7 +157,10 @@ pub fn build_hls_ffmpeg_args(input: &FfmpegBuildInput<'_>) -> Vec<String> {
         args.push("copy".into());
         if use_fmp4
             && matches!(
-                input.source_video_codec.map(|s| s.to_ascii_lowercase()).as_deref(),
+                input
+                    .source_video_codec
+                    .map(|s| s.to_ascii_lowercase())
+                    .as_deref(),
                 Some("hevc") | Some("h265") | Some("hvc1") | Some("hev1")
             )
         {
@@ -162,7 +168,11 @@ pub fn build_hls_ffmpeg_args(input: &FfmpegBuildInput<'_>) -> Vec<String> {
             args.push("hvc1".into());
         }
     } else {
-        let bitrate_kbps = input.target.video_bitrate_kbps.unwrap_or(6000).clamp(500, 25000);
+        let bitrate_kbps = input
+            .target
+            .video_bitrate_kbps
+            .unwrap_or(6000)
+            .clamp(500, 25000);
         let maxrate = format!("{bitrate_kbps}k");
         let bufsize = format!("{}k", bitrate_kbps * 2);
 
@@ -455,9 +465,15 @@ mod tests {
         assert!(args.windows(2).any(|w| w == ["-c:v", "copy"]));
         assert!(args.windows(2).any(|w| w == ["-c:a", "aac"]));
         assert!(args.windows(2).any(|w| w == ["-map", "0:a:1?"]));
-        assert!(args.windows(2).any(|w| w == ["-hls_segment_type", "mpegts"]));
-        assert!(args.windows(2).any(|w| w == ["-avoid_negative_ts", "make_zero"]));
-        assert!(args.windows(2).any(|w| w == ["-hls_flags", "independent_segments"]));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["-hls_segment_type", "mpegts"]));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["-avoid_negative_ts", "make_zero"]));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["-hls_flags", "independent_segments"]));
         assert!(!args.iter().any(|a| a == "h264_vaapi"));
     }
 
@@ -535,7 +551,9 @@ mod tests {
             vaapi_device: Some("/dev/dri/renderD128"),
             vaapi_full_hwdecode: false,
         });
-        assert!(hybrid_args.windows(2).any(|w| w == ["-vaapi_device", "/dev/dri/renderD128"]));
+        assert!(hybrid_args
+            .windows(2)
+            .any(|w| w == ["-vaapi_device", "/dev/dri/renderD128"]));
         assert!(hybrid_args.iter().any(|a| a.contains("hwupload")));
         assert!(hybrid_args.windows(2).any(|w| w == ["-rc_mode", "CQP"]));
     }

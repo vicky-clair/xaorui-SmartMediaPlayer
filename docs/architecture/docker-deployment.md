@@ -1,31 +1,44 @@
 # Docker Compose 部署架构说明
 
-## 服务拓扑
+## 1. 服务拓扑
+
 默认部署包含两个非 root 容器：
+
 1. **`smart-media-player`（Web UI + API 网关）**
-   - 构建文件：[`docker/app.Dockerfile`](../../docker/app.Dockerfile)（多阶段构建：Bun/Vite 构建前端 + Rust 编译静态后端 + Debian slim 最小运行时）。
-   - 监听端口：容器内 `8080`，默认映射至宿主机 `${SMP_HTTP_PORT:-18085}:8080`（避免与常见 `8080`/`8077`/`18080` 冲突）。
+   - 构建文件：[`docker/app.Dockerfile`](../../docker/app.Dockerfile)（多阶段构建：Bun/Vite 构建前端 + Rust 编译静态后端 + Debian slim 最小运行时，内置 `smbclient` 用于无特权 SMB2/3 访问）。
+   - BuildKit 缓存优化：Cargo 注册表与编译目标目录使用 `--mount=type=cache`，二次增量构建可控制在 1 分钟以内。
+   - 监听端口：容器内 `8080`，默认映射至宿主机 `${SMP_HTTP_PORT:-18085}:8080`。
    - 持久化挂载目录：
      - `./data:/app/data`（SQLite 数据库）
-     - `./config:/app/config`（默认配置与自动生成的加密主密钥 `secret.key`）
-     - `./cache/transcode:/app/cache/transcode`（与转码器共享临时缓存及可选 fframes 片源）
+     - `./config:/app/config`（默认配置与自动生成的 AES-256-GCM 主密钥 `secret.key`）
+     - `./cache/transcode:/app/cache/transcode`（与转码器共享临时分片、WebVTT 字幕缓存与影院工坊成片）
      - `./logs:/app/logs`（应用日志）
-     - `./extensions-runtime:/app/extensions:ro`（可选 fframes 扩展运行时二进制，只读）
-     - `${SMP_MEDIA_DIR:-./media}:/app/media`（受限本地媒体文件管理器根目录，可通过 `.env` 指向宿主机指定影片目录）
-2. **`smart-media-transcoder`（内部转码子系统）**
-   - 构建文件：[`docker/transcoder.Dockerfile`](../../docker/transcoder.Dockerfile)（基于 Debian slim + 官方 `ffmpeg` + 开源 `intel-media-va-driver` / `mesa-va-drivers`）。
-   - 网络隔离：仅 `expose: 8081` 于内部网络 `smp-internal`，**不向宿主机发布端口**；所有请求必须校验 `X-Internal-Token`。
-   - 硬件加速透传：可选映射 `/dev/dri:/dev/dri`，并通过 `group_add` 注入宿主机 `video` / `render` GID。
+     - `./extensions-runtime:/app/extensions:ro`（可选 `fframes` 扩展二进制，只读）
+     - `${SMP_MEDIA_DIR:-./media}:/app/media`（受限本地媒体文件管理器根目录）
 
-## UID / GID 权限配置要点
-- 容器运行用户通过 `.env` 中的 `SMP_UID` / `SMP_GID` 控制（默认 `1000:1000`）。
+2. **`smart-media-transcoder`（内部转码子系统）**
+   - 构建文件：[`docker/transcoder.Dockerfile`](../../docker/transcoder.Dockerfile)（多阶段构建 + BuildKit Cargo 缓存，运行时基于 Debian slim + 官方开源 `ffmpeg` + `intel-media-va-driver` / `mesa-va-drivers`）。
+   - 网络隔离：仅在私有内部网络 `smp-internal` 中 `expose: 8081`，**不向宿主机发布端口**；所有请求必须校验 `X-Internal-Token`。
+   - 硬件加速透传：可选映射 `/dev/dri:/dev/dri`，通过 `group_add` 注入宿主机 `video` / `render` GID。
+   - 临时缓存自动清理：取消转码任务后 400ms 自动删除对应分片目录，且容器启动时自动扫描清理历史孤儿 UUID 目录（保护 `fframes/` 与 `subtitles/`）。
+
+---
+
+## 2. UID / GID 与宿主机挂载目录权限要点
+
+- 容器运行用户由 `.env` 中的 `SMP_UID` / `SMP_GID` 控制（默认 `1000:1000`）。
 - 若宿主机媒体目录（如外接硬盘 `/media/usb/视频文件`）属主为 `emby`（例如 `997:984`）且权限为 `0755`：
   1. 在 `.env` 中设置 `SMP_UID=997`、`SMP_GID=984`、`SMP_MEDIA_DIR=/media/usb/视频文件`。
-  2. 将持久化目录属主同步调整为 `997:984`：`sudo chown -R 997:984 ./data ./config ./cache ./logs`。
-  3. 重新创建容器：`docker compose up -d --force-recreate`。
+  2. 同步持久化目录属主：`sudo chown -R 997:984 ./data ./config ./cache ./logs`。
+  3. 确认共享目录权限：`chmod -R a+rX ./extensions-runtime`。
+  4. 重新创建容器：`docker compose up -d --force-recreate`。
+- 如仅需只读浏览播放本地目录、禁止一切修改/删除，可将 `docker-compose.yml` 中的挂载改为 `:ro`（`${SMP_MEDIA_DIR:-./media}:/app/media:ro`）。
 
-## 安全基线
-- 严禁挂载 Docker Socket（`/var/run/docker.sock`）。
-- 严禁将宿主机根目录 `/` 挂载进容器。
-- 开启 `security_opt: [no-new-privileges:true]` 与容器 `HEALTHCHECK`。
-- 禁止对外发布转码器 `8081` 端口或数据库端口。
+---
+
+## 3. 无 GPU 环境与安全基线
+
+- **无 GPU 机器**：注释掉 `docker-compose.yml` 中 `smart-media-transcoder` 的 `devices: - /dev/dri:/dev/dri` 即可纯 CPU 运行（原画直通与无损封装零 GPU 依赖）。
+- **严禁挂载 Docker Socket**（`/var/run/docker.sock`）与宿主机根目录 `/`。
+- **开启 `security_opt: [no-new-privileges:true]` 与 `HEALTHCHECK`**。
+- **不向公网裸露端口**：默认仅面向受信任局域网；如需远程访问，请前置 HTTPS 反代并启用强身份认证或经由 Tailscale / WireGuard 等私网访问。

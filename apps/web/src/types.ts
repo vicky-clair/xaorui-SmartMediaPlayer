@@ -1,3 +1,7 @@
+/**
+ * SmartMediaPlayer 前后端统一领域模型 TypeScript 类型定义。
+ * 与后端 crates/core/src/models.rs 及 /api/v1/* 响应结构保持一致，不含任何厂商私有字段。
+ */
 export type MediaServerType = 'emby' | 'plex' | 'jellyfin' | 'webdav' | 'samba';
 
 export type MediaSortBy =

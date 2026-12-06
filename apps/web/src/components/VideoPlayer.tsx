@@ -1,7 +1,8 @@
 /**
  * 影院级自适应视频播放器组件（支持 Native <video> 直通与 Shaka Player MSE/HLS）。
- * 内置影院模式(T)、网页全屏(W)、系统全屏(F)、画中画、WebVTT 字幕偏移/字号调节、
- * 画面比例、单集循环(L)、镜像翻转、画质微调、单帧 PNG 截图与播放诊断 HUD。
+ * 内置串行化 Shaka 生命周期防 3015 竞态、鼠标/触屏进度条拖拽定位、4 种播放结束行为（自动下一个/重播/返回/停留）、
+ * 上/下一个与重播按钮、WebVTT 字幕全量/精简显示与 ±0.25s 偏移调节、影院/网页全屏/系统全屏/画中画、
+ * 画面比例、镜像翻转、画质微调、单帧 PNG 截图与实时播放诊断 HUD。
  */
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import shaka from 'shaka-player';

@@ -12,9 +12,7 @@ use axum::{
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use smp_adapters::{
-    sort_media_items, AuthCredentials, ImageKind, MediaQuery, PlaybackReport,
-};
+use smp_adapters::{sort_media_items, AuthCredentials, ImageKind, MediaQuery, PlaybackReport};
 use smp_core::{
     redact_url, validate_server_url, validate_smb_url, AppError, AppSettings, ErrorResponse,
     MediaServer, MediaServerType, MediaSortBy, PlaybackCapabilities, PlaybackMethod,
@@ -23,9 +21,7 @@ use smp_core::{
 };
 use smp_playback::{decide_playback, DecisionRequest};
 use smp_storage::PlaybackHistoryEntry;
-use smp_transcoder::manager::{
-    ExtractSubtitleRequest, RenderStudioClipRequest, StartJobRequest,
-};
+use smp_transcoder::manager::{ExtractSubtitleRequest, RenderStudioClipRequest, StartJobRequest};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use tokio::task::JoinSet;
@@ -61,7 +57,10 @@ pub fn build_app_router(state: AppState, static_dir: Option<PathBuf>) -> Router 
                 .patch(update_media_detail)
                 .delete(delete_media_item),
         )
-        .route("/media/{server_id}/{external_id}/image", get(proxy_media_image))
+        .route(
+            "/media/{server_id}/{external_id}/image",
+            get(proxy_media_image),
+        )
         .route("/files/roots", get(files_list_roots))
         .route("/files/list", get(files_list_dir))
         .route("/files/mkdir", post(files_mkdir))
@@ -78,9 +77,18 @@ pub fn build_app_router(state: AppState, static_dir: Option<PathBuf>) -> Router 
             "/playback/sessions/{session_id}/progress",
             post(report_playback_progress),
         )
-        .route("/playback/sessions/{session_id}/stream", get(proxy_direct_stream))
-        .route("/internal/sessions/{session_id}/raw", get(internal_raw_session_stream))
-        .route("/playback/sessions/{session_id}/hls/{filename}", get(proxy_hls_file))
+        .route(
+            "/playback/sessions/{session_id}/stream",
+            get(proxy_direct_stream),
+        )
+        .route(
+            "/internal/sessions/{session_id}/raw",
+            get(internal_raw_session_stream),
+        )
+        .route(
+            "/playback/sessions/{session_id}/hls/{filename}",
+            get(proxy_hls_file),
+        )
         .route(
             "/playback/sessions/{session_id}/subtitles/{stream_index}",
             get(serve_session_subtitle),
@@ -101,7 +109,10 @@ pub fn build_app_router(state: AppState, static_dir: Option<PathBuf>) -> Router 
             "/extensions/fframes/clips/{filename}",
             get(fframes_serve_clip).delete(fframes_delete_clip),
         )
-        .route("/extensions/fframes/assets/{filename}", get(fframes_serve_asset));
+        .route(
+            "/extensions/fframes/assets/{filename}",
+            get(fframes_serve_asset),
+        );
 
     let mut router = Router::new()
         .nest("/api/v1", api)
@@ -162,7 +173,10 @@ struct CreateServerPayload {
     domain: Option<String>,
 }
 
-fn validate_endpoint_for_type(server_type: MediaServerType, raw_url: &str) -> Result<String, AppError> {
+fn validate_endpoint_for_type(
+    server_type: MediaServerType,
+    raw_url: &str,
+) -> Result<String, AppError> {
     if server_type == MediaServerType::Samba {
         let _ = validate_smb_url(raw_url)?;
         Ok(raw_url.trim().trim_end_matches('/').to_string())
@@ -205,9 +219,21 @@ async fn test_server(
         .unwrap_or_else(|| format!("smp-{}", Uuid::new_v4()));
 
     let adapter = state.adapter_for(payload.server_type);
-    let has_creds = payload.username.as_deref().map(|s| !s.is_empty()).unwrap_or(false)
-        || payload.api_key.as_deref().map(|s| !s.is_empty()).unwrap_or(false)
-        || payload.access_token.as_deref().map(|s| !s.is_empty()).unwrap_or(false);
+    let has_creds = payload
+        .username
+        .as_deref()
+        .map(|s| !s.is_empty())
+        .unwrap_or(false)
+        || payload
+            .api_key
+            .as_deref()
+            .map(|s| !s.is_empty())
+            .unwrap_or(false)
+        || payload
+            .access_token
+            .as_deref()
+            .map(|s| !s.is_empty())
+            .unwrap_or(false);
 
     if has_creds
         || matches!(
@@ -345,10 +371,7 @@ async fn check_plex_pin(
     }
 }
 
-async fn delete_server(
-    State(state): State<AppState>,
-    Path(server_id): Path<Uuid>,
-) -> Response {
+async fn delete_server(State(state): State<AppState>, Path(server_id): Path<Uuid>) -> Response {
     match state.storage.delete_server(server_id).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => err_resp(e),
@@ -392,7 +415,9 @@ async fn get_cached_media_item(
     Ok(item)
 }
 
-async fn get_cached_hardware_report(state: &AppState) -> Result<smp_core::HardwareReport, AppError> {
+async fn get_cached_hardware_report(
+    state: &AppState,
+) -> Result<smp_core::HardwareReport, AppError> {
     {
         let guard = state.hardware_cache.read().await;
         if let Some((ts, report)) = guard.as_ref() {
@@ -432,7 +457,8 @@ async fn list_libraries(
                 return (idx, Vec::new());
             };
             let adapter = st.adapter_for(srv.server_type);
-            match tokio::time::timeout(MULTI_SERVER_LIB_TIMEOUT, adapter.list_libraries(&conn)).await
+            match tokio::time::timeout(MULTI_SERVER_LIB_TIMEOUT, adapter.list_libraries(&conn))
+                .await
             {
                 Ok(Ok(libs)) => (idx, libs),
                 Ok(Err(e)) => {
@@ -486,10 +512,7 @@ fn default_limit() -> u32 {
     48
 }
 
-async fn list_media(
-    State(state): State<AppState>,
-    Query(q): Query<MediaListQuery>,
-) -> Response {
+async fn list_media(State(state): State<AppState>, Query(q): Query<MediaListQuery>) -> Response {
     let servers = match state.storage.list_servers().await {
         Ok(s) => s,
         Err(e) => return err_resp(e),
@@ -588,7 +611,12 @@ async fn list_media(
         let order = query.sort_order.unwrap_or(SortOrder::Asc);
         sort_media_items(&mut combined_items, sb, order, query.folder_mode);
     } else if query.latest_only {
-        sort_media_items(&mut combined_items, MediaSortBy::DateAdded, SortOrder::Desc, false);
+        sort_media_items(
+            &mut combined_items,
+            MediaSortBy::DateAdded,
+            SortOrder::Desc,
+            false,
+        );
     }
 
     Json(json!({ "items": combined_items, "total_count": total_count })).into_response()
@@ -618,12 +646,18 @@ async fn update_media_detail(
         Err(e) => return err_resp(e),
     };
     let adapter = state.adapter_for(conn.server.server_type);
-    match adapter.update_media_item(&conn, &external_id, &payload).await {
+    match adapter
+        .update_media_item(&conn, &external_id, &payload)
+        .await
+    {
         Ok(item) => {
             {
                 let mut guard = state.item_detail_cache.write().await;
                 guard.remove(&(server_id, external_id.clone()));
-                guard.insert((server_id, item.external_id.clone()), (Instant::now(), item.clone()));
+                guard.insert(
+                    (server_id, item.external_id.clone()),
+                    (Instant::now(), item.clone()),
+                );
             }
             info!(
                 server_id = %server_id,
@@ -707,10 +741,7 @@ struct FileListQuery {
     recursive: bool,
 }
 
-async fn files_list_dir(
-    State(state): State<AppState>,
-    Query(q): Query<FileListQuery>,
-) -> Response {
+async fn files_list_dir(State(state): State<AppState>, Query(q): Query<FileListQuery>) -> Response {
     let result = if q.recursive {
         if let Some(kw) = q.search.as_deref().filter(|s| !s.trim().is_empty()) {
             state.file_manager.search_dir(&q.root_id, &q.path, kw).await
@@ -726,30 +757,21 @@ async fn files_list_dir(
     }
 }
 
-async fn files_mkdir(
-    State(state): State<AppState>,
-    Json(req): Json<MkdirRequest>,
-) -> Response {
+async fn files_mkdir(State(state): State<AppState>, Json(req): Json<MkdirRequest>) -> Response {
     match state.file_manager.mkdir(&req).await {
         Ok(entry) => (StatusCode::CREATED, Json(entry)).into_response(),
         Err(e) => err_resp(e),
     }
 }
 
-async fn files_rename(
-    State(state): State<AppState>,
-    Json(req): Json<RenameRequest>,
-) -> Response {
+async fn files_rename(State(state): State<AppState>, Json(req): Json<RenameRequest>) -> Response {
     match state.file_manager.rename(&req).await {
         Ok(entry) => Json(entry).into_response(),
         Err(e) => err_resp(e),
     }
 }
 
-async fn files_move(
-    State(state): State<AppState>,
-    Json(req): Json<MoveRequest>,
-) -> Response {
+async fn files_move(State(state): State<AppState>, Json(req): Json<MoveRequest>) -> Response {
     match state.file_manager.move_entry(&req).await {
         Ok(entry) => Json(entry).into_response(),
         Err(e) => err_resp(e),
@@ -846,10 +868,11 @@ async fn proxy_media_image(
         Err(e) => return err_resp(e),
     };
     let adapter = state.adapter_for(conn.server.server_type);
-    let resolved = match adapter.resolve_image_url(&conn, &external_id, q.kind.unwrap_or(ImageKind::Poster)) {
-        Ok(r) => r,
-        Err(e) => return err_resp(e),
-    };
+    let resolved =
+        match adapter.resolve_image_url(&conn, &external_id, q.kind.unwrap_or(ImageKind::Poster)) {
+            Ok(r) => r,
+            Err(e) => return err_resp(e),
+        };
 
     let mut req = state.stream_http.get(&resolved.url);
     for (k, v) in resolved.headers {
@@ -982,10 +1005,7 @@ async fn create_playback_session(
             format!("/api/v1/playback/sessions/{session_id}/stream"),
         ),
         PlaybackMethod::Remux | PlaybackMethod::Transcode => {
-            let source_video_codec = source
-                .video_streams
-                .first()
-                .map(|v| v.codec.clone());
+            let source_video_codec = source.video_streams.first().map(|v| v.codec.clone());
 
             // 若媒体源为 Samba（smp-smb://），先预写入会话，再通过内部 HTTP 桥接端口提供给转码容器
             let (transcode_source_url, transcode_source_headers) = if is_smb_source {
@@ -1226,7 +1246,11 @@ async fn report_playback_progress(
         })
         .await;
 
-    if let Ok(conn) = state.storage.get_server_connection(active.session.server_id).await {
+    if let Ok(conn) = state
+        .storage
+        .get_server_connection(active.session.server_id)
+        .await
+    {
         let adapter = state.adapter_for(conn.server.server_type);
         let play_method = match active.session.decision.method {
             PlaybackMethod::DirectPlay => "DirectPlay",
@@ -1272,13 +1296,19 @@ async fn stop_playback_session(
         }
     }
 
-    if let Ok(conn) = state.storage.get_server_connection(active.session.server_id).await {
+    if let Ok(conn) = state
+        .storage
+        .get_server_connection(active.session.server_id)
+        .await
+    {
         let adapter = state.adapter_for(conn.server.server_type);
         let report = PlaybackReport {
             session_id: session_id.to_string(),
             external_item_id: active.session.external_item_id,
             media_source_id: active.session.media_source_id,
-            position_secs: q.position_secs.unwrap_or(active.session.start_position_secs),
+            position_secs: q
+                .position_secs
+                .unwrap_or(active.session.start_position_secs),
             duration_secs: active.session.duration_secs,
             is_paused: true,
             play_method: format!("{:?}", active.session.decision.method),
@@ -1314,7 +1344,10 @@ fn constant_time_eq(a: &str, b: &str) -> bool {
     if ab.len() != bb.len() {
         return false;
     }
-    ab.iter().zip(bb.iter()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+    ab.iter()
+        .zip(bb.iter())
+        .fold(0u8, |acc, (x, y)| acc | (x ^ y))
+        == 0
 }
 
 fn parse_byte_range(header_val: &str, total_size: u64) -> Option<(u64, u64)> {
@@ -1355,7 +1388,9 @@ async fn stream_smb_session(
     use tokio::io::AsyncReadExt;
 
     let Some(rel_path) = active.upstream_stream_url.strip_prefix("smp-smb://") else {
-        return err_resp(AppError::Internal("invalid SMB session stream marker".into()));
+        return err_resp(AppError::Internal(
+            "invalid SMB session stream marker".into(),
+        ));
     };
     let conn = match state
         .storage
@@ -1371,7 +1406,9 @@ async fn stream_smb_session(
         Err(e) => return err_resp(e),
     };
     let Some(mut stdout) = proc.child.stdout.take() else {
-        return err_resp(AppError::Upstream("smbclient stream missing stdout pipe".into()));
+        return err_resp(AppError::Upstream(
+            "smbclient stream missing stdout pipe".into(),
+        ));
     };
 
     let ct = content_type_for_path(std::path::Path::new(rel_path));
@@ -1384,7 +1421,10 @@ async fn stream_smb_session(
         if let Some((start, end)) = parse_byte_range(range_hdr, total) {
             if start > 0 {
                 let mut skip = (&mut stdout).take(start);
-                if tokio::io::copy(&mut skip, &mut tokio::io::sink()).await.is_err() {
+                if tokio::io::copy(&mut skip, &mut tokio::io::sink())
+                    .await
+                    .is_err()
+                {
                     return err_resp(AppError::Upstream(
                         "failed seeking SMB stream to requested byte range".into(),
                     ));
@@ -1401,7 +1441,10 @@ async fn stream_smb_session(
                 .status(StatusCode::PARTIAL_CONTENT)
                 .header(header::CONTENT_TYPE, ct)
                 .header(header::ACCEPT_RANGES, "bytes")
-                .header(header::CONTENT_RANGE, format!("bytes {start}-{end}/{total}"))
+                .header(
+                    header::CONTENT_RANGE,
+                    format!("bytes {start}-{end}/{total}"),
+                )
                 .header(header::CONTENT_LENGTH, len.to_string())
                 .body(Body::from_stream(stream))
                 .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
@@ -1472,7 +1515,11 @@ async fn proxy_http_upstream_stream(
 
     let upstream = match req.send().await {
         Ok(r) => r,
-        Err(e) => return err_resp(AppError::Upstream(format!("direct stream proxy error: {e}"))),
+        Err(e) => {
+            return err_resp(AppError::Upstream(format!(
+                "direct stream proxy error: {e}"
+            )))
+        }
     };
 
     let status = StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::OK);
@@ -1527,7 +1574,9 @@ async fn proxy_hls_file(
 ) -> Response {
     let job_id = {
         let guard = state.sessions.read().await;
-        guard.get(&session_id).and_then(|a| a.session.transcode_job_id)
+        guard
+            .get(&session_id)
+            .and_then(|a| a.session.transcode_job_id)
     };
     let Some(job_id) = job_id else {
         return err_resp(AppError::NotFound(
@@ -1580,7 +1629,11 @@ async fn serve_session_subtitle(
     };
 
     // 1. Try upstream server subtitle endpoint first (fast path for Emby/Jellyfin VTT, Plex/WebDAV/Samba external subs)
-    if let Ok(conn) = state.storage.get_server_connection(active.session.server_id).await {
+    if let Ok(conn) = state
+        .storage
+        .get_server_connection(active.session.server_id)
+        .await
+    {
         let adapter = state.adapter_for(conn.server.server_type);
         if let Ok(Some(sub_res)) = adapter.resolve_subtitle_stream(
             &conn,
@@ -1735,10 +1788,7 @@ async fn list_transcodes(State(state): State<AppState>) -> Response {
     }
 }
 
-async fn cancel_transcode(
-    State(state): State<AppState>,
-    Path(job_id): Path<Uuid>,
-) -> Response {
+async fn cancel_transcode(State(state): State<AppState>, Path(job_id): Path<Uuid>) -> Response {
     match state.transcoder.cancel_job(job_id, None).await {
         Ok(job) => {
             let _ = state.storage.upsert_transcode_job(&job).await;
@@ -1933,13 +1983,20 @@ async fn fframes_render_upload(
             }
             "start_secs" => {
                 if let Ok(v) = field.text().await {
-                    start_secs = v.trim().parse::<f64>().ok().filter(|n| n.is_finite() && *n > 0.0);
+                    start_secs = v
+                        .trim()
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|n| n.is_finite() && *n > 0.0);
                 }
             }
             "duration_secs" => {
                 if let Ok(v) = field.text().await {
-                    duration_secs =
-                        v.trim().parse::<f64>().ok().filter(|n| n.is_finite() && *n >= 1.0);
+                    duration_secs = v
+                        .trim()
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|n| n.is_finite() && *n >= 1.0);
                 }
             }
             _ => {}
@@ -2105,7 +2162,9 @@ async fn fframes_serve_clip(
                                 )
                                 .header(header::CONTENT_LENGTH, len.to_string())
                                 .body(Body::from_stream(stream))
-                                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+                                .unwrap_or_else(|_| {
+                                    StatusCode::INTERNAL_SERVER_ERROR.into_response()
+                                });
                         }
                     }
                 }
@@ -2172,11 +2231,8 @@ mod tests {
     async fn api_health_settings_and_servers_flow() {
         let vault = SecretVault::from_raw_key(b"server-test-key");
         let storage = Storage::connect_in_memory(vault).await.unwrap();
-        let transcoder = TranscoderClient::new(
-            "http://127.0.0.1:1".into(),
-            "test-token".into(),
-        )
-        .unwrap();
+        let transcoder =
+            TranscoderClient::new("http://127.0.0.1:1".into(), "test-token".into()).unwrap();
         let fframes = FframesExtension::new(None, None, PathBuf::from("./cache/transcode/fframes"));
         let state = AppState::new(storage, transcoder, fframes).unwrap();
         let app = build_app_router(state, None);
@@ -2216,7 +2272,8 @@ mod tests {
         let storage2 = Storage::connect_in_memory(vault2).await.unwrap();
         let transcoder2 =
             TranscoderClient::new("http://127.0.0.1:1".into(), "test-token".into()).unwrap();
-        let fframes2 = FframesExtension::new(None, None, PathBuf::from("./cache/transcode/fframes"));
+        let fframes2 =
+            FframesExtension::new(None, None, PathBuf::from("./cache/transcode/fframes"));
         let state2 = AppState::with_file_manager(storage2, transcoder2, fframes2, fm).unwrap();
         let fm_app = build_app_router(state2, None);
 
@@ -2243,7 +2300,8 @@ mod tests {
                     .uri("/api/v1/files/mkdir")
                     .header("content-type", "application/json")
                     .body(Body::from(
-                        json!({ "root_id": root_id, "parent_path": "", "name": "Anime" }).to_string(),
+                        json!({ "root_id": root_id, "parent_path": "", "name": "Anime" })
+                            .to_string(),
                     ))
                     .unwrap(),
             )
@@ -2282,7 +2340,10 @@ mod tests {
         assert!(vtt.contains("你好世界"));
 
         let bom_vtt = "\u{feff}WEBVTT\r\n\r\n00:00:01.000 --> 00:00:03.000\r\n弹幕测试\r\n";
-        assert!(bom_vtt.trim_start_matches('\u{feff}').trim_start().starts_with("WEBVTT"));
+        assert!(bom_vtt
+            .trim_start_matches('\u{feff}')
+            .trim_start()
+            .starts_with("WEBVTT"));
 
         assert!(constant_time_eq("secret-token", "secret-token"));
         assert!(!constant_time_eq("secret-token", "secret-tokeN"));

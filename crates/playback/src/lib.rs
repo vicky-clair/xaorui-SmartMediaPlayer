@@ -132,7 +132,9 @@ pub fn decide_playback(
         .max_height
         .or(client_caps.max_height)
         .unwrap_or(settings.max_transcode_height);
-    let effective_max_bitrate_kbps = req.max_bitrate_kbps.unwrap_or(settings.max_video_bitrate_kbps);
+    let effective_max_bitrate_kbps = req
+        .max_bitrate_kbps
+        .unwrap_or(settings.max_video_bitrate_kbps);
 
     let needs_sub_burn_in = match subtitle {
         Some(sub) => {
@@ -352,7 +354,12 @@ mod tests {
     use chrono::Utc;
     use smp_core::{AudioStream, ClientCodecSupport, HardwareDevice, VideoStream};
 
-    fn sample_source(container: &str, vcodec: &str, acodec: &str, sub: Option<(&str, bool)>) -> MediaSource {
+    fn sample_source(
+        container: &str,
+        vcodec: &str,
+        acodec: &str,
+        sub: Option<(&str, bool)>,
+    ) -> MediaSource {
         MediaSource {
             external_id: "src-1".into(),
             name: None,

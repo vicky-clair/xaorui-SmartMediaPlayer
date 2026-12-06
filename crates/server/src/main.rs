@@ -19,16 +19,14 @@ async fn main() -> anyhow::Result<()> {
         )
         .init();
 
-    let bind_addr =
-        std::env::var("SMP_BIND_ADDR").unwrap_or_else(|_| "0.0.0.0:8080".to_string());
+    let bind_addr = std::env::var("SMP_BIND_ADDR").unwrap_or_else(|_| "0.0.0.0:8080".to_string());
     let data_dir =
         PathBuf::from(std::env::var("SMP_DATA_DIR").unwrap_or_else(|_| "/app/data".to_string()));
     let config_dir = PathBuf::from(
         std::env::var("SMP_CONFIG_DIR").unwrap_or_else(|_| "/app/config".to_string()),
     );
-    let static_dir = PathBuf::from(
-        std::env::var("SMP_STATIC_DIR").unwrap_or_else(|_| "/app/web".to_string()),
-    );
+    let static_dir =
+        PathBuf::from(std::env::var("SMP_STATIC_DIR").unwrap_or_else(|_| "/app/web".to_string()));
     let transcoder_url = std::env::var("SMP_TRANSCODER_URL")
         .unwrap_or_else(|_| "http://smart-media-transcoder:8081".to_string());
     let internal_token = std::env::var("SMP_INTERNAL_TOKEN").unwrap_or_else(|_| {

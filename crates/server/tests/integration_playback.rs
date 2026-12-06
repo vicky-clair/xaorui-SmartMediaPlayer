@@ -1,3 +1,5 @@
+//! 端到端集成测试：基于 Mock Emby 服务验证连接添加、播放决策（Direct Play）、HTTP 206 流代理与 WebVTT 字幕代理全链路。
+
 use axum::{
     body::Body,
     http::{header, Request, StatusCode},
@@ -152,7 +154,12 @@ async fn end_to_end_emby_direct_play_and_subtitle_proxy() {
     // 2. List libraries
     let resp = app
         .clone()
-        .oneshot(Request::builder().uri("/api/v1/libraries").body(Body::empty()).unwrap())
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/libraries")
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
@@ -190,7 +197,12 @@ async fn end_to_end_emby_direct_play_and_subtitle_proxy() {
     // 4. Fetch Direct Play stream through credential-free proxy
     let resp = app
         .clone()
-        .oneshot(Request::builder().uri(stream_url).body(Body::empty()).unwrap())
+        .oneshot(
+            Request::builder()
+                .uri(stream_url)
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
@@ -206,7 +218,12 @@ async fn end_to_end_emby_direct_play_and_subtitle_proxy() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     let vtt_text = String::from_utf8(
-        resp.into_body().collect().await.unwrap().to_bytes().to_vec(),
+        resp.into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
     )
     .unwrap();
     assert!(vtt_text.contains("WEBVTT"));
@@ -217,14 +234,18 @@ async fn end_to_end_emby_direct_play_and_subtitle_proxy() {
         .method("POST")
         .uri(format!("/api/v1/playback/sessions/{session_id}/progress"))
         .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(json!({ "position_secs": 45.5, "is_paused": false }).to_string()))
+        .body(Body::from(
+            json!({ "position_secs": 45.5, "is_paused": false }).to_string(),
+        ))
         .unwrap();
     let resp = app.clone().oneshot(prog_req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
 
     let stop_req = Request::builder()
         .method("DELETE")
-        .uri(format!("/api/v1/playback/sessions/{session_id}?position_secs=45.5"))
+        .uri(format!(
+            "/api/v1/playback/sessions/{session_id}?position_secs=45.5"
+        ))
         .body(Body::empty())
         .unwrap();
     let resp = app.clone().oneshot(stop_req).await.unwrap();

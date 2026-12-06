@@ -96,7 +96,10 @@ pub fn validate_server_url(raw: &str) -> AppResult<Url> {
         ));
     }
 
-    if let Ok(ip) = host.trim_matches(|c| c == '[' || c == ']').parse::<IpAddr>() {
+    if let Ok(ip) = host
+        .trim_matches(|c| c == '[' || c == ']')
+        .parse::<IpAddr>()
+    {
         if is_blocked_metadata_ip(ip) {
             return Err(AppError::SecurityViolation(
                 "link-local or cloud metadata IP addresses are blocked".into(),
@@ -119,7 +122,9 @@ fn is_blocked_metadata_ip(ip: IpAddr) -> bool {
         IpAddr::V6(v6) => {
             let segs = v6.segments();
             // fe80::/10 link-local or unspecified :: or fd00:ec2::254
-            (segs[0] & 0xffc0) == 0xfe80 || v6.is_unspecified() || (segs[0] == 0xfd00 && segs[1] == 0x0ec2)
+            (segs[0] & 0xffc0) == 0xfe80
+                || v6.is_unspecified()
+                || (segs[0] == 0xfd00 && segs[1] == 0x0ec2)
         }
     }
 }
@@ -181,7 +186,10 @@ pub fn validate_smb_url(raw: &str) -> AppResult<ParsedSmbTarget> {
             "cloud metadata hostnames are blocked".into(),
         ));
     }
-    if let Ok(ip) = host.trim_matches(|c| c == '[' || c == ']').parse::<IpAddr>() {
+    if let Ok(ip) = host
+        .trim_matches(|c| c == '[' || c == ']')
+        .parse::<IpAddr>()
+    {
         if is_blocked_metadata_ip(ip) {
             return Err(AppError::SecurityViolation(
                 "link-local or cloud metadata IP addresses are blocked".into(),
@@ -256,7 +264,11 @@ pub fn redact_url(raw: &str) -> String {
         .query_pairs()
         .map(|(k, v)| {
             let kl = k.to_ascii_lowercase();
-            if kl.contains("token") || kl.contains("key") || kl.contains("pass") || kl.contains("auth") {
+            if kl.contains("token")
+                || kl.contains("key")
+                || kl.contains("pass")
+                || kl.contains("auth")
+            {
                 (k.into_owned(), "REDACTED".to_string())
             } else {
                 (k.into_owned(), v.into_owned())

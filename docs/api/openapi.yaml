@@ -2,67 +2,144 @@ openapi: 3.1.0
 info:
   title: SmartMediaPlayer API
   version: 0.1.0
-  description: Unified self-hosted web media player API for Emby, Jellyfin, Plex, WebDAV, and Samba (SMB2/SMB3) sources plus jailed local media file management (ADR-0002, ADR-0003).
+  description: >
+    独立自托管局域网 Web 媒体播放器统一 API，支持 Emby、Jellyfin、Plex、WebDAV、Samba (SMB2/SMB3)
+    多媒体源接入、范围联动多词搜索、可观测播放决策、无凭据流媒体代理、受限沙箱本地文件管理及可选影院工坊渲染导出。
 servers:
   - url: /api/v1
 paths:
   /health:
     get:
-      summary: Application health check
+      summary: 应用健康检查（数据库与转码子系统状态）
       responses:
         '200':
-          description: Service health status
+          description: 服务健康状态
   /servers:
     get:
-      summary: List configured media servers
+      summary: 获取已配置的全部媒体源列表（不含任何凭据）
       responses:
         '200':
-          description: List of media servers (credentials redacted)
+          description: 媒体源列表
     post:
-      summary: Add and validate a media source (Emby, Jellyfin, Plex, WebDAV, or Samba)
+      summary: 新增并校验媒体源（Emby / Jellyfin / Plex / WebDAV / Samba）
       responses:
         '201':
-          description: Media server created
+          description: 媒体源创建成功
   /servers/test:
     post:
-      summary: Test connectivity and credentials for a media server without saving
+      summary: 测试媒体源连通性与凭据（不写入数据库）
       responses:
         '200':
-          description: Connection test result
+          description: 测试结果与服务器信息
   /servers/plex/pin:
     post:
-      summary: Create a Plex OAuth PIN for browser login
+      summary: 创建 Plex OAuth PIN 授权码
       responses:
         '200':
-          description: Plex PIN details and auth URL
+          description: PIN 码与授权跳转 URL
   /servers/plex/pin/{pin_id}:
     get:
-      summary: Poll Plex PIN status
+      summary: 轮询 Plex PIN 授权状态
+      parameters:
+        - name: pin_id
+          in: path
+          required: true
+          schema:
+            type: integer
+        - name: client_id
+          in: query
+          required: true
+          schema:
+            type: string
       responses:
         '200':
-          description: PIN resolution status
+          description: PIN 授权状态与令牌
   /servers/{server_id}:
     delete:
-      summary: Remove a configured media server
+      summary: 移除已配置的媒体源
+      parameters:
+        - name: server_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
       responses:
         '204':
-          description: Server deleted
+          description: 已删除
   /libraries:
     get:
-      summary: List libraries across all or a specific media server
+      summary: 并发获取全部或指定媒体源的媒体库/顶层目录列表
+      parameters:
+        - name: server_id
+          in: query
+          required: false
+          schema:
+            type: string
+            format: uuid
       responses:
         '200':
-          description: List of unified libraries
+          description: 统一媒体库列表
   /libraries/refresh:
     post:
-      summary: Trigger library rescan on a media server
+      summary: 触发指定媒体源刷新扫库并清除服务端缓存
       responses:
         '200':
-          description: Refresh requested
+          description: 已触发刷新
   /media:
     get:
-      summary: Browse (recursive or folder_mode), sort (sort_by & sort_order), or search media items in a library
+      summary: 浏览（递归或 folder_mode）、多维排序或空格多关键词范围搜索媒体条目
       parameters:
+        - name: server_id
+          in: query
+          required: false
+          schema:
+            type: string
+            format: uuid
+        - name: library_id
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: parent_id
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: search
+          in: query
+          required: false
+          description: 支持空格分隔多关键词 AND 匹配（标题、原名、剧集名与路径）
+          schema:
+            type: string
+        - name: start_index
+          in: query
+          required: false
+          schema:
+            type: integer
+            default: 0
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            default: 48
+            maximum: 200
+        - name: resume
+          in: query
+          required: false
+          schema:
+            type: boolean
+        - name: latest
+          in: query
+          required: false
+          schema:
+            type: boolean
+        - name: folder_mode
+          in: query
+          required: false
+          schema:
+            type: boolean
         - name: sort_by
           in: query
           required: false
@@ -77,150 +154,253 @@ paths:
             enum: [asc, desc]
       responses:
         '200':
-          description: Paginated media item list (items include date_added and date_modified)
+          description: 分页媒体条目列表（包含 items 与 total_count）
   /media/{server_id}/{external_id}:
     get:
-      summary: Get detailed media item metadata, sources, and streams
+      summary: 获取媒体条目详情、媒体源与音视频/字幕流信息（120s 缓存）
       responses:
         '200':
-          description: Detailed media item
+          description: 媒体条目详情
     patch:
-      summary: Update upstream media item metadata (title, overview, year, genres)
+      summary: 修改上游媒体条目元数据（或重命名 WebDAV / Samba 文件）
       responses:
         '200':
-          description: Updated media item
+          description: 修改后的媒体条目
     delete:
-      summary: Delete media item via authorized upstream media server API
+      summary: 通过上游媒体源授权接口删除条目
       responses:
         '204':
-          description: Item deleted
-  /files/roots:
-    get:
-      summary: List configured jailed local media root directories
-      responses:
-        '200':
-          description: Media root info list
-  /files/list:
-    get:
-      summary: List folders and files inside a jailed media directory
-      responses:
-        '200':
-          description: Directory listing
-  /files/mkdir:
-    post:
-      summary: Create a new folder inside a jailed media directory
-      responses:
-        '201':
-          description: Folder created
-  /files/rename:
-    post:
-      summary: Rename a file or folder inside a jailed media directory
-      responses:
-        '200':
-          description: Entry renamed
-  /files/move:
-    post:
-      summary: Move a file or folder to another folder inside the same jailed media root
-      responses:
-        '200':
-          description: Entry moved
-  /files/entry:
-    delete:
-      summary: Permanently delete a file or folder inside a jailed media root (requires confirm=true)
-      responses:
-        '204':
-          description: Entry permanently deleted
-  /files/stream:
-    get:
-      summary: Stream a local media or subtitle file with HTTP 206 byte-range support
-      responses:
-        '200':
-          description: Full file stream
-        '206':
-          description: Partial byte-range stream
+          description: 已删除
   /media/{server_id}/{external_id}/image:
     get:
-      summary: Proxy media poster or backdrop image without exposing server credentials
+      summary: 无凭据代理媒体海报（poster）或背景图（backdrop）
+      parameters:
+        - name: kind
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [poster, backdrop]
       responses:
         '200':
-          description: Image bytes
-  /playback/sessions:
+          description: 图片二进制流
+  /files/roots:
+    get:
+      summary: 获取已配置的受限本地挂载媒体根目录列表
+      responses:
+        '200':
+          description: 根目录状态列表
+  /files/list:
+    get:
+      summary: 浏览或递归多词搜索受限本地媒体目录
+      parameters:
+        - name: root_id
+          in: query
+          required: true
+          schema:
+            type: string
+        - name: path
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: search
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: recursive
+          in: query
+          required: false
+          description: 为 true 时在当前目录及最多 5 层子目录内执行多词搜索
+          schema:
+            type: boolean
+            default: false
+      responses:
+        '200':
+          description: 目录或递归搜索结果
+  /files/mkdir:
     post:
-      summary: Prepare a playback session and run the playback decision engine
+      summary: 在受限本地媒体目录内新建文件夹
       responses:
         '201':
-          description: Playback session with decision and playback URL
-  /playback/sessions/{session_id}:
-    get:
-      summary: Get current playback session status
+          description: 文件夹创建成功
+  /files/rename:
+    post:
+      summary: 重命名受限本地媒体目录内的文件或文件夹
       responses:
         '200':
-          description: Session details
+          description: 重命名成功
+  /files/move:
+    post:
+      summary: 在同一受限媒体根目录内移动文件或文件夹
+      responses:
+        '200':
+          description: 移动成功
+  /files/entry:
     delete:
-      summary: Stop playback session, report stopped to upstream server, and cancel transcode job
+      summary: 永久删除受限本地媒体目录内的文件或文件夹（必须传 confirm=true）
       responses:
         '204':
-          description: Session stopped
+          description: 已永久删除
+  /files/stream:
+    get:
+      summary: HTTP 206 Byte-Range 流式播放受限本地视频/音频/字幕文件
+      responses:
+        '200':
+          description: 完整文件流
+        '206':
+          description: 分片字节范围流
+  /playback/sessions:
+    post:
+      summary: 执行播放策略决策并创建播放会话（支持强制清晰度/模式、音轨/字幕选择与 -ss 起始秒数）
+      responses:
+        '201':
+          description: 播放会话与决策详情
+  /playback/sessions/{session_id}:
+    get:
+      summary: 查询当前播放会话状态
+      responses:
+        '200':
+          description: 会话详情
+    delete:
+      summary: 停止播放会话、回传上游停止进度并取消关联转码任务（自动清理分片目录）
+      parameters:
+        - name: position_secs
+          in: query
+          required: false
+          schema:
+            type: number
+      responses:
+        '204':
+          description: 会话已停止
   /playback/sessions/{session_id}/progress:
     post:
-      summary: Report playback progress (position, paused state) to upstream server
+      summary: 周期性上报播放进度与暂停状态至上游服务器
       responses:
         '200':
-          description: Progress acknowledged
+          description: 进度已记录
   /playback/sessions/{session_id}/stream:
     get:
-      summary: Credential-free Direct Play byte-range stream proxy (HTTP upstream & Samba SMB)
+      summary: 无凭据原画直通（Direct Play）HTTP 206 字节流代理（兼容 HTTP 上游与 Samba SMB）
       responses:
         '200':
-          description: Media stream
+          description: 完整媒体流
         '206':
-          description: Partial media stream
-  /internal/sessions/{session_id}/raw:
-    get:
-      summary: Internal-only raw session stream bridge for transcoder (requires X-Internal-Token)
-      responses:
-        '200':
-          description: Raw upstream/SMB byte stream
-        '401':
-          description: Invalid or missing X-Internal-Token
+          description: 部分字节范围流
   /playback/sessions/{session_id}/hls/{*file}:
     get:
-      summary: Proxy HLS manifest and segments from the internal transcoder
+      summary: 从内部转码子系统代理 HLS index.m3u8 与 TS/fMP4 分片
       responses:
         '200':
-          description: HLS playlist or segment
+          description: HLS 清单或分片文件
   /playback/sessions/{session_id}/subtitles/{stream_index}.vtt:
     get:
-      summary: Serve normalized WebVTT subtitle track for a playback session
+      summary: 获取标准化 WebVTT 字幕轨（自动去 UTF-8 BOM / 转换 SRT/ASS）
       responses:
         '200':
-          description: WebVTT subtitle content
+          description: WebVTT 字幕文本
+  /playback/history:
+    get:
+      summary: 获取近期本地播放与决策历史记录
+      responses:
+        '200':
+          description: 播放历史列表
+  /internal/sessions/{session_id}/raw:
+    get:
+      summary: 仅限内部网络调用的原始流桥接接口（供转码器读取 Samba/受限流，必须携带 X-Internal-Token）
+      responses:
+        '200':
+          description: 原始字节流
+        '401':
+          description: 缺少或无效的 X-Internal-Token
   /transcodes:
     get:
-      summary: List active and recent transcode jobs
+      summary: 查询当前活跃与近期转码/封装任务列表
       responses:
         '200':
-          description: Transcode job list
+          description: 转码任务列表
   /transcodes/{job_id}/cancel:
     post:
-      summary: Cancel a transcode job
+      summary: 取消指定转码任务并自动清理临时切片目录
       responses:
         '200':
-          description: Cancellation result
+          description: 已取消任务状态
   /hardware:
     get:
-      summary: Inspect detected server hardware acceleration and FFmpeg capabilities
+      summary: 获取服务端硬件加速与 FFmpeg 能力探测报告（30s 缓存）
       responses:
         '200':
-          description: Hardware capability report
+          description: 硬件能力报告
+  /hardware/refresh:
+    post:
+      summary: 强制重新执行服务端 GPU 与 FFmpeg 单帧编码探测
+      responses:
+        '200':
+          description: 最新硬件能力报告
   /settings:
     get:
-      summary: Retrieve application playback and transcoding settings
+      summary: 读取全局播放与转码偏好设置
       responses:
         '200':
-          description: Settings object
+          description: 设置对象
     put:
-      summary: Update application settings
+      summary: 保存全局播放与转码偏好设置
       responses:
         '200':
-          description: Updated settings
+          description: 已保存的设置对象
+  /extensions/fframes:
+    get:
+      summary: 查询可选影院工坊（fframes）可用状态及已渲染成片列表
+      responses:
+        '200':
+          description: 工坊状态与成片列表
+  /extensions/fframes/render:
+    post:
+      summary: 渲染可选 fframes 影院片头或 10 秒音画字幕同步校准测试片
+      responses:
+        '201':
+          description: 成片元数据
+  /extensions/fframes/render-upload:
+    post:
+      summary: 上传本地短视频（multipart/form-data，上限 200MB）并经转码器 VAAPI/软编渲染导出（可选拼接 6 秒影院片头）
+      responses:
+        '201':
+          description: 渲染完成的成片信息与下载/播放地址
+  /extensions/fframes/clips/{filename}:
+    get:
+      summary: 流式播放或附件下载（?download=1）工坊成片 MP4
+      parameters:
+        - name: filename
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: download
+          in: query
+          required: false
+          description: 传 1 或 true 时返回 Content-Disposition attachment 触发浏览器下载
+          schema:
+            type: string
+      responses:
+        '200':
+          description: MP4 文件
+        '206':
+          description: HTTP 206 流式分片
+    delete:
+      summary: 删除指定工坊成片及其封面/字幕
+      responses:
+        '204':
+          description: 已删除
+  /extensions/fframes/posters/{filename}:
+    get:
+      summary: 获取工坊成片封面图
+      responses:
+        '200':
+          description: 图片字节流
+  /extensions/fframes/subtitles/{filename}:
+    get:
+      summary: 获取工坊同步测试片 WebVTT 字幕
+      responses:
+        '200':
+          description: WebVTT 文本

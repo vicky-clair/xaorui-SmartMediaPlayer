@@ -43,7 +43,10 @@ impl PlexAdapter {
     fn base_headers(&self, client_id: &str, token: Option<&str>) -> AppResult<HeaderMap> {
         let mut headers = HeaderMap::new();
         headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
-        headers.insert("X-Plex-Product", HeaderValue::from_static("SmartMediaPlayer"));
+        headers.insert(
+            "X-Plex-Product",
+            HeaderValue::from_static("SmartMediaPlayer"),
+        );
         headers.insert("X-Plex-Version", HeaderValue::from_static("0.1.0"));
         headers.insert("X-Plex-Platform", HeaderValue::from_static("Web"));
         headers.insert(
@@ -488,7 +491,10 @@ fn map_plex_item(server_id: Uuid, dto: PlexMetadataDto) -> MediaItem {
         year: dto.year,
         rating: dto.rating,
         runtime_secs: dto.duration.map(|ms| ms as f64 / 1000.0),
-        resume_position_secs: dto.view_offset.filter(|&v| v > 0).map(|ms| ms as f64 / 1000.0),
+        resume_position_secs: dto
+            .view_offset
+            .filter(|&v| v > 0)
+            .map(|ms| ms as f64 / 1000.0),
         watched: dto.view_count.unwrap_or(0) > 0,
         series_name: dto.grandparent_title,
         series_id: dto.grandparent_rating_key,
@@ -715,7 +721,11 @@ impl MediaServerAdapter for PlexAdapter {
         conn: &ServerConnection,
         query: &MediaQuery,
     ) -> AppResult<MediaListPage> {
-        let requested_limit = if query.limit == 0 { 48 } else { query.limit.min(200) };
+        let requested_limit = if query.limit == 0 {
+            48
+        } else {
+            query.limit.min(200)
+        };
         let search_tokens = query
             .search
             .as_deref()
@@ -959,7 +969,11 @@ impl MediaServerAdapter for PlexAdapter {
         conn: &ServerConnection,
         report: &PlaybackReport,
     ) -> AppResult<()> {
-        let state = if report.is_paused { "paused" } else { "playing" };
+        let state = if report.is_paused {
+            "paused"
+        } else {
+            "playing"
+        };
         self.send_timeline(conn, report, state).await
     }
 
@@ -1043,7 +1057,8 @@ impl MediaServerAdapter for PlexAdapter {
 
         if resp.status().as_u16() == 401 || resp.status().as_u16() == 403 {
             return Err(AppError::Unauthorized(
-                "Plex server rejected deletion (check 'Allow media deletion' in Plex settings)".into(),
+                "Plex server rejected deletion (check 'Allow media deletion' in Plex settings)"
+                    .into(),
             ));
         }
         if !resp.status().is_success() {
@@ -1095,7 +1110,10 @@ impl PlexAdapter {
         let duration_ms = (report.duration_secs.unwrap_or(0.0).max(0.0) * 1000.0) as u64;
         url.query_pairs_mut()
             .append_pair("ratingKey", &report.external_item_id)
-            .append_pair("key", &format!("/library/metadata/{}", report.external_item_id))
+            .append_pair(
+                "key",
+                &format!("/library/metadata/{}", report.external_item_id),
+            )
             .append_pair("state", state)
             .append_pair("time", &time_ms.to_string())
             .append_pair("duration", &duration_ms.to_string());
