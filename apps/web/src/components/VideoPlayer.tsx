@@ -102,6 +102,22 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   const seekBarRef = useRef<HTMLDivElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
   const shakaRef = useRef<shaka.Player | null>(null);
+  // 串行化 Shaka / <video> 的销毁与挂载，彻底杜绝切流或拖动进度条时旧 cleanup 冲毁新 MediaSource 触发 Shaka 3015
+  const playerLifecycleRef = useRef<Promise<void>>(Promise.resolve());
+  const attachEpochRef = useRef<number>(0);
+  const seekOpIdRef = useRef<number>(0);
+  const mseFallbackTriedRef = useRef<boolean>(false);
+  const restartSessionRef = useRef<
+    ((opts: {
+      audioStreamIndex?: number;
+      subtitleStreamIndex?: number | null;
+      burnInSubtitle?: boolean;
+      forceMethod?: PlaybackMethod;
+      maxHeight?: number;
+      maxBitrateKbps?: number;
+      startPositionSecs?: number;
+    }) => Promise<void>) | null
+  >(null);
   const hideTimerRef = useRef<number | null>(null);
   const osdTimerRef = useRef<number | null>(null);
 
@@ -111,7 +127,9 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const [playing, setPlaying] = useState(false);
-  const [currentTime, setCurrentTime] = useState(initialSession.start_position_secs || 0);
+  const [currentTime, setCurrentTime] = useState(
+    initialSession.stream_type === 'hls' ? 0 : (initialSession.start_position_secs || 0),
+  );
   const [duration, setDuration] = useState(
     initialSession.duration_secs || item.runtime_secs || 0,
   );
@@ -226,38 +244,49 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     }, 3200);
   }, []);
 
-  // Load media into Native <video> or Shaka Player whenever session changes
-  useEffect(() => {
+  const teardownPlayerSafe = useCallback(async () => {
+    const existing = shakaRef.current;
+    shakaRef.current = null;
+    if (existing) {
+      try {
+        await existing.destroy();
+      } catch {
+        // ignore teardown errors
+      }
+    }
     const video = videoRef.current;
-    if (!video) return;
-
-    let cancelled = false;
-    setErrorMsg(null);
-    setBuffering(true);
-
-    const teardownPlayer = async () => {
-      if (shakaRef.current) {
-        try {
-          await shakaRef.current.destroy();
-        } catch {
-          // ignore
-        }
-        shakaRef.current = null;
+    if (video) {
+      try {
+        video.pause();
+      } catch {
+        // ignore
       }
       video.removeAttribute('src');
       video.load();
-    };
+    }
+  }, []);
 
-    const attach = async () => {
-      await teardownPlayer();
-      if (cancelled) return;
+  // Load media into Native <video> or Shaka Player whenever session changes (strictly serialized)
+  useEffect(() => {
+    const myEpoch = ++attachEpochRef.current;
+    setErrorMsg(null);
+    setBuffering(true);
+    setBufferedEnd(0);
+
+    const run = async () => {
+      await teardownPlayerSafe();
+      if (attachEpochRef.current !== myEpoch) return;
+      const video = videoRef.current;
+      if (!video) return;
 
       if (session.stream_type === 'native') {
         video.src = session.playback_url;
         video.load();
         if (session.start_position_secs > 1) {
           const seekOnReady = () => {
-            video.currentTime = session.start_position_secs;
+            if (attachEpochRef.current === myEpoch) {
+              video.currentTime = session.start_position_secs;
+            }
             video.removeEventListener('loadedmetadata', seekOnReady);
           };
           video.addEventListener('loadedmetadata', seekOnReady);
@@ -272,8 +301,8 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         if (shaka.Player.isBrowserSupported()) {
           const player = new shaka.Player();
           await player.attach(video);
-          if (cancelled) {
-            await player.destroy();
+          if (attachEpochRef.current !== myEpoch) {
+            await player.destroy().catch(() => {});
             return;
           }
           shakaRef.current = player;
@@ -282,6 +311,9 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
             streaming: {
               bufferingGoal: 18,
               rebufferingGoal: 1,
+              jumpLargeGaps: true,
+              smallGapLimit: 1.5,
+              ignoreTextStreamFailures: true,
               retryParameters: {
                 maxAttempts: 6,
                 baseDelay: 350,
@@ -291,19 +323,62 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           });
 
           player.addEventListener('error', (evt: Event) => {
-            const detail = (evt as CustomEvent).detail;
-            if (!cancelled) {
-              setErrorMsg(t.player.shakaError(String(detail?.code ?? 'unknown')));
+            // 仅处理当前活跃 Shaka 实例的错误，忽略正在销毁/切换的旧实例事件
+            if (attachEpochRef.current !== myEpoch || shakaRef.current !== player) {
+              return;
             }
+            const detail = (evt as CustomEvent).detail;
+            const code = Number(detail?.code ?? 0);
+            // 若 Remux 模式下遇到 MSE 解码/缓冲异常（3014/3015），自动静默切换 1080p 转码重试一次
+            if (
+              (code === 3014 || code === 3015) &&
+              sessionRef.current.decision.method === 'remux' &&
+              sessionRef.current.server_id !== 'fframes-studio' &&
+              !mseFallbackTriedRef.current &&
+              restartSessionRef.current
+            ) {
+              mseFallbackTriedRef.current = true;
+              const resumeAt =
+                (sessionRef.current.start_position_secs || 0) + currentTimeRef.current;
+              setSelectedQuality('1080p');
+              void restartSessionRef.current({
+                forceMethod: 'transcode',
+                maxHeight: 1080,
+                maxBitrateKbps: 8000,
+                startPositionSecs: resumeAt,
+              });
+              return;
+            }
+            setErrorMsg(t.player.shakaError(String(detail?.code ?? 'unknown')));
           });
 
           try {
             await player.load(session.playback_url);
-            if (!cancelled) {
+            if (attachEpochRef.current === myEpoch && shakaRef.current === player) {
               await video.play().catch(() => {});
             }
           } catch (err) {
-            if (!cancelled) {
+            if (attachEpochRef.current === myEpoch && shakaRef.current === player) {
+              const errCode = (err as { code?: number })?.code;
+              if (
+                (errCode === 3014 || errCode === 3015) &&
+                sessionRef.current.decision.method === 'remux' &&
+                sessionRef.current.server_id !== 'fframes-studio' &&
+                !mseFallbackTriedRef.current &&
+                restartSessionRef.current
+              ) {
+                mseFallbackTriedRef.current = true;
+                const resumeAt =
+                  (sessionRef.current.start_position_secs || 0) + currentTimeRef.current;
+                setSelectedQuality('1080p');
+                void restartSessionRef.current({
+                  forceMethod: 'transcode',
+                  maxHeight: 1080,
+                  maxBitrateKbps: 8000,
+                  startPositionSecs: resumeAt,
+                });
+                return;
+              }
               setErrorMsg(
                 t.player.hlsLoadError(err instanceof Error ? err.message : String(err)),
               );
@@ -318,19 +393,26 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       }
     };
 
-    attach();
-
-    return () => {
-      cancelled = true;
-      void teardownPlayer();
-    };
+    playerLifecycleRef.current = playerLifecycleRef.current.then(run, run);
   }, [
     session.session_id,
     session.playback_url,
     session.stream_type,
     session.start_position_secs,
     t.player,
+    teardownPlayerSafe,
   ]);
+
+  // 组件卸载时串行销毁 Shaka 实例
+  useEffect(() => {
+    return () => {
+      attachEpochRef.current += 1;
+      playerLifecycleRef.current = playerLifecycleRef.current.then(
+        () => teardownPlayerSafe(),
+        () => teardownPlayerSafe(),
+      );
+    };
+  }, [teardownPlayerSafe]);
 
   // Load sidecar WebVTT whenever selectedSubIdx or session changes
   useEffect(() => {
@@ -406,46 +488,70 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       maxBitrateKbps?: number;
       startPositionSecs?: number;
     }) => {
-      if (session.server_id === 'fframes-studio') return;
+      if (sessionRef.current.server_id === 'fframes-studio') return;
+      const opId = ++seekOpIdRef.current;
+      const curSession = sessionRef.current;
       setSwitchingStream(true);
       setEndedOverlay(false);
       setAutoNextSecs(null);
       setErrorMsg(null);
+      if (opts.forceMethod !== 'transcode') {
+        mseFallbackTriedRef.current = false;
+      }
       const resumePos = opts.startPositionSecs != null ? opts.startPositionSecs : effectiveTime;
-      const prevSessionId = session.session_id;
-      const hadTranscode = Boolean(session.transcode_job_id);
+      const prevSessionId = curSession.session_id;
+      const hadTranscode = Boolean(curSession.transcode_job_id);
       try {
+        // 先串行卸载当前 Shaka 实例，防止在停止旧转码任务并删除分片目录期间旧 Shaka 继续拉取触发 3015/404
+        attachEpochRef.current += 1;
+        await (playerLifecycleRef.current = playerLifecycleRef.current.then(
+          () => teardownPlayerSafe(),
+          () => teardownPlayerSafe(),
+        ));
+        if (seekOpIdRef.current !== opId) return;
+
         // 若当前会话正在运行转码/封装任务，先立即释放旧 FFmpeg 与核显/带宽，再启动新画质/新进度
         if (hadTranscode) {
           await api.stopPlayback(prevSessionId, resumePos).catch(() => {});
         }
+        if (seekOpIdRef.current !== opId) return;
+
         const nextSession = await api.startPlayback({
           server_id: item.server_id,
           external_item_id: item.external_id,
-          media_source_id: session.media_source_id,
+          media_source_id: curSession.media_source_id,
           audio_stream_index:
-            opts.audioStreamIndex ?? session.decision.selected_audio_stream_index ?? undefined,
+            opts.audioStreamIndex ?? curSession.decision.selected_audio_stream_index ?? undefined,
           subtitle_stream_index:
             opts.subtitleStreamIndex === null
               ? undefined
               : (opts.subtitleStreamIndex ?? selectedSubIdx ?? undefined),
           burn_in_subtitle:
-            opts.burnInSubtitle ?? session.decision.subtitle_mode === 'burn_in',
+            opts.burnInSubtitle ?? curSession.decision.subtitle_mode === 'burn_in',
           force_method: opts.forceMethod,
           max_height: opts.maxHeight,
           max_bitrate_kbps: opts.maxBitrateKbps,
           start_position_secs: resumePos,
           capabilities,
         });
+        // 若等待期间用户又再次拖动了进度条，自动释放这个过期的会话避免泄露 FFmpeg
+        if (seekOpIdRef.current !== opId) {
+          void api.stopPlayback(nextSession.session_id, resumePos);
+          return;
+        }
         if (!hadTranscode) {
           void api.stopPlayback(prevSessionId, resumePos);
         }
         setSession(nextSession);
         setCurrentTime(nextSession.stream_type === 'hls' ? 0 : resumePos);
       } catch (err) {
-        setErrorMsg(err instanceof Error ? err.message : t.player.switchError);
+        if (seekOpIdRef.current === opId) {
+          setErrorMsg(err instanceof Error ? err.message : t.player.switchError);
+        }
       } finally {
-        setSwitchingStream(false);
+        if (seekOpIdRef.current === opId) {
+          setSwitchingStream(false);
+        }
       }
     },
     [
@@ -454,10 +560,12 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       item.external_id,
       item.server_id,
       selectedSubIdx,
-      session,
       t.player.switchError,
+      teardownPlayerSafe,
     ],
   );
+
+  restartSessionRef.current = restartSession;
 
   const totalDuration = Math.max(duration, session.duration_secs || 0, 1);
 
@@ -492,7 +600,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         return;
       }
 
-      // HLS 模式：获取当前 Shaka 已可拖动范围
+      // HLS 模式：获取当前 Shaka 已可拖动范围（兼容 MPEG-TS 首片 ~1.4s 初始 muxdelay 偏移）
       const localTarget = targetSecs - streamBaseOffset;
       let seekMin = 0;
       let seekMax = bufferedEnd;
@@ -510,9 +618,17 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         if (Number.isFinite(end) && end > seekMax) seekMax = end;
       }
 
-      if (localTarget >= seekMin && localTarget <= Math.max(seekMax - 0.3, 0)) {
-        v.currentTime = localTarget;
-        setCurrentTime(localTarget);
+      const safeMax = Math.max(seekMax - 0.3, seekMin);
+      if (
+        !switchingStream &&
+        v.readyState >= 1 &&
+        seekMax > seekMin + 0.5 &&
+        localTarget >= -0.5 &&
+        localTarget <= safeMax
+      ) {
+        const clampedLocal = Math.min(Math.max(localTarget, seekMin), safeMax);
+        v.currentTime = clampedLocal;
+        setCurrentTime(clampedLocal);
         showOsd(formatTime(targetSecs));
         wakeControls();
         return;
@@ -539,6 +655,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       session.stream_type,
       showOsd,
       streamBaseOffset,
+      switchingStream,
       totalDuration,
       wakeControls,
     ],

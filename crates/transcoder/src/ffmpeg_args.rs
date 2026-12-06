@@ -84,8 +84,10 @@ pub fn build_hls_ffmpeg_args(input: &FfmpegBuildInput<'_>) -> Vec<String> {
         }
     }
 
-    // 缩短远程流封装探测时间（1MB / 1s），显著加快切画质与 Remux 首片启动速度
+    // 缩短远程流封装探测时间（1MB / 1s），并自动补全缺失 PTS，避免 FLV/MKV 拖拽起播时间戳异常
     args.extend([
+        "-fflags".into(),
+        "+genpts".into(),
         "-probesize".into(),
         "1M".into(),
         "-analyzeduration".into(),
@@ -328,7 +330,10 @@ pub fn build_hls_ffmpeg_args(input: &FfmpegBuildInput<'_>) -> Vec<String> {
     // Machine-readable progress output on stdout
     args.extend(["-progress".into(), "pipe:1".into(), "-nostats".into()]);
 
-    // HLS output（2 秒切片减少首片等待，切画质/拖动进度更迅捷）
+    // 防止 -ss 跳转后首包出现负 DTS/PTS，避免浏览器 MSE SourceBuffer 抛出 Shaka 3015 异常
+    args.extend(["-avoid_negative_ts".into(), "make_zero".into()]);
+
+    // HLS output（2 秒切片减少首片等待，移除多余 append_list 避免首片前输出 #EXT-X-DISCONTINUITY）
     let playlist_path = input.output_dir.join("index.m3u8");
     args.extend([
         "-f".into(),
@@ -340,7 +345,7 @@ pub fn build_hls_ffmpeg_args(input: &FfmpegBuildInput<'_>) -> Vec<String> {
         "-hls_playlist_type".into(),
         "event".into(),
         "-hls_flags".into(),
-        "independent_segments+append_list".into(),
+        "independent_segments".into(),
     ]);
 
     if use_fmp4 {
@@ -451,6 +456,8 @@ mod tests {
         assert!(args.windows(2).any(|w| w == ["-c:a", "aac"]));
         assert!(args.windows(2).any(|w| w == ["-map", "0:a:1?"]));
         assert!(args.windows(2).any(|w| w == ["-hls_segment_type", "mpegts"]));
+        assert!(args.windows(2).any(|w| w == ["-avoid_negative_ts", "make_zero"]));
+        assert!(args.windows(2).any(|w| w == ["-hls_flags", "independent_segments"]));
         assert!(!args.iter().any(|a| a == "h264_vaapi"));
     }
 

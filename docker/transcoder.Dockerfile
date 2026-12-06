@@ -15,7 +15,11 @@ RUN sed -i "s|deb.debian.org|${APT_MIRROR}|g" /etc/apt/sources.list.d/debian.sou
     && curl --proto '=https' --tlsv1.2 -sSf https://rsproxy.cn/rustup-init.sh | sh -s -- -y --profile minimal --default-toolchain 1.90.0
 COPY Cargo.toml Cargo.lock* ./
 COPY crates ./crates
-RUN cargo build --release --bin smp-transcoder
+RUN --mount=type=cache,target=/root/.cargo/registry \
+    --mount=type=cache,target=/root/.cargo/git \
+    --mount=type=cache,target=/src/target \
+    cargo build --release --bin smp-transcoder \
+    && mkdir -p /out && cp /src/target/release/smp-transcoder /out/smp-transcoder
 
 # Stage 2: Runtime with FFmpeg + open-source Intel/AMD VAAPI drivers
 FROM debian:bookworm-slim AS runtime
@@ -36,7 +40,7 @@ RUN sed -i "s|deb.debian.org|${APT_MIRROR}|g" /etc/apt/sources.list.d/debian.sou
     && chown -R smp:smp /app
 
 WORKDIR /app
-COPY --from=rust-builder /src/target/release/smp-transcoder /usr/local/bin/smp-transcoder
+COPY --from=rust-builder /out/smp-transcoder /usr/local/bin/smp-transcoder
 
 USER smp
 EXPOSE 8081
