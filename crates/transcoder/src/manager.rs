@@ -87,6 +87,9 @@ impl TranscodeManager {
             .await
             .map_err(|e| AppError::Transcoder(format!("failed to create subtitle cache dir: {e}")))?;
 
+        // 启动时自动清理上次运行残留的孤儿转码 UUID 目录（严格跳过 fframes 与 subtitles）
+        sweep_orphan_job_dirs(&config.transcode_dir).await;
+
         let report = probe_hardware().await;
         info!(
             recommended = ?report.recommended_acceleration,
@@ -526,31 +529,42 @@ impl TranscodeManager {
     }
 
     pub async fn cancel_job(&self, job_id: Uuid, session_id: Option<Uuid>) -> AppResult<TranscodeJob> {
-        let mut guard = self.jobs.write().await;
-        let rec = guard
-            .get_mut(&job_id)
-            .ok_or_else(|| AppError::NotFound(format!("transcode job {job_id} not found")))?;
+        let (job_snapshot, out_dir) = {
+            let mut guard = self.jobs.write().await;
+            let rec = guard
+                .get_mut(&job_id)
+                .ok_or_else(|| AppError::NotFound(format!("transcode job {job_id} not found")))?;
 
-        // Prevent cancelling another session's job if session_id is supplied
-        if let Some(sid) = session_id {
-            if rec.job.session_id != sid {
-                return Err(AppError::Forbidden(
-                    "cannot cancel a transcode job belonging to another playback session".into(),
-                ));
+            // Prevent cancelling another session's job if session_id is supplied
+            if let Some(sid) = session_id {
+                if rec.job.session_id != sid {
+                    return Err(AppError::Forbidden(
+                        "cannot cancel a transcode job belonging to another playback session"
+                            .into(),
+                    ));
+                }
             }
-        }
 
-        if let Some(tx) = rec.cancel_tx.take() {
-            let _ = tx.send(());
-        }
-        if matches!(
-            rec.job.status,
-            TranscodeStatus::Queued | TranscodeStatus::Preparing | TranscodeStatus::Running
-        ) {
-            rec.job.status = TranscodeStatus::Cancelled;
-            rec.job.updated_at = Utc::now();
-        }
-        Ok(rec.job.clone())
+            if let Some(tx) = rec.cancel_tx.take() {
+                let _ = tx.send(());
+            }
+            if matches!(
+                rec.job.status,
+                TranscodeStatus::Queued | TranscodeStatus::Preparing | TranscodeStatus::Running
+            ) {
+                rec.job.status = TranscodeStatus::Cancelled;
+                rec.job.updated_at = Utc::now();
+            }
+            (rec.job.clone(), PathBuf::from(&rec.job.output_dir))
+        };
+
+        // 取消后异步短暂等待 FFmpeg 退出并立刻回收临时切片目录，避免磁盘堆积
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            let _ = tokio::fs::remove_dir_all(&out_dir).await;
+        });
+
+        Ok(job_snapshot)
     }
 
     pub async fn resolve_job_file(&self, job_id: Uuid, filename: &str) -> AppResult<PathBuf> {
@@ -590,11 +604,9 @@ impl TranscodeManager {
         hasher.update(req.source_url.as_bytes());
         hasher.update(format!("::{:?}", req.stream_index).as_bytes());
         let cache_key = hex::encode(hasher.finalize());
-        let out_path = self
-            .config
-            .transcode_dir
-            .join("subtitles")
-            .join(format!("{cache_key}.vtt"));
+        let sub_dir = self.config.transcode_dir.join("subtitles");
+        let _ = tokio::fs::create_dir_all(&sub_dir).await;
+        let out_path = sub_dir.join(format!("{cache_key}.vtt"));
 
         if let Ok(cached) = tokio::fs::read_to_string(&out_path).await {
             if cached.trim_start().starts_with("WEBVTT") {
@@ -643,6 +655,7 @@ impl TranscodeManager {
 
     async fn cleanup_expired_jobs(&self) {
         let ttl = chrono::Duration::seconds(self.config.cleanup_ttl_secs as i64);
+        let short_ttl = chrono::Duration::seconds(60);
         let now = Utc::now();
         let mut expired_ids = Vec::new();
         let mut dirs_to_delete = Vec::new();
@@ -650,7 +663,12 @@ impl TranscodeManager {
         {
             let mut guard = self.jobs.write().await;
             for (id, rec) in guard.iter_mut() {
-                if now - rec.last_accessed > ttl {
+                let is_dead = matches!(
+                    rec.job.status,
+                    TranscodeStatus::Cancelled | TranscodeStatus::Failed
+                );
+                let effective_ttl = if is_dead { short_ttl } else { ttl };
+                if now - rec.last_accessed > effective_ttl {
                     if let Some(tx) = rec.cancel_tx.take() {
                         let _ = tx.send(());
                     }
@@ -687,4 +705,50 @@ async fn clean_directory_contents(dir: &Path) -> std::io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// 启动时清扫残留的 UUID 转码目录，严格保留 `fframes` 与 `subtitles` 等非任务目录。
+async fn sweep_orphan_job_dirs(transcode_dir: &Path) {
+    let Ok(mut entries) = tokio::fs::read_dir(transcode_dir).await else {
+        return;
+    };
+    let mut removed = 0usize;
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if Uuid::parse_str(name).is_ok() && tokio::fs::remove_dir_all(&path).await.is_ok() {
+            removed += 1;
+        }
+    }
+    if removed > 0 {
+        info!(removed_dirs = removed, "Swept orphan transcode directories on startup");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn sweep_orphan_dirs_keeps_fframes_and_subtitles() {
+        let base = std::env::temp_dir().join(format!("smp-sweep-{}", Uuid::new_v4()));
+        let orphan = base.join(Uuid::new_v4().to_string());
+        let fframes = base.join("fframes");
+        let subtitles = base.join("subtitles");
+        tokio::fs::create_dir_all(&orphan).await.unwrap();
+        tokio::fs::create_dir_all(&fframes).await.unwrap();
+        tokio::fs::create_dir_all(&subtitles).await.unwrap();
+
+        sweep_orphan_job_dirs(&base).await;
+
+        assert!(!orphan.exists());
+        assert!(fframes.exists());
+        assert!(subtitles.exists());
+        let _ = tokio::fs::remove_dir_all(&base).await;
+    }
 }
