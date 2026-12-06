@@ -131,8 +131,9 @@ pub fn build_hls_ffmpeg_args(input: &FfmpegBuildInput<'_>) -> Vec<String> {
     }
 
     if let Some(aidx) = input.target.audio_stream_index {
+        // 使用音频轨相对序号（0:a:0 / 0:a:1），避免 Jellyfin/Emby 外挂字幕占号导致 0:{global_idx}? 丢失音轨
         args.push("-map".into());
-        args.push(format!("0:{aidx}?"));
+        args.push(format!("0:a:{aidx}?"));
     } else {
         args.push("-map".into());
         args.push("0:a:0?".into());
@@ -170,7 +171,7 @@ pub fn build_hls_ffmpeg_args(input: &FfmpegBuildInput<'_>) -> Vec<String> {
 
         if burn_image_sub {
             let sidx = input.target.subtitle_stream_index.unwrap();
-            let mut chain = format!("[0:v:0][0:{sidx}]overlay");
+            let mut chain = format!("[0:v:0][0:s:{sidx}]overlay");
             if let Some(sc) = &scale_expr {
                 chain.push(',');
                 chain.push_str(sc);
@@ -399,7 +400,7 @@ pub fn build_subtitle_vtt_args(
 
     if let Some(idx) = stream_index {
         args.push("-map".into());
-        args.push(format!("0:{idx}"));
+        args.push(format!("0:s:{idx}"));
     } else {
         args.push("-map".into());
         args.push("0:s:0".into());
@@ -448,6 +449,7 @@ mod tests {
         });
         assert!(args.windows(2).any(|w| w == ["-c:v", "copy"]));
         assert!(args.windows(2).any(|w| w == ["-c:a", "aac"]));
+        assert!(args.windows(2).any(|w| w == ["-map", "0:a:1?"]));
         assert!(args.windows(2).any(|w| w == ["-hls_segment_type", "mpegts"]));
         assert!(!args.iter().any(|a| a == "h264_vaapi"));
     }

@@ -999,6 +999,25 @@ async fn create_playback_session(
                 (resolved_stream.url.clone(), resolved_stream.headers.clone())
             };
 
+            // 将上游全局流索引转换为媒体文件内的音频/内封字幕相对序号，
+            // 防止 Jellyfin/Emby 外挂字幕占位（如 index=0 为外部 ASS）导致 FFmpeg 映射不到音轨。
+            let audio_ordinal = decision.selected_audio_stream_index.and_then(|sel_idx| {
+                source
+                    .audio_streams
+                    .iter()
+                    .position(|a| a.index == sel_idx)
+                    .map(|pos| pos as i32)
+            });
+            let embedded_subtitle_ordinal =
+                decision.selected_subtitle_stream_index.and_then(|sel_idx| {
+                    source
+                        .subtitle_streams
+                        .iter()
+                        .filter(|s| !s.is_external)
+                        .position(|s| s.index == sel_idx)
+                        .map(|pos| pos as i32)
+                });
+
             let job_req = StartJobRequest {
                 session_id,
                 source_url: transcode_source_url,
@@ -1011,8 +1030,8 @@ async fn create_playback_session(
                     audio_codec: decision.target_audio_codec.clone(),
                     max_height: decision.target_max_height,
                     video_bitrate_kbps: decision.target_video_bitrate_kbps,
-                    audio_stream_index: decision.selected_audio_stream_index,
-                    subtitle_stream_index: decision.selected_subtitle_stream_index,
+                    audio_stream_index: audio_ordinal,
+                    subtitle_stream_index: embedded_subtitle_ordinal,
                     burn_in_subtitle: decision.subtitle_mode == SubtitleMode::BurnIn,
                     start_time_secs: payload.start_position_secs.max(0.0),
                     preferred_acceleration: decision.acceleration,
@@ -1611,12 +1630,20 @@ async fn serve_session_subtitle(
         (active.upstream_stream_url, active.upstream_headers)
     };
 
+    let embedded_sub_ordinal = active
+        .source
+        .subtitle_streams
+        .iter()
+        .filter(|s| !s.is_external)
+        .position(|s| s.index == stream_index)
+        .map(|pos| pos as i32);
+
     match state
         .transcoder
         .extract_subtitle_vtt(&ExtractSubtitleRequest {
             source_url: extract_url,
             source_headers: extract_headers,
-            stream_index: Some(stream_index),
+            stream_index: embedded_sub_ordinal,
         })
         .await
     {
