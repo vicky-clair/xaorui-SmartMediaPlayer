@@ -171,8 +171,14 @@ export const api = {
 
   listFileRoots: () => request<MediaRootInfo[]>('/api/v1/files/roots'),
 
-  listFiles: (rootId: string, path = '') => {
+  listFiles: (
+    rootId: string,
+    path = '',
+    opts?: { search?: string; recursive?: boolean },
+  ) => {
     const sp = new URLSearchParams({ root_id: rootId, path });
+    if (opts?.search?.trim()) sp.set('search', opts.search.trim());
+    if (opts?.recursive) sp.set('recursive', 'true');
     return request<FileListResponse>(`/api/v1/files/list?${sp.toString()}`);
   },
 

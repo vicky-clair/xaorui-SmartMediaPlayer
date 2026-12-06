@@ -22,6 +22,7 @@ import { formatTime } from '../lib/vtt';
 
 interface MediaListRowProps {
   item: MediaItem;
+  serverName?: string;
   t: Messages;
   onSelect: (item: MediaItem) => void;
   onQuickPlay?: (item: MediaItem) => void;
@@ -62,6 +63,7 @@ function formatResolution(height?: number): string | null {
 
 export const MediaListRow: React.FC<MediaListRowProps> = ({
   item,
+  serverName,
   t,
   onSelect,
   onQuickPlay,
@@ -173,8 +175,8 @@ export const MediaListRow: React.FC<MediaListRowProps> = ({
               {t.library.folderTag}
             </span>
           )}
-          <span className="smp-accent-soft shrink-0 rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase">
-            {item.server_type}
+          <span className="smp-accent-soft shrink-0 rounded px-1.5 py-0.5 text-[10px] font-semibold">
+            {serverName ? `${serverName} · ${item.server_type.toUpperCase()}` : item.server_type.toUpperCase()}
           </span>
         </div>
 

@@ -2,14 +2,17 @@
  * SmartMediaPlayer 根组件：统一管理 6 色主题、中/英/日三语切换、自适应导航、
  * 首页轮播、媒体库浏览、双模式文件管理、影院工坊与全屏/影院播放器状态。
  */
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   ArrowDownWideNarrow,
   ArrowUpNarrowWide,
   ChevronLeft,
+  ChevronRight,
   Cpu,
+  Folder,
   FolderKanban,
   FolderOpen,
+  Globe,
   Grid3x3,
   Home,
   LayoutGrid,
@@ -21,6 +24,7 @@ import {
   Server,
   Settings,
   Sparkles,
+  X,
 } from 'lucide-react';
 import type {
   AppSettings,
@@ -58,6 +62,8 @@ import { HomeHeroCarousel } from './components/HomeHeroCarousel';
 import { ThemeLangControls } from './components/ThemeLangControls';
 
 type NavTab = 'home' | 'library' | 'files' | 'studio' | 'servers' | 'settings';
+type SearchScope = 'current' | 'server' | 'all';
+const PAGE_SIZE = 60;
 
 type PlaybackQueue =
   | { kind: 'media'; items: MediaItem[]; index: number }
@@ -138,14 +144,20 @@ export const App: React.FC = () => {
   const [latestItems, setLatestItems] = useState<MediaItem[]>([]);
   const [browseItems, setBrowseItems] = useState<MediaItem[]>([]);
   const [browseTotalCount, setBrowseTotalCount] = useState<number>(0);
+  const [browseOffset, setBrowseOffset] = useState<number>(0);
+  const [loadingMore, setLoadingMore] = useState<boolean>(false);
   const [sortBy, setSortBy] = useState<MediaSortBy>(loadSavedSortBy);
   const [sortOrder, setSortOrder] = useState<SortOrder>(loadSavedSortOrder);
   const [viewMode, setViewMode] = useState<LibraryViewMode>(loadSavedViewMode);
+  const [selectedServerId, setSelectedServerId] = useState<string | null>(null);
   const [selectedLibrary, setSelectedLibrary] = useState<Library | null>(null);
   const [parentTrail, setParentTrail] = useState<{ id: string; title: string; serverId: string }[]>(
     [],
   );
+  const [foldersExpanded, setFoldersExpanded] = useState<boolean>(false);
   const [searchText, setSearchText] = useState('');
+  const [activeSearch, setActiveSearch] = useState('');
+  const [searchScope, setSearchScope] = useState<SearchScope>('current');
   const [loading, setLoading] = useState(true);
 
   const [capabilities, setCapabilities] = useState<PlaybackCapabilities | null>(null);
@@ -218,58 +230,204 @@ export const App: React.FC = () => {
     void loadCoreData();
   }, [loadCoreData]);
 
-  // Browse library / search / series children
+  const serverNameMap = useMemo(
+    () => new Map(servers.map((s) => [s.id, s.name])),
+    [servers],
+  );
+
+  const visibleLibraries = useMemo(
+    () =>
+      selectedServerId
+        ? libraries.filter((l) => l.server_id === selectedServerId)
+        : libraries,
+    [libraries, selectedServerId],
+  );
+
+  // Browse library / search / series children (supports scoped search & Load More pagination)
   const fetchBrowse = useCallback(
     async (opts: {
+      serverId?: string | null;
       library?: Library | null;
       parent?: { id: string; serverId: string } | null;
       search?: string;
+      scope?: SearchScope;
       sortBy?: MediaSortBy;
       sortOrder?: SortOrder;
+      startIndex?: number;
+      append?: boolean;
     }) => {
-      setLoading(true);
+      const isAppend = Boolean(opts.append);
+      if (isAppend) {
+        setLoadingMore(true);
+      } else {
+        setLoading(true);
+      }
       try {
+        const kw = opts.search?.trim() || undefined;
+        const effectiveScope: SearchScope = opts.scope ?? 'current';
+        const startIdx = opts.startIndex ?? 0;
+
+        let reqServerId: string | undefined;
+        let reqLibraryId: string | undefined;
+        let reqParentId: string | undefined;
+
+        if (kw) {
+          if (effectiveScope === 'all') {
+            reqServerId = undefined;
+            reqLibraryId = undefined;
+            reqParentId = undefined;
+          } else if (effectiveScope === 'server') {
+            reqServerId =
+              opts.parent?.serverId ??
+              opts.library?.server_id ??
+              opts.serverId ??
+              undefined;
+            reqLibraryId = undefined;
+            reqParentId = undefined;
+          } else {
+            reqServerId =
+              opts.parent?.serverId ??
+              opts.library?.server_id ??
+              opts.serverId ??
+              undefined;
+            reqLibraryId = opts.parent ? undefined : opts.library?.external_id;
+            reqParentId = opts.parent?.id;
+          }
+        } else {
+          reqServerId =
+            opts.parent?.serverId ??
+            opts.library?.server_id ??
+            opts.serverId ??
+            undefined;
+          reqLibraryId = opts.parent ? undefined : opts.library?.external_id;
+          reqParentId = opts.parent?.id;
+        }
+
         const page = await api.listMedia({
-          server_id: opts.parent?.serverId ?? opts.library?.server_id,
-          library_id: opts.parent ? undefined : opts.library?.external_id,
-          parent_id: opts.parent?.id,
-          search: opts.search?.trim() || undefined,
+          server_id: reqServerId,
+          library_id: reqLibraryId,
+          parent_id: reqParentId,
+          search: kw,
           sort_by: opts.sortBy ?? sortBy,
           sort_order: opts.sortOrder ?? sortOrder,
-          limit: 60,
+          start_index: startIdx,
+          limit: PAGE_SIZE,
         });
-        setBrowseItems(page.items);
-        setBrowseTotalCount(page.total_count || page.items.length);
+
+        if (isAppend) {
+          setBrowseItems((prev) => {
+            const seen = new Set(prev.map((x) => `${x.server_id}:${x.external_id}`));
+            const merged = [...prev];
+            for (const it of page.items) {
+              const k = `${it.server_id}:${it.external_id}`;
+              if (!seen.has(k)) {
+                seen.add(k);
+                merged.push(it);
+              }
+            }
+            return merged;
+          });
+        } else {
+          setBrowseItems(page.items);
+        }
+        setBrowseOffset(startIdx + PAGE_SIZE);
+        setBrowseTotalCount((prev) =>
+          isAppend
+            ? Math.max(prev, page.total_count || 0)
+            : page.total_count || page.items.length,
+        );
       } catch (err) {
         setToastError(err instanceof Error ? err.message : t.home.loadMediaError);
       } finally {
-        setLoading(false);
+        if (isAppend) {
+          setLoadingMore(false);
+        } else {
+          setLoading(false);
+        }
       }
     },
     [sortBy, sortOrder, t.home.loadMediaError],
   );
 
+  const currentParentObj =
+    parentTrail.length > 0
+      ? {
+          id: parentTrail[parentTrail.length - 1].id,
+          serverId: parentTrail[parentTrail.length - 1].serverId,
+        }
+      : null;
+
+  const effectiveServerId =
+    currentParentObj?.serverId ?? selectedLibrary?.server_id ?? selectedServerId;
+  const effectiveServerName = effectiveServerId
+    ? serverNameMap.get(effectiveServerId) ?? ''
+    : '';
+  const hasFolderContext = Boolean(currentParentObj || selectedLibrary);
+  const resolvedSearchScope: SearchScope =
+    searchScope === 'current' && !hasFolderContext
+      ? effectiveServerId
+        ? 'server'
+        : 'all'
+      : searchScope === 'server' && !effectiveServerId
+        ? 'all'
+        : searchScope;
+
+  const currentFolderName = currentParentObj
+    ? parentTrail[parentTrail.length - 1].title
+    : selectedLibrary?.name ?? (effectiveServerName || t.library.allServers);
+
+  const activeScopeLabel =
+    resolvedSearchScope === 'all'
+      ? t.library.allServers
+      : resolvedSearchScope === 'server'
+        ? effectiveServerName || t.library.allServers
+        : currentFolderName;
+
   const openLibrary = (lib: Library) => {
+    setSelectedServerId(lib.server_id);
     setSelectedLibrary(lib);
     setParentTrail([]);
+    setSearchText('');
+    setActiveSearch('');
+    setSearchScope('current');
     setTab('library');
-    void fetchBrowse({ library: lib });
+    void fetchBrowse({ serverId: lib.server_id, library: lib });
+  };
+
+  const handleSelectServer = (srvId: string | null) => {
+    setSelectedServerId(srvId);
+    setSelectedLibrary(null);
+    setParentTrail([]);
+    setFoldersExpanded(false);
+    setTab('library');
+    if (activeSearch.trim()) {
+      const nextScope: SearchScope = srvId ? 'server' : 'all';
+      setSearchScope(nextScope);
+      void fetchBrowse({
+        serverId: srvId,
+        search: activeSearch,
+        scope: nextScope,
+      });
+    } else if (srvId) {
+      const firstLib = libraries.find((l) => l.server_id === srvId) ?? null;
+      setSelectedLibrary(firstLib);
+      setSearchScope('current');
+      void fetchBrowse({ serverId: srvId, library: firstLib });
+    } else {
+      setSearchScope('all');
+      void fetchBrowse({});
+    }
   };
 
   const handleSortChange = (nextSortBy: MediaSortBy, nextSortOrder: SortOrder) => {
     setSortBy(nextSortBy);
     setSortOrder(nextSortOrder);
-    const currentParent =
-      parentTrail.length > 0
-        ? {
-            id: parentTrail[parentTrail.length - 1].id,
-            serverId: parentTrail[parentTrail.length - 1].serverId,
-          }
-        : null;
     void fetchBrowse({
-      library: currentParent ? null : selectedLibrary,
-      parent: currentParent,
-      search: currentParent ? undefined : searchText,
+      serverId: selectedServerId,
+      library: currentParentObj ? null : selectedLibrary,
+      parent: currentParentObj,
+      search: activeSearch || undefined,
+      scope: resolvedSearchScope,
       sortBy: nextSortBy,
       sortOrder: nextSortOrder,
     });
@@ -287,26 +445,18 @@ export const App: React.FC = () => {
   }, [servers.length]);
 
   const handleRefreshLibraryNow = async () => {
-    const targetServerId =
-      parentTrail.length > 0
-        ? parentTrail[parentTrail.length - 1].serverId
-        : selectedLibrary?.server_id;
+    const targetServerId = effectiveServerId;
     if (targetServerId) {
       await api
         .refreshLibrary(targetServerId, selectedLibrary?.external_id)
         .catch(() => {});
     }
-    const currentParent =
-      parentTrail.length > 0
-        ? {
-            id: parentTrail[parentTrail.length - 1].id,
-            serverId: parentTrail[parentTrail.length - 1].serverId,
-          }
-        : null;
     void fetchBrowse({
-      library: currentParent ? null : selectedLibrary,
-      parent: currentParent,
-      search: currentParent ? undefined : searchText,
+      serverId: selectedServerId,
+      library: currentParentObj ? null : selectedLibrary,
+      parent: currentParentObj,
+      search: activeSearch || undefined,
+      scope: resolvedSearchScope,
     });
   };
 
@@ -319,32 +469,113 @@ export const App: React.FC = () => {
     }
   };
 
-  const handleSearchSubmit = (e: React.FormEvent) => {
+  const runSearch = (rawTerm: string, scopeOverride?: SearchScope) => {
+    const trimmed = rawTerm.trim();
+    if (!trimmed) {
+      handleClearSearch();
+      return;
+    }
+    const nextScope = scopeOverride ?? resolvedSearchScope;
+    setSearchText(trimmed);
+    setActiveSearch(trimmed);
+    setSearchScope(nextScope);
+    setTab('library');
+    void fetchBrowse({
+      serverId: selectedServerId,
+      library: currentParentObj ? null : selectedLibrary,
+      parent: currentParentObj,
+      search: trimmed,
+      scope: nextScope,
+    });
+  };
+
+  const handleClearSearch = () => {
+    setSearchText('');
+    setActiveSearch('');
+    void fetchBrowse({
+      serverId: selectedServerId,
+      library: currentParentObj ? null : selectedLibrary,
+      parent: currentParentObj,
+    });
+  };
+
+  const handleHeaderSearchSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!searchText.trim()) return;
-    setSelectedLibrary(null);
-    setParentTrail([]);
-    setTab('library');
-    void fetchBrowse({ search: searchText });
+    // 在媒体库页内提交时尊重当前范围；从首页或其他页发起搜索时默认搜全部媒体源
+    const targetScope: SearchScope = tab === 'library' ? resolvedSearchScope : 'all';
+    runSearch(searchText, targetScope);
+  };
+
+  const handleLibrarySearchSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    runSearch(searchText);
+  };
+
+  const handleChangeSearchScope = (nextScope: SearchScope) => {
+    setSearchScope(nextScope);
+    if (activeSearch.trim()) {
+      void fetchBrowse({
+        serverId: selectedServerId,
+        library: currentParentObj ? null : selectedLibrary,
+        parent: currentParentObj,
+        search: activeSearch,
+        scope: nextScope,
+      });
+    }
+  };
+
+  const handleLoadMore = () => {
+    if (loadingMore || loading) return;
+    void fetchBrowse({
+      serverId: selectedServerId,
+      library: currentParentObj ? null : selectedLibrary,
+      parent: currentParentObj,
+      search: activeSearch || undefined,
+      scope: resolvedSearchScope,
+      startIndex: browseOffset,
+      append: true,
+    });
   };
 
   const handleBrowseChildren = (item: MediaItem) => {
     setDetailItem(null);
+    setSelectedServerId(item.server_id);
+    setSearchText('');
+    setActiveSearch('');
+    setSearchScope('current');
     const next = [...parentTrail, { id: item.external_id, title: item.title, serverId: item.server_id }];
     setParentTrail(next);
     setTab('library');
-    void fetchBrowse({ parent: { id: item.external_id, serverId: item.server_id } });
+    void fetchBrowse({
+      serverId: item.server_id,
+      parent: { id: item.external_id, serverId: item.server_id },
+    });
+  };
+
+  const handleJumpTrail = (index: number) => {
+    setSearchText('');
+    setActiveSearch('');
+    setSearchScope('current');
+    if (index < 0) {
+      setParentTrail([]);
+      void fetchBrowse({ serverId: selectedServerId, library: selectedLibrary });
+      return;
+    }
+    const next = parentTrail.slice(0, index + 1);
+    setParentTrail(next);
+    const top = next[next.length - 1];
+    void fetchBrowse({
+      serverId: top.serverId,
+      parent: { id: top.id, serverId: top.serverId },
+    });
   };
 
   const handleStepBack = () => {
     if (parentTrail.length > 1) {
-      const next = parentTrail.slice(0, -1);
-      setParentTrail(next);
-      const top = next[next.length - 1];
-      void fetchBrowse({ parent: { id: top.id, serverId: top.serverId } });
+      handleJumpTrail(parentTrail.length - 2);
     } else {
-      setParentTrail([]);
-      void fetchBrowse({ library: selectedLibrary, search: searchText });
+      handleJumpTrail(-1);
     }
   };
 
@@ -655,14 +886,30 @@ export const App: React.FC = () => {
           {/* Right Controls: Search + 6-Theme Swatches + Language + HW Badge */}
           <div className="flex items-center gap-2 sm:gap-2.5 shrink-0">
             {servers.length > 0 && (
-              <form onSubmit={handleSearchSubmit} className="relative hidden md:block">
+              <form onSubmit={handleHeaderSearchSubmit} className="relative hidden md:block">
                 <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 smp-subtle" />
                 <input
                   value={searchText}
                   onChange={(e) => setSearchText(e.target.value)}
                   placeholder={t.nav.searchPlaceholder}
-                  className="w-36 rounded-full border py-1.5 pl-8 pr-3 text-xs focus:w-48 focus:outline-none transition-all smp-input"
+                  className="w-36 rounded-full border py-1.5 pl-8 pr-7 text-xs focus:w-52 focus:outline-none transition-all smp-input"
                 />
+                {searchText && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (activeSearch) {
+                        handleClearSearch();
+                      } else {
+                        setSearchText('');
+                      }
+                    }}
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 smp-subtle hover:opacity-100"
+                    aria-label={t.library.clearSearch}
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                )}
               </form>
             )}
 
@@ -878,9 +1125,10 @@ export const App: React.FC = () => {
             )}
           </div>
         ) : tab === 'library' ? (
-          <div className="space-y-5">
+          <div className="space-y-4">
+            {/* 顶部：面包屑标题 + 排序/视图工具栏 */}
             <div className="flex flex-wrap items-center justify-between gap-3">
-              <div className="flex items-center gap-2.5 min-w-0">
+              <div className="flex flex-wrap items-center gap-2 min-w-0">
                 {parentTrail.length > 0 && (
                   <button
                     onClick={handleStepBack}
@@ -890,18 +1138,72 @@ export const App: React.FC = () => {
                     {t.home.back}
                   </button>
                 )}
-                <h2 className="truncate text-lg font-semibold smp-text-strong">
-                  {parentTrail.length > 0
-                    ? parentTrail[parentTrail.length - 1].title
-                    : selectedLibrary
-                      ? selectedLibrary.name
-                      : searchText
-                        ? `${t.home.searchPrefix}: ${searchText}`
-                        : t.home.allMedia}
-                </h2>
+                <div className="flex flex-wrap items-center gap-1 min-w-0">
+                  {activeSearch ? (
+                    <h2 className="truncate text-lg font-semibold smp-text-strong">
+                      {t.home.searchPrefix}: 「{activeSearch}」
+                      <span className="ml-2 text-xs font-normal smp-muted">
+                        · {activeScopeLabel}
+                      </span>
+                    </h2>
+                  ) : (
+                    <>
+                      {effectiveServerName && (
+                        <button
+                          type="button"
+                          onClick={() => handleSelectServer(effectiveServerId)}
+                          className="truncate text-sm font-medium smp-accent-text hover:underline"
+                        >
+                          {effectiveServerName}
+                        </button>
+                      )}
+                      {selectedLibrary && (
+                        <>
+                          {effectiveServerName && (
+                            <ChevronRight className="h-3.5 w-3.5 shrink-0 smp-subtle" />
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => handleJumpTrail(-1)}
+                            className={`truncate text-base sm:text-lg font-semibold ${
+                              parentTrail.length === 0
+                                ? 'smp-text-strong'
+                                : 'smp-muted hover:underline'
+                            }`}
+                          >
+                            {selectedLibrary.name}
+                          </button>
+                        </>
+                      )}
+                      {parentTrail.map((crumb, idx) => (
+                        <React.Fragment key={`${crumb.id}-${idx}`}>
+                          <ChevronRight className="h-3.5 w-3.5 shrink-0 smp-subtle" />
+                          <button
+                            type="button"
+                            onClick={() => handleJumpTrail(idx)}
+                            className={`max-w-52 truncate text-base sm:text-lg font-semibold ${
+                              idx === parentTrail.length - 1
+                                ? 'smp-text-strong'
+                                : 'smp-muted hover:underline'
+                            }`}
+                          >
+                            {crumb.title}
+                          </button>
+                        </React.Fragment>
+                      ))}
+                      {!effectiveServerName && !selectedLibrary && parentTrail.length === 0 && (
+                        <h2 className="truncate text-lg font-semibold smp-text-strong">
+                          {t.home.allMedia}
+                        </h2>
+                      )}
+                    </>
+                  )}
+                </div>
                 {!loading && browseItems.length > 0 && (
                   <span className="smp-surface-2 smp-subtle shrink-0 whitespace-nowrap rounded-full border px-2.5 py-0.5 text-[11px] font-medium">
-                    {t.library.totalCount(browseTotalCount)}
+                    {browseTotalCount > browseItems.length
+                      ? t.library.showingCount(browseItems.length, browseTotalCount)
+                      : t.library.totalCount(browseTotalCount)}
                   </span>
                 )}
               </div>
@@ -984,33 +1286,190 @@ export const App: React.FC = () => {
               </div>
             </div>
 
-            {/* 媒体库快捷切换胶囊条 */}
-            {libraries.length > 0 && (
-              <div className="no-scrollbar flex max-w-full items-center gap-1.5 overflow-x-auto pb-1">
-                {libraries.map((lib) => (
+            {/* 媒体库内联搜索栏 + 范围联动切换（当前目录 / 当前服务器 / 全部媒体源） */}
+            <div className="smp-surface rounded-2xl border p-3 space-y-2.5">
+              <form
+                onSubmit={handleLibrarySearchSubmit}
+                className="flex flex-wrap items-center gap-2"
+              >
+                <div className="relative min-w-[200px] flex-1">
+                  <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 smp-subtle" />
+                  <input
+                    value={searchText}
+                    onChange={(e) => setSearchText(e.target.value)}
+                    placeholder={t.library.searchPlaceholderScope(activeScopeLabel)}
+                    className="smp-input w-full rounded-xl border py-2 pl-9 pr-8 text-xs sm:text-sm focus:outline-none"
+                  />
+                  {(searchText || activeSearch) && (
+                    <button
+                      type="button"
+                      onClick={handleClearSearch}
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 rounded-full p-0.5 smp-subtle hover:opacity-100"
+                      title={t.library.clearSearch}
+                    >
+                      <X className="h-4 w-4" />
+                    </button>
+                  )}
+                </div>
+
+                {/* 搜索范围 3 档快捷切换 */}
+                <div className="smp-surface-2 flex shrink-0 items-center gap-0.5 rounded-xl border p-0.5 text-xs">
+                  {hasFolderContext && (
+                    <button
+                      type="button"
+                      onClick={() => handleChangeSearchScope('current')}
+                      className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg px-2.5 py-1.5 font-medium transition ${
+                        resolvedSearchScope === 'current'
+                          ? 'smp-btn-primary'
+                          : 'smp-muted hover:opacity-100'
+                      }`}
+                    >
+                      <Folder className="h-3.5 w-3.5 shrink-0" />
+                      <span>{t.library.searchScopeCurrent}</span>
+                    </button>
+                  )}
+                  {effectiveServerId && (
+                    <button
+                      type="button"
+                      onClick={() => handleChangeSearchScope('server')}
+                      className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg px-2.5 py-1.5 font-medium transition ${
+                        resolvedSearchScope === 'server'
+                          ? 'smp-btn-primary'
+                          : 'smp-muted hover:opacity-100'
+                      }`}
+                    >
+                      <Server className="h-3.5 w-3.5 shrink-0" />
+                      <span>{t.library.searchScopeServer}</span>
+                    </button>
+                  )}
                   <button
-                    key={`${lib.server_id}-${lib.external_id}`}
-                    onClick={() => openLibrary(lib)}
-                    className={`shrink-0 whitespace-nowrap rounded-full px-3 py-1 text-xs font-medium transition ${
-                      selectedLibrary?.external_id === lib.external_id &&
-                      selectedLibrary?.server_id === lib.server_id
+                    type="button"
+                    onClick={() => handleChangeSearchScope('all')}
+                    className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg px-2.5 py-1.5 font-medium transition ${
+                      resolvedSearchScope === 'all'
+                        ? 'smp-btn-primary'
+                        : 'smp-muted hover:opacity-100'
+                    }`}
+                  >
+                    <Globe className="h-3.5 w-3.5 shrink-0" />
+                    <span>{t.library.searchScopeAll}</span>
+                  </button>
+                </div>
+
+                <button
+                  type="submit"
+                  className="smp-btn-primary shrink-0 whitespace-nowrap rounded-xl px-4 py-2 text-xs font-semibold transition"
+                >
+                  {t.library.searchBtn}
+                </button>
+              </form>
+
+              {/* 第 1 层：按媒体服务器分组选择 */}
+              {servers.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => handleSelectServer(null)}
+                    className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full px-3 py-1 text-xs font-medium transition ${
+                      selectedServerId === null
                         ? 'smp-btn-primary'
                         : 'border smp-btn-ghost'
                     }`}
                   >
-                    {lib.name}
+                    <Globe className="h-3 w-3 shrink-0" />
+                    <span>{t.library.allServers}</span>
                   </button>
-                ))}
-              </div>
-            )}
+                  {servers.map((srv) => {
+                    const count = libraries.filter((l) => l.server_id === srv.id).length;
+                    const active = selectedServerId === srv.id;
+                    return (
+                      <button
+                        key={srv.id}
+                        type="button"
+                        onClick={() => handleSelectServer(srv.id)}
+                        className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full px-3 py-1 text-xs font-medium transition ${
+                          active ? 'smp-btn-primary' : 'border smp-btn-ghost'
+                        }`}
+                      >
+                        <Server className="h-3 w-3 shrink-0" />
+                        <span>{srv.name}</span>
+                        <span className="text-[10px] opacity-75">
+                          {srv.server_type.toUpperCase()} · {count}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+
+              {/* 第 2 层：当前所选服务器的媒体库 / 顶层目录（超过 10 个默认折叠避免撑满屏幕） */}
+              {visibleLibraries.length > 0 && (
+                <div
+                  className="flex flex-wrap items-center gap-1.5 border-t pt-2.5"
+                  style={{ borderColor: 'var(--smp-border)' }}
+                >
+                  {(foldersExpanded ? visibleLibraries : visibleLibraries.slice(0, 10)).map(
+                    (lib) => {
+                      const isLibActive =
+                        selectedLibrary?.external_id === lib.external_id &&
+                        selectedLibrary?.server_id === lib.server_id;
+                      const showSrvPrefix = selectedServerId === null && servers.length > 1;
+                      return (
+                        <button
+                          key={`${lib.server_id}-${lib.external_id}`}
+                          type="button"
+                          onClick={() => openLibrary(lib)}
+                          title={lib.name}
+                          className={`inline-flex max-w-64 items-center gap-1.5 truncate rounded-lg px-2.5 py-1 text-xs font-medium transition ${
+                            isLibActive ? 'smp-accent-soft ring-1 ring-[var(--smp-accent)]' : 'border smp-btn-ghost'
+                          }`}
+                        >
+                          <FolderOpen className="h-3.5 w-3.5 shrink-0 opacity-80" />
+                          <span className="truncate">
+                            {showSrvPrefix
+                              ? `${serverNameMap.get(lib.server_id) ?? lib.server_type} · ${lib.name}`
+                              : lib.name}
+                          </span>
+                        </button>
+                      );
+                    },
+                  )}
+                  {visibleLibraries.length > 10 && (
+                    <button
+                      type="button"
+                      onClick={() => setFoldersExpanded((v) => !v)}
+                      className="shrink-0 whitespace-nowrap rounded-lg px-2.5 py-1 text-xs font-medium smp-accent-text hover:underline"
+                    >
+                      {foldersExpanded
+                        ? t.library.collapseFolders
+                        : t.library.expandFolders(visibleLibraries.length)}
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
 
             {loading ? (
               <div className="flex h-48 items-center justify-center">
                 <Loader2 className="h-6 w-6 animate-spin smp-accent-text" />
               </div>
             ) : browseItems.length === 0 ? (
-              <div className="rounded-2xl border p-10 text-center text-sm smp-surface smp-muted">
-                {t.home.emptyLibrary}
+              <div className="rounded-2xl border p-10 text-center space-y-3 smp-surface smp-muted">
+                <p className="text-sm">
+                  {activeSearch
+                    ? t.library.searchEmptyHint(activeSearch, activeScopeLabel)
+                    : t.home.emptyLibrary}
+                </p>
+                {activeSearch && resolvedSearchScope !== 'all' && (
+                  <button
+                    type="button"
+                    onClick={() => handleChangeSearchScope('all')}
+                    className="smp-btn-primary inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold transition"
+                  >
+                    <Globe className="h-3.5 w-3.5" />
+                    <span>{t.library.trySearchAll}</span>
+                  </button>
+                )}
               </div>
             ) : viewMode === 'detail' ? (
               <div className="space-y-2.5">
@@ -1018,6 +1477,7 @@ export const App: React.FC = () => {
                   <MediaListRow
                     key={`${it.server_id}-${it.external_id}`}
                     item={it}
+                    serverName={serverNameMap.get(it.server_id)}
                     t={t}
                     onSelect={handleSelectLibraryItem}
                     onQuickPlay={(media) =>
@@ -1034,6 +1494,8 @@ export const App: React.FC = () => {
                   <MediaCard
                     key={`${it.server_id}-${it.external_id}`}
                     item={it}
+                    serverName={serverNameMap.get(it.server_id)}
+                    showPathHint={Boolean(activeSearch) || selectedServerId === null}
                     onSelect={handleSelectLibraryItem}
                   />
                 ))}
@@ -1044,9 +1506,30 @@ export const App: React.FC = () => {
                   <MediaCard
                     key={`${it.server_id}-${it.external_id}`}
                     item={it}
+                    serverName={serverNameMap.get(it.server_id)}
+                    showPathHint={Boolean(activeSearch) || selectedServerId === null}
                     onSelect={handleSelectLibraryItem}
                   />
                 ))}
+              </div>
+            )}
+
+            {/* 加载更多分页按钮（不再卡死在 60 条） */}
+            {!loading && browseItems.length > 0 && browseItems.length < browseTotalCount && (
+              <div className="flex justify-center pt-2">
+                <button
+                  type="button"
+                  disabled={loadingMore}
+                  onClick={handleLoadMore}
+                  className="smp-btn-ghost inline-flex items-center gap-2 whitespace-nowrap rounded-xl border px-5 py-2.5 text-xs font-semibold transition disabled:opacity-60"
+                >
+                  {loadingMore && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                  <span>
+                    {loadingMore
+                      ? t.library.loadingMore
+                      : t.library.loadMore(Math.max(1, browseTotalCount - browseItems.length))}
+                  </span>
+                </button>
               </div>
             )}
           </div>

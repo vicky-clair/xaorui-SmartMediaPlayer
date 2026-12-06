@@ -9,10 +9,25 @@ import { formatTime } from '../lib/vtt';
 
 interface MediaCardProps {
   item: MediaItem;
+  serverName?: string;
+  showPathHint?: boolean;
   onSelect: (item: MediaItem) => void;
 }
 
-export const MediaCard: React.FC<MediaCardProps> = ({ item, onSelect }) => {
+function extractFolderHint(filePath?: string | null): string | null {
+  if (!filePath) return null;
+  const normalized = filePath.replace(/\\/g, '/').replace(/\/+$/, '');
+  const parts = normalized.split('/').filter(Boolean);
+  if (parts.length < 2) return null;
+  return parts[parts.length - 2];
+}
+
+export const MediaCard: React.FC<MediaCardProps> = ({
+  item,
+  serverName,
+  showPathHint,
+  onSelect,
+}) => {
   const [imgFailed, setImgFailed] = useState(false);
 
   const isFolder = item.item_type === 'folder';
@@ -83,14 +98,23 @@ export const MediaCard: React.FC<MediaCardProps> = ({ item, onSelect }) => {
       </div>
 
       <div className="mt-2 px-0.5">
-        <div className="smp-text-strong truncate text-sm font-medium transition">
+        <div className="smp-text-strong truncate text-sm font-medium transition" title={item.title}>
           {item.title}
         </div>
+        {showPathHint && extractFolderHint(item.file_path) && (
+          <div
+            className="mt-0.5 flex items-center gap-1 truncate text-[11px] smp-subtle"
+            title={item.file_path ?? undefined}
+          >
+            <Folder className="h-3 w-3 shrink-0" />
+            <span className="truncate">{extractFolderHint(item.file_path)}</span>
+          </div>
+        )}
         <div className="mt-0.5 flex items-center gap-2 text-xs smp-muted">
-          {item.year && <span>{item.year}</span>}
+          {item.year && <span className="shrink-0">{item.year}</span>}
           {item.series_name && <span className="truncate">{item.series_name}</span>}
-          <span className="ml-auto uppercase text-[10px] smp-subtle">
-            {item.server_type}
+          <span className="ml-auto truncate text-[10px] smp-subtle">
+            {serverName || item.server_type.toUpperCase()}
           </span>
         </div>
       </div>

@@ -85,6 +85,20 @@ export interface Messages {
     openFolder: string;
     folderTag: string;
     totalCount: (n: number) => string;
+    showingCount: (shown: number, total: number) => string;
+    allServers: string;
+    searchPlaceholderScope: (scope: string) => string;
+    searchScopeCurrent: string;
+    searchScopeServer: string;
+    searchScopeAll: string;
+    searchBtn: string;
+    clearSearch: string;
+    searchEmptyHint: (kw: string, scope: string) => string;
+    trySearchAll: string;
+    loadMore: (remaining: number) => string;
+    loadingMore: string;
+    expandFolders: (total: number) => string;
+    collapseFolders: string;
   };
   detail: {
     browseEpisodes: string;
@@ -373,6 +387,9 @@ export interface Messages {
     kindImage: string;
     kindOther: string;
     opFailed: string;
+    filterCurrentOnly: string;
+    filterRecursive: string;
+    filterRecursivePlaceholder: string;
   };
 }
 
@@ -429,6 +446,20 @@ const zh: Messages = {
     openFolder: '打开',
     folderTag: '文件夹',
     totalCount: (n) => `共 ${n} 项`,
+    showingCount: (shown, total) => `已显示 ${shown} / 共 ${total} 项`,
+    allServers: '全部媒体源',
+    searchPlaceholderScope: (scope) => `在「${scope}」内搜索...（支持空格多词）`,
+    searchScopeCurrent: '当前目录',
+    searchScopeServer: '当前服务器',
+    searchScopeAll: '全部媒体源',
+    searchBtn: '搜索',
+    clearSearch: '清除搜索',
+    searchEmptyHint: (kw, scope) => `在「${scope}」中未找到包含「${kw}」的内容`,
+    trySearchAll: '切换到「全部媒体源」搜索',
+    loadMore: (remaining) => `加载更多（还有 ${remaining} 项）`,
+    loadingMore: '正在加载更多...',
+    expandFolders: (total) => `展开全部 ${total} 个目录`,
+    collapseFolders: '收起目录',
   },
   detail: {
     browseEpisodes: '浏览剧集',
@@ -725,6 +756,9 @@ const zh: Messages = {
     kindImage: '图片',
     kindOther: '文件',
     opFailed: '操作失败',
+    filterCurrentOnly: '仅当前层',
+    filterRecursive: '含子目录',
+    filterRecursivePlaceholder: '递归搜索当前及子目录...',
   },
 };
 
@@ -781,6 +815,20 @@ const en: Messages = {
     openFolder: 'Open',
     folderTag: 'Folder',
     totalCount: (n) => `${n} items`,
+    showingCount: (shown, total) => `Showing ${shown} of ${total}`,
+    allServers: 'All Sources',
+    searchPlaceholderScope: (scope) => `Search in "${scope}"... (space-separated terms)`,
+    searchScopeCurrent: 'Current Folder',
+    searchScopeServer: 'Current Server',
+    searchScopeAll: 'All Sources',
+    searchBtn: 'Search',
+    clearSearch: 'Clear',
+    searchEmptyHint: (kw, scope) => `No results for "${kw}" in "${scope}"`,
+    trySearchAll: 'Search across All Sources',
+    loadMore: (remaining) => `Load More (${remaining} remaining)`,
+    loadingMore: 'Loading more...',
+    expandFolders: (total) => `Show all ${total} folders`,
+    collapseFolders: 'Collapse',
   },
   detail: {
     browseEpisodes: 'Browse Episodes',
@@ -1078,6 +1126,9 @@ const en: Messages = {
     kindImage: 'Image',
     kindOther: 'File',
     opFailed: 'Operation failed',
+    filterCurrentOnly: 'Current Folder',
+    filterRecursive: 'Subfolders',
+    filterRecursivePlaceholder: 'Search current & subfolders...',
   },
 };
 
@@ -1134,6 +1185,20 @@ const ja: Messages = {
     openFolder: '開く',
     folderTag: 'フォルダ',
     totalCount: (n) => `${n} 件`,
+    showingCount: (shown, total) => `${shown} / 全 ${total} 件を表示`,
+    allServers: 'すべてのソース',
+    searchPlaceholderScope: (scope) => `「${scope}」内を検索...（スペース区切り対応）`,
+    searchScopeCurrent: '現在のフォルダ',
+    searchScopeServer: '現在のサーバー',
+    searchScopeAll: 'すべてのソース',
+    searchBtn: '検索',
+    clearSearch: 'クリア',
+    searchEmptyHint: (kw, scope) => `「${scope}」内に「${kw}」は見つかりませんでした`,
+    trySearchAll: '「すべてのソース」で検索する',
+    loadMore: (remaining) => `さらに読み込む（残り ${remaining} 件）`,
+    loadingMore: '読み込み中...',
+    expandFolders: (total) => `全 ${total} フォルダを表示`,
+    collapseFolders: '折りたたむ',
   },
   detail: {
     browseEpisodes: 'エピソード一覧',
@@ -1431,6 +1496,9 @@ const ja: Messages = {
     kindImage: '画像',
     kindOther: 'ファイル',
     opFailed: '操作に失敗しました',
+    filterCurrentOnly: '現在のみ',
+    filterRecursive: 'サブフォルダ含む',
+    filterRecursivePlaceholder: 'サブフォルダも含めて検索...',
   },
 };
 

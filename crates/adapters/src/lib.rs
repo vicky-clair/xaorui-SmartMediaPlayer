@@ -44,6 +44,64 @@ pub struct MediaQuery {
     pub sort_order: Option<SortOrder>,
 }
 
+/// 将用户输入的搜索词按空白拆分为小写多关键词（支持中英文混合分词）。
+pub fn split_search_tokens(raw: &str) -> Vec<String> {
+    raw.split_whitespace()
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+/// 挑选最具区分度的主关键词（非 ASCII 中文/日文字符权重 3 > 字母 2 > 数字 1），
+/// 避免在多词查询（如 "1982 招新"）时优先用高频纯数字词查询上游接口导致结果被截断。
+pub fn primary_search_term(tokens: &[String]) -> &str {
+    fn specificity(s: &str) -> usize {
+        s.chars()
+            .map(|c| {
+                if !c.is_ascii() {
+                    3
+                } else if c.is_ascii_alphabetic() {
+                    2
+                } else {
+                    1
+                }
+            })
+            .sum()
+    }
+    tokens
+        .iter()
+        .max_by_key(|t| (specificity(t), t.chars().count()))
+        .map(|s| s.as_str())
+        .unwrap_or("")
+}
+
+/// 判断给定的一组文本字段（标题、原名、剧集名、路径等）是否同时命中所有搜索关键词（AND 匹配，忽略大小写）。
+pub fn matches_search_tokens(tokens: &[String], fields: &[Option<&str>]) -> bool {
+    if tokens.is_empty() {
+        return true;
+    }
+    let lowered: Vec<String> = fields
+        .iter()
+        .filter_map(|f| f.map(|s| s.to_lowercase()))
+        .collect();
+    tokens
+        .iter()
+        .all(|tok| lowered.iter().any(|field| field.contains(tok)))
+}
+
+/// 判断单个 MediaItem 是否命中所有搜索关键词（综合标题、原名、剧集名与文件路径）。
+pub fn media_item_matches_tokens(item: &MediaItem, tokens: &[String]) -> bool {
+    matches_search_tokens(
+        tokens,
+        &[
+            Some(item.title.as_str()),
+            item.original_title.as_deref(),
+            item.series_name.as_deref(),
+            item.file_path.as_deref(),
+        ],
+    )
+}
+
 /// 对媒体列表执行统一排序（文件夹在 folder_mode 下优先排在前面，文件按指定字段与正/倒序排列）。
 pub fn sort_media_items(
     items: &mut [MediaItem],
@@ -248,7 +306,31 @@ pub fn build_safe_http_client(timeout_secs: u64) -> AppResult<reqwest::Client> {
         .timeout(Duration::from_secs(timeout_secs))
         .connect_timeout(Duration::from_secs(10))
         .redirect(policy)
+        .no_proxy()
         .user_agent("SmartMediaPlayer/0.1.0")
         .build()
         .map_err(|e| AppError::Internal(format!("failed to construct http client: {e}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn multi_keyword_search_matches_title_and_path() {
+        let tokens = split_search_tokens("  1982   招新 ");
+        assert_eq!(tokens, vec!["1982".to_string(), "招新".to_string()]);
+        assert_eq!(primary_search_term(&tokens), "招新");
+        assert!(matches_search_tokens(
+            &tokens,
+            &[
+                Some("[2026-09-19][团队招新].mp4"),
+                Some("/media/1982直播/clip.mp4")
+            ]
+        ));
+        assert!(!matches_search_tokens(
+            &tokens,
+            &[Some("2026 团队招新.mp4"), None]
+        ));
+    }
 }

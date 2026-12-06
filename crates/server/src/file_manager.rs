@@ -328,6 +328,128 @@ impl FileManager {
         })
     }
 
+    /// 在受限媒体根目录的当前文件夹下按多关键词递归搜索文件与子目录（BFS，最多 5 层 / 400 条命中）。
+    pub async fn search_dir(
+        &self,
+        root_id: &str,
+        rel_path: &str,
+        search: &str,
+    ) -> AppResult<FileListResponse> {
+        let root = self.find_root(root_id)?;
+        let (target_dir, current_path) = self.resolve_existing(root_id, rel_path)?;
+        if !target_dir.is_dir() {
+            return Err(AppError::BadRequest("target path is not a directory".into()));
+        }
+        let tokens: Vec<String> = search
+            .split_whitespace()
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if tokens.is_empty() {
+            return self.list_dir(root_id, rel_path).await;
+        }
+
+        let parent_path = if current_path.is_empty() {
+            None
+        } else {
+            let p = Path::new(&current_path)
+                .parent()
+                .map(|x| x.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_default();
+            Some(p)
+        };
+
+        let mut entries = Vec::new();
+        let mut queue: Vec<(PathBuf, String, usize)> = vec![(target_dir, current_path.clone(), 0)];
+        let max_depth = 5usize;
+        let max_results = 400usize;
+        let mut dirs_scanned = 0usize;
+
+        while let Some((dir_abs, dir_rel, depth)) = queue.pop() {
+            if entries.len() >= max_results || dirs_scanned >= 500 {
+                break;
+            }
+            dirs_scanned += 1;
+            let Ok(mut rd) = tokio::fs::read_dir(&dir_abs).await else {
+                continue;
+            };
+            while let Ok(Some(ent)) = rd.next_entry().await {
+                let name = ent.file_name().to_string_lossy().to_string();
+                if name.starts_with('.') {
+                    continue;
+                }
+                let Ok(meta) = ent.metadata().await else {
+                    continue;
+                };
+                let is_dir = meta.is_dir();
+                let entry_rel = if dir_rel.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{dir_rel}/{name}")
+                };
+
+                let hay_name = name.to_lowercase();
+                let hay_path = entry_rel.to_lowercase();
+                let matched = tokens
+                    .iter()
+                    .all(|tok| hay_name.contains(tok) || hay_path.contains(tok));
+
+                if matched {
+                    let ext = if is_dir {
+                        None
+                    } else {
+                        Path::new(&name)
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .map(|e| e.to_ascii_lowercase())
+                    };
+                    let kind = classify_entry(is_dir, ext.as_deref());
+                    let stream_url = if !is_dir {
+                        Some(format!(
+                            "/api/v1/files/stream?root_id={}&path={}",
+                            url_encode(&root.id),
+                            url_encode(&entry_rel)
+                        ))
+                    } else {
+                        None
+                    };
+                    let modified_at = meta.modified().ok().map(DateTime::<Utc>::from);
+                    entries.push(FileEntryInfo {
+                        name,
+                        rel_path: entry_rel.clone(),
+                        is_dir,
+                        size_bytes: if is_dir { 0 } else { meta.len() },
+                        modified_at,
+                        kind,
+                        extension: ext,
+                        stream_url,
+                    });
+                    if entries.len() >= max_results {
+                        break;
+                    }
+                }
+
+                if is_dir && depth < max_depth {
+                    queue.push((ent.path(), entry_rel, depth + 1));
+                }
+            }
+        }
+
+        entries.sort_by(|a, b| {
+            b.is_dir
+                .cmp(&a.is_dir)
+                .then_with(|| a.rel_path.to_lowercase().cmp(&b.rel_path.to_lowercase()))
+        });
+
+        Ok(FileListResponse {
+            root_id: root.id.clone(),
+            root_name: root.name.clone(),
+            current_path,
+            parent_path,
+            entries,
+        })
+    }
+
     pub async fn mkdir(&self, req: &MkdirRequest) -> AppResult<FileEntryInfo> {
         let name = Self::validate_single_name(&req.name)?;
         let (parent_abs, parent_rel) = self.resolve_existing(&req.root_id, &req.parent_path)?;
@@ -676,6 +798,13 @@ mod tests {
         .await
         .unwrap();
         assert!(!tmp.join("Archive").join("demo.mp4").exists());
+
+        // Recursive multi-keyword search works across subdirectories
+        std::fs::create_dir_all(tmp.join("1982直播").join("sub")).unwrap();
+        std::fs::write(tmp.join("1982直播").join("sub").join("团队招新.mp4"), b"x").unwrap();
+        let res = fm.search_dir(&root_id, "", "1982 招新").await.unwrap();
+        assert_eq!(res.entries.len(), 1);
+        assert_eq!(res.entries[0].rel_path, "1982直播/sub/团队招新.mp4");
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

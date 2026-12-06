@@ -364,6 +364,7 @@ const ITEM_DETAIL_CACHE_TTL: Duration = Duration::from_secs(120);
 const HARDWARE_CACHE_TTL: Duration = Duration::from_secs(30);
 const MULTI_SERVER_LIB_TIMEOUT: Duration = Duration::from_secs(7);
 const MULTI_SERVER_MEDIA_TIMEOUT: Duration = Duration::from_secs(8);
+const MULTI_SERVER_SEARCH_TIMEOUT: Duration = Duration::from_secs(15);
 
 async fn get_cached_media_item(
     state: &AppState,
@@ -536,6 +537,16 @@ async fn list_media(
     }
 
     // 多服务器视图并发拉取，并设置独立单源超时，避免单台慢服务器阻塞全局首页或媒体库
+    let per_server_timeout = if query
+        .search
+        .as_deref()
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false)
+    {
+        MULTI_SERVER_SEARCH_TIMEOUT
+    } else {
+        MULTI_SERVER_MEDIA_TIMEOUT
+    };
     let mut set = JoinSet::new();
     for srv in selected {
         let st = state.clone();
@@ -546,7 +557,7 @@ async fn list_media(
             };
             let adapter = st.adapter_for(srv.server_type);
             match tokio::time::timeout(
-                MULTI_SERVER_MEDIA_TIMEOUT,
+                per_server_timeout,
                 adapter.list_media_items(&conn, &q_clone),
             )
             .await
@@ -690,13 +701,26 @@ struct FileListQuery {
     root_id: String,
     #[serde(default)]
     path: String,
+    #[serde(default)]
+    search: Option<String>,
+    #[serde(default)]
+    recursive: bool,
 }
 
 async fn files_list_dir(
     State(state): State<AppState>,
     Query(q): Query<FileListQuery>,
 ) -> Response {
-    match state.file_manager.list_dir(&q.root_id, &q.path).await {
+    let result = if q.recursive {
+        if let Some(kw) = q.search.as_deref().filter(|s| !s.trim().is_empty()) {
+            state.file_manager.search_dir(&q.root_id, &q.path, kw).await
+        } else {
+            state.file_manager.list_dir(&q.root_id, &q.path).await
+        }
+    } else {
+        state.file_manager.list_dir(&q.root_id, &q.path).await
+    };
+    match result {
         Ok(resp) => Json(resp).into_response(),
         Err(e) => err_resp(e),
     }

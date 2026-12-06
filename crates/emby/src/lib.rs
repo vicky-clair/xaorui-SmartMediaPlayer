@@ -7,8 +7,9 @@ use reqwest::header::{HeaderMap, HeaderValue, ACCEPT};
 use serde::Deserialize;
 use serde_json::json;
 use smp_adapters::{
-    build_safe_http_client, AuthCredentials, AuthResult, ImageKind, MediaListPage, MediaQuery,
-    MediaServerAdapter, PlaybackReport, ResolvedUpstreamStream,
+    build_safe_http_client, media_item_matches_tokens, primary_search_term, split_search_tokens,
+    AuthCredentials, AuthResult, ImageKind, MediaListPage, MediaQuery, MediaServerAdapter,
+    PlaybackReport, ResolvedUpstreamStream,
 };
 use smp_core::{
     validate_server_url, AdapterCapabilities, AppError, AppResult, AudioStream, Library, MediaItem,
@@ -616,7 +617,17 @@ impl MediaServerAdapter for EmbyAdapter {
         query: &MediaQuery,
     ) -> AppResult<MediaListPage> {
         let uid = self.resolve_user_id(conn)?;
-        let limit = if query.limit == 0 { 48 } else { query.limit.min(200) };
+        let requested_limit = if query.limit == 0 { 48 } else { query.limit.min(200) };
+        let search_tokens = query
+            .search
+            .as_deref()
+            .map(split_search_tokens)
+            .unwrap_or_default();
+        let has_search = !search_tokens.is_empty();
+        let is_multi_token = search_tokens.len() > 1;
+        // 多关键词查询时先用主词向上游拉取更多候选，再在本地做 AND 精准过滤与分页
+        let upstream_start = if is_multi_token { 0 } else { query.start_index };
+        let upstream_limit = if is_multi_token { 200 } else { requested_limit };
 
         let path = if query.resume_only {
             format!("/emby/Users/{uid}/Items/Resume")
@@ -633,8 +644,9 @@ impl MediaServerAdapter for EmbyAdapter {
                 "Fields",
                 "Overview,Genres,MediaSources,PrimaryImageAspectRatio,UserData,Path,DateCreated,DateLastSaved",
             );
-            pairs.append_pair("StartIndex", &query.start_index.to_string());
-            pairs.append_pair("Limit", &limit.to_string());
+            pairs.append_pair("EnableTotalRecordCount", "true");
+            pairs.append_pair("StartIndex", &upstream_start.to_string());
+            pairs.append_pair("Limit", &upstream_limit.to_string());
             if !query.resume_only {
                 if let Some(parent) = query.parent_id.as_deref().or(query.library_id.as_deref()) {
                     pairs.append_pair("ParentId", parent);
@@ -655,21 +667,28 @@ impl MediaServerAdapter for EmbyAdapter {
                     None if query.latest_only => "Descending",
                     None => "Ascending",
                 };
-                if query.folder_mode {
+                if query.folder_mode && !has_search {
                     pairs.append_pair("Recursive", "false");
                     pairs.append_pair("SortBy", &format!("IsFolder,{sort_field}"));
                     pairs.append_pair("SortOrder", sort_order);
                 } else {
-                    if query.parent_id.is_none() {
+                    if query.parent_id.is_none() || has_search {
                         pairs.append_pair("Recursive", "true");
-                        pairs.append_pair("IncludeItemTypes", "Movie,Series,Video,Episode");
+                        if has_search {
+                            pairs.append_pair(
+                                "IncludeItemTypes",
+                                "Movie,Series,Video,Episode,Folder",
+                            );
+                        } else {
+                            pairs.append_pair("IncludeItemTypes", "Movie,Series,Video,Episode");
+                        }
                     }
                     pairs.append_pair("SortBy", sort_field);
                     pairs.append_pair("SortOrder", sort_order);
                 }
             }
-            if let Some(search) = query.search.as_deref().filter(|s| !s.trim().is_empty()) {
-                pairs.append_pair("SearchTerm", search.trim());
+            if has_search {
+                pairs.append_pair("SearchTerm", primary_search_term(&search_tokens));
             }
         }
 
@@ -693,12 +712,31 @@ impl MediaServerAdapter for EmbyAdapter {
             .await
             .map_err(|e| AppError::Upstream(format!("invalid Emby Items payload: {e}")))?;
 
-        let items: Vec<MediaItem> = body
+        let mut items: Vec<MediaItem> = body
             .items
             .into_iter()
             .map(|dto| map_emby_item(conn.server.id, dto))
             .collect();
-        let total = body.total_record_count.unwrap_or(items.len() as u64);
+
+        if is_multi_token {
+            items.retain(|it| media_item_matches_tokens(it, &search_tokens));
+            let total = items.len() as u64;
+            let page_items = items
+                .into_iter()
+                .skip(query.start_index as usize)
+                .take(requested_limit as usize)
+                .collect();
+            return Ok(MediaListPage {
+                items: page_items,
+                total_count: total,
+            });
+        }
+
+        let total = match body.total_record_count {
+            Some(t) if t > 0 => t.max(query.start_index as u64 + items.len() as u64),
+            _ if items.is_empty() => 0,
+            _ => query.start_index as u64 + items.len() as u64,
+        };
 
         Ok(MediaListPage {
             items,

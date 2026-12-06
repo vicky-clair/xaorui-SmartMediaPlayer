@@ -6,8 +6,9 @@ use chrono::DateTime;
 use reqwest::header::{HeaderMap, HeaderValue, ACCEPT};
 use serde::{Deserialize, Serialize};
 use smp_adapters::{
-    build_safe_http_client, AuthCredentials, AuthResult, ImageKind, MediaListPage, MediaQuery,
-    MediaServerAdapter, PlaybackReport, ResolvedUpstreamStream,
+    build_safe_http_client, media_item_matches_tokens, primary_search_term, split_search_tokens,
+    AuthCredentials, AuthResult, ImageKind, MediaListPage, MediaQuery, MediaServerAdapter,
+    PlaybackReport, ResolvedUpstreamStream,
 };
 use smp_core::{
     validate_server_url, AdapterCapabilities, AppError, AppResult, AudioStream, Library, MediaItem,
@@ -714,7 +715,16 @@ impl MediaServerAdapter for PlexAdapter {
         conn: &ServerConnection,
         query: &MediaQuery,
     ) -> AppResult<MediaListPage> {
-        let limit = if query.limit == 0 { 48 } else { query.limit.min(200) };
+        let requested_limit = if query.limit == 0 { 48 } else { query.limit.min(200) };
+        let search_tokens = query
+            .search
+            .as_deref()
+            .map(split_search_tokens)
+            .unwrap_or_default();
+        let has_search = !search_tokens.is_empty();
+        let is_multi_token = search_tokens.len() > 1;
+        let upstream_start = if is_multi_token { 0 } else { query.start_index };
+        let upstream_limit = if is_multi_token { 200 } else { requested_limit };
 
         let path = if query.resume_only {
             "/library/onDeck".to_string()
@@ -725,14 +735,14 @@ impl MediaServerAdapter for PlexAdapter {
                 format!("/library/metadata/{parent}/children")
             }
         } else if let Some(lib) = query.library_id.as_deref() {
-            if query.folder_mode {
+            if query.folder_mode && !has_search {
                 format!("/library/sections/{lib}/folder")
             } else if query.latest_only {
                 format!("/library/sections/{lib}/recentlyAdded")
             } else {
                 format!("/library/sections/{lib}/all")
             }
-        } else if query.search.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false) {
+        } else if has_search {
             "/search".to_string()
         } else {
             "/library/recentlyAdded".to_string()
@@ -743,11 +753,12 @@ impl MediaServerAdapter for PlexAdapter {
 
         {
             let mut pairs = url.query_pairs_mut();
-            pairs.append_pair("X-Plex-Container-Start", &query.start_index.to_string());
-            pairs.append_pair("X-Plex-Container-Size", &limit.to_string());
-            if let Some(search) = query.search.as_deref().filter(|s| !s.trim().is_empty()) {
-                pairs.append_pair("query", search.trim());
-                pairs.append_pair("title", search.trim());
+            pairs.append_pair("X-Plex-Container-Start", &upstream_start.to_string());
+            pairs.append_pair("X-Plex-Container-Size", &upstream_limit.to_string());
+            if has_search {
+                let term = primary_search_term(&search_tokens);
+                pairs.append_pair("query", term);
+                pairs.append_pair("title", term);
             }
             if let Some(sort_by) = query.sort_by {
                 let key = match sort_by {
@@ -786,17 +797,37 @@ impl MediaServerAdapter for PlexAdapter {
             .await
             .map_err(|e| AppError::Upstream(format!("invalid Plex items payload: {e}")))?;
 
-        let items: Vec<MediaItem> = env
+        let mut items: Vec<MediaItem> = env
             .media_container
             .metadata
             .into_iter()
             .map(|dto| map_plex_item(conn.server.id, dto))
             .collect();
+
+        if is_multi_token {
+            items.retain(|it| media_item_matches_tokens(it, &search_tokens));
+            let total = items.len() as u64;
+            let page_items = items
+                .into_iter()
+                .skip(query.start_index as usize)
+                .take(requested_limit as usize)
+                .collect();
+            return Ok(MediaListPage {
+                items: page_items,
+                total_count: total,
+            });
+        }
+
         let total = env
             .media_container
             .total_size
             .or(env.media_container.size)
-            .unwrap_or(items.len() as u64);
+            .unwrap_or(items.len() as u64)
+            .max(if items.is_empty() {
+                0
+            } else {
+                query.start_index as u64 + items.len() as u64
+            });
 
         Ok(MediaListPage {
             items,

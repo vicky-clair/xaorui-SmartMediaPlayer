@@ -75,7 +75,14 @@ export const FileManagerPanel: React.FC<FileManagerPanelProps> = ({
 }) => {
   const [mode, setMode] = useState<ManagerMode>(() => (servers.length > 0 ? 'server' : 'local'));
   const [filterText, setFilterText] = useState('');
+  const [debouncedFilter, setDebouncedFilter] = useState('');
+  const [recursiveFilter, setRecursiveFilter] = useState(false);
   const [statusNotice, setStatusNotice] = useState<{ ok: boolean; text: string } | null>(null);
+
+  useEffect(() => {
+    const id = window.setTimeout(() => setDebouncedFilter(filterText.trim()), 320);
+    return () => window.clearTimeout(id);
+  }, [filterText]);
 
   // Server Folder Mode state
   const [selectedServerId, setSelectedServerId] = useState<string>(() => servers[0]?.id ?? '');
@@ -131,20 +138,22 @@ export const FileManagerPanel: React.FC<FileManagerPanelProps> = ({
   );
 
   const loadServerFolder = useCallback(
-    async (serverId: string, trail: ServerBreadcrumb[]) => {
-      if (!serverId || trail.length === 0) {
+    async (serverId: string, trail: ServerBreadcrumb[], recursiveSearch = '') => {
+      const kw = recursiveSearch.trim();
+      if (!serverId || (trail.length === 0 && !kw)) {
         setServerItems([]);
         return;
       }
       setServerLoading(true);
       setStatusNotice(null);
       try {
-        const top = trail[trail.length - 1];
+        const top = trail.length > 0 ? trail[trail.length - 1] : null;
         const page = await api.listMedia({
           server_id: serverId,
-          library_id: top.isLibrary ? top.id : undefined,
-          parent_id: top.isLibrary ? undefined : top.id,
-          folder_mode: true,
+          library_id: top?.isLibrary ? top.id : undefined,
+          parent_id: top && !top.isLibrary ? top.id : undefined,
+          search: kw || undefined,
+          folder_mode: !kw,
           limit: 200,
         });
         setServerItems(page.items);
@@ -174,12 +183,17 @@ export const FileManagerPanel: React.FC<FileManagerPanelProps> = ({
   }, [selectedRootId]);
 
   const loadLocalDir = useCallback(
-    async (rootId: string, path: string) => {
+    async (rootId: string, path: string, recursiveSearch = '') => {
       if (!rootId) return;
       setLocalLoading(true);
       setStatusNotice(null);
       try {
-        const resp = await api.listFiles(rootId, path);
+        const kw = recursiveSearch.trim();
+        const resp = await api.listFiles(
+          rootId,
+          path,
+          kw ? { search: kw, recursive: true } : undefined,
+        );
         setLocalPath(resp.current_path);
         setLocalEntries(resp.entries);
       } catch (err) {
@@ -203,16 +217,21 @@ export const FileManagerPanel: React.FC<FileManagerPanelProps> = ({
     if (mode === 'local' && selectedRootId) {
       const rootObj = roots.find((r) => r.id === selectedRootId);
       if (rootObj?.exists) {
-        void loadLocalDir(selectedRootId, localPath);
+        void loadLocalDir(selectedRootId, localPath, recursiveFilter ? debouncedFilter : '');
       }
     }
-  }, [mode, selectedRootId, roots, localPath, loadLocalDir]);
+  }, [mode, selectedRootId, roots, localPath, recursiveFilter, debouncedFilter, loadLocalDir]);
 
   useEffect(() => {
-    if (mode === 'server' && selectedServerId && serverTrail.length > 0) {
-      void loadServerFolder(selectedServerId, serverTrail);
+    if (mode === 'server' && selectedServerId) {
+      const kw = recursiveFilter ? debouncedFilter : '';
+      if (serverTrail.length > 0 || kw) {
+        void loadServerFolder(selectedServerId, serverTrail, kw);
+      } else {
+        setServerItems([]);
+      }
     }
-  }, [mode, selectedServerId, serverTrail, loadServerFolder]);
+  }, [mode, selectedServerId, serverTrail, recursiveFilter, debouncedFilter, loadServerFolder]);
 
   const handleOpenServerLibrary = (lib: Library) => {
     setFilterText('');
@@ -383,20 +402,24 @@ export const FileManagerPanel: React.FC<FileManagerPanelProps> = ({
 
   const localSegments = localPath ? localPath.split('/').filter(Boolean) : [];
   const filteredLocalEntries = useMemo(() => {
-    const q = filterText.trim().toLowerCase();
-    if (!q) return localEntries;
-    return localEntries.filter((e) => e.name.toLowerCase().includes(q));
-  }, [localEntries, filterText]);
+    if (recursiveFilter) return localEntries;
+    const tokens = filterText.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    if (tokens.length === 0) return localEntries;
+    return localEntries.filter((e) => {
+      const hay = `${e.name} ${e.rel_path}`.toLowerCase();
+      return tokens.every((tok) => hay.includes(tok));
+    });
+  }, [localEntries, filterText, recursiveFilter]);
 
   const filteredServerItems = useMemo(() => {
-    const q = filterText.trim().toLowerCase();
-    if (!q) return serverItems;
-    return serverItems.filter(
-      (it) =>
-        it.title.toLowerCase().includes(q) ||
-        (it.file_path && it.file_path.toLowerCase().includes(q)),
-    );
-  }, [serverItems, filterText]);
+    if (recursiveFilter) return serverItems;
+    const tokens = filterText.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    if (tokens.length === 0) return serverItems;
+    return serverItems.filter((it) => {
+      const hay = `${it.title} ${it.file_path ?? ''}`.toLowerCase();
+      return tokens.every((tok) => hay.includes(tok));
+    });
+  }, [serverItems, filterText, recursiveFilter]);
 
   const localSubfolders = useMemo(
     () => localEntries.filter((e) => e.is_dir && e.rel_path !== moveTarget?.rel_path),
@@ -544,22 +567,54 @@ export const FileManagerPanel: React.FC<FileManagerPanelProps> = ({
                 </div>
               </div>
 
-              <div className="flex items-center gap-2">
-                {serverTrail.length > 0 && (
-                  <div className="relative">
-                    <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 smp-subtle" />
-                    <input
-                      value={filterText}
-                      onChange={(e) => setFilterText(e.target.value)}
-                      placeholder={t.files.filterPlaceholder}
-                      className="smp-input w-40 rounded-lg border py-1.5 pl-8 pr-2.5 text-xs focus:outline-none"
-                    />
-                  </div>
-                )}
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="relative">
+                  <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 smp-subtle" />
+                  <input
+                    value={filterText}
+                    onChange={(e) => setFilterText(e.target.value)}
+                    placeholder={
+                      recursiveFilter
+                        ? t.files.filterRecursivePlaceholder
+                        : t.files.filterPlaceholder
+                    }
+                    className="smp-input w-44 sm:w-52 rounded-lg border py-1.5 pl-8 pr-7 text-xs focus:outline-none"
+                  />
+                  {filterText && (
+                    <button
+                      type="button"
+                      onClick={() => setFilterText('')}
+                      className="absolute right-2 top-1/2 -translate-y-1/2 smp-subtle hover:opacity-100"
+                      aria-label={t.library.clearSearch}
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                </div>
+                <div className="smp-surface-2 flex shrink-0 rounded-lg border p-0.5 text-[11px]">
+                  <button
+                    type="button"
+                    onClick={() => setRecursiveFilter(false)}
+                    className={`whitespace-nowrap rounded-md px-2 py-1 font-medium transition ${
+                      !recursiveFilter ? 'smp-btn-primary' : 'smp-muted'
+                    }`}
+                  >
+                    {t.files.filterCurrentOnly}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setRecursiveFilter(true)}
+                    className={`whitespace-nowrap rounded-md px-2 py-1 font-medium transition ${
+                      recursiveFilter ? 'smp-btn-primary' : 'smp-muted'
+                    }`}
+                  >
+                    {t.files.filterRecursive}
+                  </button>
+                </div>
                 <button
                   onClick={() => void handleTriggerScan()}
                   disabled={scanning}
-                  className="smp-btn-ghost flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition"
+                  className="smp-btn-ghost flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border px-3 py-1.5 text-xs font-medium transition"
                 >
                   <RefreshCw className={`h-3.5 w-3.5 ${scanning ? 'animate-spin' : ''}`} />
                   {t.files.scanLibrary}
@@ -568,7 +623,7 @@ export const FileManagerPanel: React.FC<FileManagerPanelProps> = ({
             </div>
 
             {/* Body */}
-            {serverTrail.length === 0 ? (
+            {serverTrail.length === 0 && !(recursiveFilter && debouncedFilter) ? (
               <div className="divide-y" style={{ borderColor: 'var(--smp-border)' }}>
                 {serverLibs.length === 0 ? (
                   <div className="p-10 text-center text-sm smp-muted">{t.files.emptyFolder}</div>
@@ -778,28 +833,68 @@ export const FileManagerPanel: React.FC<FileManagerPanelProps> = ({
                   </div>
                 </div>
 
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   <div className="relative">
                     <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 smp-subtle" />
                     <input
                       value={filterText}
                       onChange={(e) => setFilterText(e.target.value)}
-                      placeholder={t.files.filterPlaceholder}
-                      className="smp-input w-40 rounded-lg border py-1.5 pl-8 pr-2.5 text-xs focus:outline-none"
+                      placeholder={
+                        recursiveFilter
+                          ? t.files.filterRecursivePlaceholder
+                          : t.files.filterPlaceholder
+                      }
+                      className="smp-input w-44 sm:w-52 rounded-lg border py-1.5 pl-8 pr-7 text-xs focus:outline-none"
                     />
+                    {filterText && (
+                      <button
+                        type="button"
+                        onClick={() => setFilterText('')}
+                        className="absolute right-2 top-1/2 -translate-y-1/2 smp-subtle hover:opacity-100"
+                        aria-label={t.library.clearSearch}
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    )}
+                  </div>
+                  <div className="smp-surface-2 flex shrink-0 rounded-lg border p-0.5 text-[11px]">
+                    <button
+                      type="button"
+                      onClick={() => setRecursiveFilter(false)}
+                      className={`whitespace-nowrap rounded-md px-2 py-1 font-medium transition ${
+                        !recursiveFilter ? 'smp-btn-primary' : 'smp-muted'
+                      }`}
+                    >
+                      {t.files.filterCurrentOnly}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setRecursiveFilter(true)}
+                      className={`whitespace-nowrap rounded-md px-2 py-1 font-medium transition ${
+                        recursiveFilter ? 'smp-btn-primary' : 'smp-muted'
+                      }`}
+                    >
+                      {t.files.filterRecursive}
+                    </button>
                   </div>
                   <button
                     onClick={() => {
                       setMkdirName('');
                       setMkdirOpen(true);
                     }}
-                    className="smp-btn-primary flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition"
+                    className="smp-btn-primary flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-3 py-1.5 text-xs font-semibold transition"
                   >
                     <FolderPlus className="h-3.5 w-3.5" />
                     {t.files.newFolder}
                   </button>
                   <button
-                    onClick={() => void loadLocalDir(selectedRootId, localPath)}
+                    onClick={() =>
+                      void loadLocalDir(
+                        selectedRootId,
+                        localPath,
+                        recursiveFilter ? debouncedFilter : '',
+                      )
+                    }
                     className="smp-btn-ghost rounded-lg border p-1.5 transition"
                     title="Refresh"
                   >

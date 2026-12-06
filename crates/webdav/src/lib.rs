@@ -14,8 +14,9 @@ use reqwest::{
 };
 use serde::{Deserialize, Serialize};
 use smp_adapters::{
-    build_safe_http_client, sort_media_items, AuthCredentials, AuthResult, ImageKind,
-    MediaListPage, MediaQuery, MediaServerAdapter, PlaybackReport, ResolvedUpstreamStream,
+    build_safe_http_client, matches_search_tokens, sort_media_items, split_search_tokens,
+    AuthCredentials, AuthResult, ImageKind, MediaListPage, MediaQuery, MediaServerAdapter,
+    PlaybackReport, ResolvedUpstreamStream,
 };
 use smp_core::{
     validate_server_url, AdapterCapabilities, AppError, AppResult, AudioStream, Library, MediaItem,
@@ -236,24 +237,36 @@ impl WebDavAdapter {
         Ok(entries)
     }
 
-    async fn list_recursive_videos(
+    /// 按广度优先（BFS）递归扫描 WebDAV 目录；搜索模式下边扫描边匹配文件夹与视频，避免 500 条前置截断。
+    async fn list_recursive_entries(
         &self,
         conn: &ServerConnection,
         start_dir: &str,
         max_depth: usize,
+        search_tokens: Option<&[String]>,
     ) -> AppResult<Vec<DavEntry>> {
         let creds = Self::parse_creds(&conn.access_token);
+        let is_search = search_tokens.map(|t| !t.is_empty()).unwrap_or(false);
+        let max_results: usize = if is_search { 1500 } else { 500 };
+        let max_dirs: usize = if is_search { 400 } else { 200 };
+        let chunk_size: usize = if is_search { 8 } else { 4 };
+
         let mut out = Vec::new();
+        let mut dirs_visited: usize = 0;
         let mut current_level: Vec<String> = vec![sanitize_rel_path(start_dir)?];
 
         for depth in 0..=max_depth {
-            if current_level.is_empty() || out.len() >= 500 {
+            if current_level.is_empty() || out.len() >= max_results || dirs_visited >= max_dirs {
                 break;
             }
             let mut next_level = Vec::new();
-            for chunk in current_level.chunks(4) {
+            for chunk in current_level.chunks(chunk_size) {
                 let mut set = JoinSet::new();
                 for dir in chunk {
+                    if dirs_visited >= max_dirs {
+                        break;
+                    }
+                    dirs_visited += 1;
                     let adapter = self.clone();
                     let base = conn.server.base_url.clone();
                     let u = creds.username.clone();
@@ -273,15 +286,32 @@ impl WebDavAdapter {
                     };
                     for ent in entries {
                         if ent.is_dir {
+                            if let Some(tokens) = search_tokens.filter(|t| !t.is_empty()) {
+                                if matches_search_tokens(
+                                    tokens,
+                                    &[Some(ent.name.as_str()), Some(ent.rel_path.as_str())],
+                                ) {
+                                    out.push(ent.clone());
+                                }
+                            }
                             if depth < max_depth {
                                 next_level.push(ent.rel_path);
                             }
                         } else if is_video_filename(&ent.name) {
-                            out.push(ent);
+                            if let Some(tokens) = search_tokens.filter(|t| !t.is_empty()) {
+                                if matches_search_tokens(
+                                    tokens,
+                                    &[Some(ent.name.as_str()), Some(ent.rel_path.as_str())],
+                                ) {
+                                    out.push(ent);
+                                }
+                            } else {
+                                out.push(ent);
+                            }
                         }
                     }
                 }
-                if out.len() >= 500 {
+                if !is_search && out.len() >= max_results {
                     break;
                 }
             }
@@ -492,8 +522,14 @@ impl MediaServerAdapter for WebDavAdapter {
             Some(id) if !id.is_empty() && id != "root" => Self::decode_id(id)?,
             _ => String::new(),
         };
+        let search_tokens = query
+            .search
+            .as_deref()
+            .map(split_search_tokens)
+            .unwrap_or_default();
+        let has_search = !search_tokens.is_empty();
 
-        let mut items: Vec<MediaItem> = if query.folder_mode {
+        let mut items: Vec<MediaItem> = if query.folder_mode && !has_search {
             let entries = self
                 .propfind(
                     &conn.server.base_url,
@@ -508,25 +544,21 @@ impl MediaServerAdapter for WebDavAdapter {
                 .filter(|e| e.is_dir || is_video_filename(&e.name))
                 .map(|e| Self::entry_to_media_item(conn.server.id, e, Vec::new()))
                 .collect()
+        } else if has_search {
+            let entries = self
+                .list_recursive_entries(conn, &base_dir, 4, Some(&search_tokens))
+                .await?;
+            entries
+                .iter()
+                .map(|e| Self::entry_to_media_item(conn.server.id, e, Vec::new()))
+                .collect()
         } else {
-            let entries = self.list_recursive_videos(conn, &base_dir, 3).await?;
+            let entries = self.list_recursive_entries(conn, &base_dir, 3, None).await?;
             entries
                 .iter()
                 .map(|e| Self::entry_to_media_item(conn.server.id, e, Vec::new()))
                 .collect()
         };
-
-        if let Some(search) = query.search.as_deref().filter(|s| !s.trim().is_empty()) {
-            let needle = search.trim().to_lowercase();
-            items.retain(|it| {
-                it.title.to_lowercase().contains(&needle)
-                    || it
-                        .file_path
-                        .as_deref()
-                        .map(|p| p.to_lowercase().contains(&needle))
-                        .unwrap_or(false)
-            });
-        }
 
         let sort_by = query.sort_by.unwrap_or(if query.latest_only {
             MediaSortBy::DateModified
@@ -538,7 +570,7 @@ impl MediaServerAdapter for WebDavAdapter {
         } else {
             SortOrder::Asc
         });
-        sort_media_items(&mut items, sort_by, sort_order, query.folder_mode);
+        sort_media_items(&mut items, sort_by, sort_order, query.folder_mode || has_search);
 
         let total = items.len() as u64;
         let start = query.start_index as usize;

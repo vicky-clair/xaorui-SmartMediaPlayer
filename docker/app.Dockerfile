@@ -23,7 +23,11 @@ RUN sed -i "s|deb.debian.org|${APT_MIRROR}|g" /etc/apt/sources.list.d/debian.sou
     && curl --proto '=https' --tlsv1.2 -sSf https://rsproxy.cn/rustup-init.sh | sh -s -- -y --profile minimal --default-toolchain 1.90.0
 COPY Cargo.toml Cargo.lock* ./
 COPY crates ./crates
-RUN cargo build --release --bin smp-server
+RUN --mount=type=cache,target=/root/.cargo/registry \
+    --mount=type=cache,target=/root/.cargo/git \
+    --mount=type=cache,target=/src/target \
+    cargo build --release --bin smp-server \
+    && mkdir -p /out && cp /src/target/release/smp-server /out/smp-server
 
 # Stage 3: Minimal non-root runtime
 FROM debian:bookworm-slim AS runtime
@@ -37,7 +41,7 @@ RUN sed -i "s|deb.debian.org|${APT_MIRROR}|g" /etc/apt/sources.list.d/debian.sou
     && chown -R smp:smp /app
 
 WORKDIR /app
-COPY --from=rust-builder /src/target/release/smp-server /usr/local/bin/smp-server
+COPY --from=rust-builder /out/smp-server /usr/local/bin/smp-server
 COPY --from=web-builder /web/dist /app/web
 COPY config/default.toml /app/config/default.toml
 

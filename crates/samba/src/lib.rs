@@ -7,8 +7,9 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64_URL, Engine};
 use chrono::{DateTime, NaiveDateTime, Utc};
 use serde::{Deserialize, Serialize};
 use smp_adapters::{
-    sort_media_items, AuthCredentials, AuthResult, ImageKind, MediaListPage, MediaQuery,
-    MediaServerAdapter, PlaybackReport, ResolvedUpstreamStream,
+    matches_search_tokens, sort_media_items, split_search_tokens, AuthCredentials, AuthResult,
+    ImageKind, MediaListPage, MediaQuery, MediaServerAdapter, PlaybackReport,
+    ResolvedUpstreamStream,
 };
 use smp_core::{
     validate_smb_url, AdapterCapabilities, AppError, AppResult, AudioStream, Library, MediaItem,
@@ -26,7 +27,7 @@ use tokio::task::JoinSet;
 use uuid::Uuid;
 
 /// Samba 目录列表内存缓存 TTL（秒）；点击刷新或执行改名/删除时会立即失效。
-const SMB_DIR_CACHE_TTL: Duration = Duration::from_secs(60);
+const SMB_DIR_CACHE_TTL: Duration = Duration::from_secs(180);
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct SmbCredsPayload {
@@ -171,6 +172,17 @@ impl SambaAdapter {
         creds: &SmbCredsPayload,
         subcmd: &str,
     ) -> AppResult<String> {
+        Self::run_smb_cmd_in_dir(target, creds, None, subcmd).await
+    }
+
+    /// 执行 smbclient 命令；若传入 `dir`，则通过原生 `-D <目录>` 参数直接定位工作目录，
+    /// 彻底避免目录名中包含 `;`（如 `&amp;`）时被 `-c "cd ...; ls"` 截断并误列出根目录的递归爆炸。
+    async fn run_smb_cmd_in_dir(
+        target: &ParsedSmbTarget,
+        creds: &SmbCredsPayload,
+        dir: Option<&str>,
+        subcmd: &str,
+    ) -> AppResult<String> {
         let auth_guard = if creds.username.is_empty() && creds.password.is_empty() {
             None
         } else {
@@ -178,6 +190,10 @@ impl SambaAdapter {
         };
 
         let mut args = Self::build_smbclient_base_args(target, auth_guard.as_ref());
+        if let Some(d) = dir.filter(|s| !s.is_empty()) {
+            args.push("-D".into());
+            args.push(d.to_string());
+        }
         args.push("-c".into());
         args.push(subcmd.to_string());
 
@@ -246,14 +262,13 @@ impl SambaAdapter {
             }
         }
 
-        let smb_cmd = if full_sub.is_empty() {
-            "ls".to_string()
+        let win_dir = if full_sub.is_empty() {
+            None
         } else {
-            let win_path = full_sub.replace('/', "\\");
-            format!("cd \"{win_path}\"; ls")
+            Some(full_sub.replace('/', "\\"))
         };
 
-        let stdout = Self::run_smb_cmd(&target, creds, &smb_cmd).await?;
+        let stdout = Self::run_smb_cmd_in_dir(&target, creds, win_dir.as_deref(), "ls").await?;
         let parsed = parse_smb_ls_output(&stdout, &clean_rel);
 
         {
@@ -286,10 +301,17 @@ impl SambaAdapter {
             Some(TempAuthFile::create(&creds).await?)
         };
 
-        let win_path = full_sub.replace('/', "\\");
         let mut args = Self::build_smbclient_base_args(&target, auth_guard.as_ref());
+        let file_arg = match full_sub.rsplit_once('/') {
+            Some((dir_part, file_part)) if !dir_part.is_empty() => {
+                args.push("-D".into());
+                args.push(dir_part.replace('/', "\\"));
+                file_part.to_string()
+            }
+            _ => full_sub.replace('/', "\\"),
+        };
         args.push("-c".into());
-        args.push(format!("get \"{win_path}\" -"));
+        args.push(format!("get \"{file_arg}\" -"));
 
         let child = Command::new("smbclient")
             .args(&args)
@@ -323,25 +345,39 @@ impl SambaAdapter {
         Ok(out.stdout)
     }
 
-    async fn list_recursive_videos(
+    /// 按广度优先（BFS）递归扫描目录。
+    /// - 当提供 `search_tokens` 时：边遍历边做多关键词匹配（同时命中文件夹名与视频文件路径），
+    ///   绝不在过滤前因单目录文件过多而提前截断，确保所有同级/深层文件夹均能被搜到。
+    /// - 未提供 `search_tokens` 时：收集视频文件，最多 500 条用于快速浏览。
+    async fn list_recursive_entries(
         &self,
         conn: &ServerConnection,
         start_dir: &str,
         max_depth: usize,
+        search_tokens: Option<&[String]>,
     ) -> AppResult<Vec<SmbEntry>> {
         let creds = Self::parse_creds(&conn.access_token);
+        let is_search = search_tokens.map(|t| !t.is_empty()).unwrap_or(false);
+        let max_results: usize = if is_search { 1500 } else { 500 };
+        let max_dirs: usize = if is_search { 400 } else { 200 };
+        let chunk_size: usize = if is_search { 8 } else { 4 };
+
         let mut out = Vec::new();
+        let mut dirs_visited: usize = 0;
         let mut current_level: Vec<String> = vec![sanitize_smb_rel_path(start_dir)?];
 
         for depth in 0..=max_depth {
-            if current_level.is_empty() || out.len() >= 500 {
+            if current_level.is_empty() || out.len() >= max_results || dirs_visited >= max_dirs {
                 break;
             }
             let mut next_level = Vec::new();
-            // 每层按最多 4 个并发目录任务扫描，大幅降低首次扫描延迟
-            for chunk in current_level.chunks(4) {
+            for chunk in current_level.chunks(chunk_size) {
                 let mut set = JoinSet::new();
                 for dir in chunk {
+                    if dirs_visited >= max_dirs {
+                        break;
+                    }
+                    dirs_visited += 1;
                     let adapter = self.clone();
                     let base = conn.server.base_url.clone();
                     let c = creds.clone();
@@ -360,15 +396,32 @@ impl SambaAdapter {
                     };
                     for ent in entries {
                         if ent.is_dir {
+                            if let Some(tokens) = search_tokens.filter(|t| !t.is_empty()) {
+                                if matches_search_tokens(
+                                    tokens,
+                                    &[Some(ent.name.as_str()), Some(ent.rel_path.as_str())],
+                                ) {
+                                    out.push(ent.clone());
+                                }
+                            }
                             if depth < max_depth {
                                 next_level.push(ent.rel_path);
                             }
                         } else if is_video_filename(&ent.name) {
-                            out.push(ent);
+                            if let Some(tokens) = search_tokens.filter(|t| !t.is_empty()) {
+                                if matches_search_tokens(
+                                    tokens,
+                                    &[Some(ent.name.as_str()), Some(ent.rel_path.as_str())],
+                                ) {
+                                    out.push(ent);
+                                }
+                            } else {
+                                out.push(ent);
+                            }
                         }
                     }
                 }
-                if out.len() >= 500 {
+                if !is_search && out.len() >= max_results {
                     break;
                 }
             }
@@ -555,8 +608,14 @@ impl MediaServerAdapter for SambaAdapter {
             Some(id) if !id.is_empty() && id != "root" => Self::decode_id(id)?,
             _ => String::new(),
         };
+        let search_tokens = query
+            .search
+            .as_deref()
+            .map(split_search_tokens)
+            .unwrap_or_default();
+        let has_search = !search_tokens.is_empty();
 
-        let mut items: Vec<MediaItem> = if query.folder_mode {
+        let mut items: Vec<MediaItem> = if query.folder_mode && !has_search {
             let entries = self
                 .list_dir(&conn.server.base_url, &creds, &base_dir)
                 .await?;
@@ -565,25 +624,21 @@ impl MediaServerAdapter for SambaAdapter {
                 .filter(|e| e.is_dir || is_video_filename(&e.name))
                 .map(|e| Self::entry_to_media_item(conn.server.id, e, Vec::new()))
                 .collect()
+        } else if has_search {
+            let entries = self
+                .list_recursive_entries(conn, &base_dir, 4, Some(&search_tokens))
+                .await?;
+            entries
+                .iter()
+                .map(|e| Self::entry_to_media_item(conn.server.id, e, Vec::new()))
+                .collect()
         } else {
-            let entries = self.list_recursive_videos(conn, &base_dir, 3).await?;
+            let entries = self.list_recursive_entries(conn, &base_dir, 3, None).await?;
             entries
                 .iter()
                 .map(|e| Self::entry_to_media_item(conn.server.id, e, Vec::new()))
                 .collect()
         };
-
-        if let Some(search) = query.search.as_deref().filter(|s| !s.trim().is_empty()) {
-            let needle = search.trim().to_lowercase();
-            items.retain(|it| {
-                it.title.to_lowercase().contains(&needle)
-                    || it
-                        .file_path
-                        .as_deref()
-                        .map(|p| p.to_lowercase().contains(&needle))
-                        .unwrap_or(false)
-            });
-        }
 
         let sort_by = query.sort_by.unwrap_or(if query.latest_only {
             MediaSortBy::DateModified
@@ -595,7 +650,7 @@ impl MediaServerAdapter for SambaAdapter {
         } else {
             SortOrder::Asc
         });
-        sort_media_items(&mut items, sort_by, sort_order, query.folder_mode);
+        sort_media_items(&mut items, sort_by, sort_order, query.folder_mode || has_search);
 
         let total = items.len() as u64;
         let start = query.start_index as usize;
@@ -922,6 +977,26 @@ fn extract_year_from_name(name: &str) -> Option<i32> {
     None
 }
 
+/// 从字符串末尾精确剥离 `count` 个空白分隔的字段，避免 `rfind("0")` 误匹配日期中的数字 0。
+fn strip_trailing_whitespace_tokens(s: &str, count: usize) -> Option<&str> {
+    let mut rest = s.trim_end();
+    for _ in 0..count {
+        if rest.is_empty() {
+            return None;
+        }
+        // 剥离最后一个非空白 token
+        let idx = rest
+            .rfind(|c: char| c.is_whitespace())
+            .map(|pos| pos)
+            .unwrap_or(0);
+        if idx == 0 && !rest.starts_with(char::is_whitespace) {
+            return None;
+        }
+        rest = rest[..idx].trim_end();
+    }
+    Some(rest)
+}
+
 /// 解析 `smbclient` 的 `ls` 标准输出行：
 /// 例如：`  My Movie (2025).mkv      A  12345678  Mon Oct  6 15:19:53 2025`
 /// 支持含空格与中文字符的文件名、目录属性（D）、文件字节数与修改时间戳。
@@ -954,14 +1029,10 @@ pub fn parse_smb_ls_output(stdout: &str, parent_rel: &str) -> Vec<SmbEntry> {
             continue;
         }
 
-        let Some(size_pos) = line.rfind(tokens[n - 6]) else {
+        let Some(raw_name) = strip_trailing_whitespace_tokens(line, 7) else {
             continue;
         };
-        let before_size = line[..size_pos].trim_end();
-        let Some(attr_pos) = before_size.rfind(attrs) else {
-            continue;
-        };
-        let name = before_size[..attr_pos].trim().to_string();
+        let name = raw_name.trim().to_string();
         if name.is_empty() || name == "." || name == ".." || name.starts_with('.') {
             continue;
         }
@@ -1015,6 +1086,24 @@ mod tests {
 
         assert_eq!(entries[2].name, "My Clip.mp4");
         assert_eq!(entries[2].size_bytes, 1048576);
+    }
+
+    #[test]
+    fn parse_smb_ls_handles_zero_size_folder_with_d_and_zero_in_timestamp() {
+        let sample = concat!(
+            "  Bajirao Mastani (2015) 4K UHD HEVC x265 DTS-HDMA 7.1 MSubs -DDR 8th Years      D        0  Sun Oct  5 10:00:00 2025\n",
+            "  [FLsnow][Fate_Zero][1080p]          D        0  Mon Dec 06 10:00:00 2025\n",
+        );
+        let entries = parse_smb_ls_output(sample, "");
+        assert_eq!(entries.len(), 2);
+        assert!(entries[0].is_dir);
+        assert_eq!(
+            entries[0].name,
+            "Bajirao Mastani (2015) 4K UHD HEVC x265 DTS-HDMA 7.1 MSubs -DDR 8th Years"
+        );
+        assert_eq!(entries[0].size_bytes, 0);
+        assert!(entries[1].is_dir);
+        assert_eq!(entries[1].name, "[FLsnow][Fate_Zero][1080p]");
     }
 
     #[test]
