@@ -25,6 +25,8 @@ use smp_playback::{decide_playback, DecisionRequest};
 use smp_storage::PlaybackHistoryEntry;
 use smp_transcoder::manager::{ExtractSubtitleRequest, StartJobRequest};
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
+use tokio::task::JoinSet;
 use tokio_util::io::ReaderStream;
 use tower_http::{
     cors::{Any, CorsLayer},
@@ -352,6 +354,54 @@ struct LibrariesQuery {
     server_id: Option<Uuid>,
 }
 
+const ITEM_DETAIL_CACHE_TTL: Duration = Duration::from_secs(120);
+const HARDWARE_CACHE_TTL: Duration = Duration::from_secs(30);
+const MULTI_SERVER_LIB_TIMEOUT: Duration = Duration::from_secs(7);
+const MULTI_SERVER_MEDIA_TIMEOUT: Duration = Duration::from_secs(8);
+
+async fn get_cached_media_item(
+    state: &AppState,
+    conn: &ServerConnection,
+    external_id: &str,
+) -> Result<smp_core::MediaItem, AppError> {
+    let key = (conn.server.id, external_id.to_string());
+    {
+        let guard = state.item_detail_cache.read().await;
+        if let Some((ts, item)) = guard.get(&key) {
+            if ts.elapsed() < ITEM_DETAIL_CACHE_TTL {
+                return Ok(item.clone());
+            }
+        }
+    }
+    let adapter = state.adapter_for(conn.server.server_type);
+    let item = adapter.get_media_item(conn, external_id).await?;
+    {
+        let mut guard = state.item_detail_cache.write().await;
+        if guard.len() > 256 {
+            guard.retain(|_, (ts, _)| ts.elapsed() < ITEM_DETAIL_CACHE_TTL);
+        }
+        guard.insert(key, (Instant::now(), item.clone()));
+    }
+    Ok(item)
+}
+
+async fn get_cached_hardware_report(state: &AppState) -> Result<smp_core::HardwareReport, AppError> {
+    {
+        let guard = state.hardware_cache.read().await;
+        if let Some((ts, report)) = guard.as_ref() {
+            if ts.elapsed() < HARDWARE_CACHE_TTL {
+                return Ok(report.clone());
+            }
+        }
+    }
+    let report = state.transcoder.hardware_report().await?;
+    {
+        let mut guard = state.hardware_cache.write().await;
+        *guard = Some((Instant::now(), report.clone()));
+    }
+    Ok(report)
+}
+
 async fn list_libraries(
     State(state): State<AppState>,
     Query(q): Query<LibrariesQuery>,
@@ -366,18 +416,40 @@ async fn list_libraries(
         None => servers,
     };
 
-    let mut all_libs = Vec::new();
-    for srv in target_servers {
-        let Ok(conn) = state.storage.get_server_connection(srv.id).await else {
-            continue;
-        };
-        let adapter = state.adapter_for(srv.server_type);
-        match adapter.list_libraries(&conn).await {
-            Ok(mut libs) => all_libs.append(&mut libs),
-            Err(e) => {
-                warn!(server_id = %srv.id, error = %e, "Failed fetching libraries from server");
+    // 并发请求全部已配置媒体服务器的媒体库，并对单个服务器施加独立超时，防止慢源拖垮整体刷新
+    let mut set = JoinSet::new();
+    for (idx, srv) in target_servers.into_iter().enumerate() {
+        let st = state.clone();
+        set.spawn(async move {
+            let Ok(conn) = st.storage.get_server_connection(srv.id).await else {
+                return (idx, Vec::new());
+            };
+            let adapter = st.adapter_for(srv.server_type);
+            match tokio::time::timeout(MULTI_SERVER_LIB_TIMEOUT, adapter.list_libraries(&conn)).await
+            {
+                Ok(Ok(libs)) => (idx, libs),
+                Ok(Err(e)) => {
+                    warn!(server_id = %srv.id, error = %e, "Failed fetching libraries from server");
+                    (idx, Vec::new())
+                }
+                Err(_) => {
+                    warn!(server_id = %srv.id, "Timed out fetching libraries from server");
+                    (idx, Vec::new())
+                }
             }
+        });
+    }
+
+    let mut ordered = Vec::new();
+    while let Some(res) = set.join_next().await {
+        if let Ok((idx, libs)) = res {
+            ordered.push((idx, libs));
         }
+    }
+    ordered.sort_by_key(|(idx, _)| *idx);
+    let mut all_libs = Vec::new();
+    for (_, mut libs) in ordered {
+        all_libs.append(&mut libs);
     }
 
     Json(all_libs).into_response()
@@ -457,21 +529,41 @@ async fn list_media(
         };
     }
 
+    // 多服务器视图并发拉取，并设置独立单源超时，避免单台慢服务器阻塞全局首页或媒体库
+    let mut set = JoinSet::new();
+    for srv in selected {
+        let st = state.clone();
+        let q_clone = query.clone();
+        set.spawn(async move {
+            let Ok(conn) = st.storage.get_server_connection(srv.id).await else {
+                return (Vec::new(), 0u64);
+            };
+            let adapter = st.adapter_for(srv.server_type);
+            match tokio::time::timeout(
+                MULTI_SERVER_MEDIA_TIMEOUT,
+                adapter.list_media_items(&conn, &q_clone),
+            )
+            .await
+            {
+                Ok(Ok(page)) => (page.items, page.total_count),
+                Ok(Err(e)) => {
+                    warn!(server_id = %srv.id, error = %e, "Failed querying items from server");
+                    (Vec::new(), 0u64)
+                }
+                Err(_) => {
+                    warn!(server_id = %srv.id, "Timed out querying items from server");
+                    (Vec::new(), 0u64)
+                }
+            }
+        });
+    }
+
     let mut combined_items = Vec::new();
     let mut total_count = 0u64;
-    for srv in selected {
-        let Ok(conn) = state.storage.get_server_connection(srv.id).await else {
-            continue;
-        };
-        let adapter = state.adapter_for(srv.server_type);
-        match adapter.list_media_items(&conn, &query).await {
-            Ok(mut page) => {
-                total_count += page.total_count;
-                combined_items.append(&mut page.items);
-            }
-            Err(e) => {
-                warn!(server_id = %srv.id, error = %e, "Failed querying items from server");
-            }
+    while let Some(res) = set.join_next().await {
+        if let Ok((mut items, count)) = res {
+            total_count += count;
+            combined_items.append(&mut items);
         }
     }
 
@@ -493,8 +585,7 @@ async fn get_media_detail(
         Ok(c) => c,
         Err(e) => return err_resp(e),
     };
-    let adapter = state.adapter_for(conn.server.server_type);
-    match adapter.get_media_item(&conn, &external_id).await {
+    match get_cached_media_item(&state, &conn, &external_id).await {
         Ok(item) => Json(item).into_response(),
         Err(e) => err_resp(e),
     }
@@ -512,6 +603,11 @@ async fn update_media_detail(
     let adapter = state.adapter_for(conn.server.server_type);
     match adapter.update_media_item(&conn, &external_id, &payload).await {
         Ok(item) => {
+            {
+                let mut guard = state.item_detail_cache.write().await;
+                guard.remove(&(server_id, external_id.clone()));
+                guard.insert((server_id, item.external_id.clone()), (Instant::now(), item.clone()));
+            }
             info!(
                 server_id = %server_id,
                 server_type = conn.server.server_type.as_str(),
@@ -535,6 +631,10 @@ async fn delete_media_item(
     let adapter = state.adapter_for(conn.server.server_type);
     match adapter.delete_media_item(&conn, &external_id).await {
         Ok(()) => {
+            {
+                let mut guard = state.item_detail_cache.write().await;
+                guard.remove(&(server_id, external_id.clone()));
+            }
             info!(
                 server_id = %server_id,
                 server_type = conn.server.server_type.as_str(),
@@ -561,6 +661,10 @@ async fn refresh_library(
         Ok(c) => c,
         Err(e) => return err_resp(e),
     };
+    {
+        let mut guard = state.item_detail_cache.write().await;
+        guard.retain(|(sid, _), _| *sid != payload.server_id);
+    }
     let adapter = state.adapter_for(conn.server.server_type);
     match adapter
         .refresh_library(&conn, payload.library_id.as_deref())
@@ -779,7 +883,7 @@ async fn create_playback_session(
     };
 
     let adapter = state.adapter_for(conn.server.server_type);
-    let item = match adapter.get_media_item(&conn, &payload.external_item_id).await {
+    let item = match get_cached_media_item(&state, &conn, &payload.external_item_id).await {
         Ok(i) => i,
         Err(e) => return err_resp(e),
     };
@@ -791,7 +895,7 @@ async fn create_playback_session(
     };
 
     let settings = state.storage.get_settings().await.unwrap_or_default();
-    let hw_report = state.transcoder.hardware_report().await.ok();
+    let hw_report = get_cached_hardware_report(&state).await.ok();
 
     // Auto-select default text subtitle if none explicitly specified and default exists
     let decision_req = DecisionRequest {
@@ -1583,7 +1687,7 @@ async fn cancel_transcode(
 }
 
 async fn get_hardware(State(state): State<AppState>) -> Response {
-    match state.transcoder.hardware_report().await {
+    match get_cached_hardware_report(&state).await {
         Ok(report) => Json(report).into_response(),
         Err(e) => err_resp(e),
     }
@@ -1591,7 +1695,11 @@ async fn get_hardware(State(state): State<AppState>) -> Response {
 
 async fn refresh_hardware(State(state): State<AppState>) -> Response {
     match state.transcoder.refresh_hardware().await {
-        Ok(report) => Json(report).into_response(),
+        Ok(report) => {
+            let mut guard = state.hardware_cache.write().await;
+            *guard = Some((Instant::now(), report.clone()));
+            Json(report).into_response()
+        }
         Err(e) => err_resp(e),
     }
 }

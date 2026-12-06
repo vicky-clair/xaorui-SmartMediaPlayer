@@ -13,6 +13,26 @@ pub struct FfmpegBuildInput<'a> {
     pub target: &'a TranscodeTargetConfig,
     pub acceleration: AccelerationMethod,
     pub vaapi_device: Option<&'a str>,
+    /// 是否启用全链路 VAAPI 硬件解码 + `scale_vaapi` 核显缩放（不支持时自动回退混合模式）
+    pub vaapi_full_hwdecode: bool,
+}
+
+fn codec_supports_vaapi_hwdecode(codec: Option<&str>) -> bool {
+    matches!(
+        codec.map(|s| s.to_ascii_lowercase()).as_deref(),
+        Some("h264")
+            | Some("avc")
+            | Some("avc1")
+            | Some("hevc")
+            | Some("h265")
+            | Some("hvc1")
+            | Some("hev1")
+            | Some("vp9")
+            | Some("av1")
+            | Some("mpeg2video")
+            | Some("vc1")
+            | None
+    )
 }
 
 /// 根据目标配置与硬件加速类型构造 HLS 封装/转码 FFmpeg 参数数组（无 Shell 注入风险）。
@@ -26,14 +46,33 @@ pub fn build_hls_ffmpeg_args(input: &FfmpegBuildInput<'_>) -> Vec<String> {
     ];
 
     let is_transcode = input.target.mode == PlaybackMethod::Transcode;
+    let burn_image_sub = is_transcode
+        && input.target.burn_in_subtitle
+        && input.target.subtitle_stream_index.is_some();
+    let use_full_vaapi = is_transcode
+        && input.acceleration == AccelerationMethod::Vaapi
+        && input.vaapi_full_hwdecode
+        && !burn_image_sub
+        && codec_supports_vaapi_hwdecode(input.source_video_codec);
 
     // Hardware device initialization before input
     if is_transcode {
         match input.acceleration {
             AccelerationMethod::Vaapi => {
                 let dev = input.vaapi_device.unwrap_or("/dev/dri/renderD128");
-                args.push("-vaapi_device".into());
-                args.push(dev.into());
+                if use_full_vaapi {
+                    args.extend([
+                        "-hwaccel".into(),
+                        "vaapi".into(),
+                        "-hwaccel_device".into(),
+                        dev.into(),
+                        "-hwaccel_output_format".into(),
+                        "vaapi".into(),
+                    ]);
+                } else {
+                    args.push("-vaapi_device".into());
+                    args.push(dev.into());
+                }
             }
             AccelerationMethod::Qsv => {
                 args.push("-init_hw_device".into());
@@ -44,6 +83,14 @@ pub fn build_hls_ffmpeg_args(input: &FfmpegBuildInput<'_>) -> Vec<String> {
             _ => {}
         }
     }
+
+    // 缩短远程流封装探测时间（1MB / 1s），显著加快切画质与 Remux 首片启动速度
+    args.extend([
+        "-probesize".into(),
+        "1M".into(),
+        "-analyzeduration".into(),
+        "1000000".into(),
+    ]);
 
     // Upstream HTTP reconnect flags & auth headers (structured arg, never shell-expanded)
     if input.source_url.starts_with("http://") || input.source_url.starts_with("https://") {
@@ -78,10 +125,6 @@ pub fn build_hls_ffmpeg_args(input: &FfmpegBuildInput<'_>) -> Vec<String> {
     args.push(input.source_url.to_string());
 
     // Stream mapping
-    let burn_image_sub = is_transcode
-        && input.target.burn_in_subtitle
-        && input.target.subtitle_stream_index.is_some();
-
     if !burn_image_sub {
         args.push("-map".into());
         args.push("0:v:0".into());
@@ -144,6 +187,14 @@ pub fn build_hls_ffmpeg_args(input: &FfmpegBuildInput<'_>) -> Vec<String> {
             args.push(chain);
             args.push("-map".into());
             args.push("[vout]".into());
+        } else if use_full_vaapi {
+            // 全链路 VAAPI：视频帧留在 GPU 显存内直接完成核显缩放与 NV12 转换，避免回读内存
+            let vaapi_vf = match input.target.max_height {
+                Some(h) => format!("scale_vaapi=w=-2:h='min(ih,{h})':format=nv12"),
+                None => "scale_vaapi=format=nv12".to_string(),
+            };
+            args.push("-vf".into());
+            args.push(vaapi_vf);
         } else {
             let mut vf_parts: Vec<String> = Vec::new();
             if let Some(sc) = scale_expr {
@@ -186,9 +237,9 @@ pub fn build_hls_ffmpeg_args(input: &FfmpegBuildInput<'_>) -> Vec<String> {
                     "-qp".into(),
                     qp.into(),
                     "-g".into(),
-                    "60".into(),
+                    "48".into(),
                     "-keyint_min".into(),
-                    "60".into(),
+                    "48".into(),
                 ]);
             }
             AccelerationMethod::Qsv => {
@@ -276,13 +327,13 @@ pub fn build_hls_ffmpeg_args(input: &FfmpegBuildInput<'_>) -> Vec<String> {
     // Machine-readable progress output on stdout
     args.extend(["-progress".into(), "pipe:1".into(), "-nostats".into()]);
 
-    // HLS output
+    // HLS output（2 秒切片减少首片等待，切画质/拖动进度更迅捷）
     let playlist_path = input.output_dir.join("index.m3u8");
     args.extend([
         "-f".into(),
         "hls".into(),
         "-hls_time".into(),
-        "3".into(),
+        "2".into(),
         "-hls_list_size".into(),
         "0".into(),
         "-hls_playlist_type".into(),
@@ -393,6 +444,7 @@ mod tests {
             target: &target,
             acceleration: AccelerationMethod::None,
             vaapi_device: None,
+            vaapi_full_hwdecode: false,
         });
         assert!(args.windows(2).any(|w| w == ["-c:v", "copy"]));
         assert!(args.windows(2).any(|w| w == ["-c:a", "aac"]));
@@ -424,6 +476,7 @@ mod tests {
             target: &target,
             acceleration: AccelerationMethod::None,
             vaapi_device: None,
+            vaapi_full_hwdecode: false,
         });
         assert!(args.windows(2).any(|w| w == ["-c:v", "copy"]));
         assert!(args.windows(2).any(|w| w == ["-tag:v", "hvc1"]));
@@ -446,7 +499,8 @@ mod tests {
             allow_software_fallback: true,
         };
         let dir = PathBuf::from("/tmp/job3");
-        let args = build_hls_ffmpeg_args(&FfmpegBuildInput {
+        // 全链路 VAAPI 硬解 + scale_vaapi
+        let full_args = build_hls_ffmpeg_args(&FfmpegBuildInput {
             source_url: "http://192.168.9.165:8077/video.mkv",
             source_headers: &[],
             source_video_codec: Some("hevc"),
@@ -454,10 +508,26 @@ mod tests {
             target: &target,
             acceleration: AccelerationMethod::Vaapi,
             vaapi_device: Some("/dev/dri/renderD128"),
+            vaapi_full_hwdecode: true,
         });
-        assert!(args.windows(2).any(|w| w == ["-vaapi_device", "/dev/dri/renderD128"]));
-        assert!(args.windows(2).any(|w| w == ["-c:v", "h264_vaapi"]));
-        assert!(args.windows(2).any(|w| w == ["-rc_mode", "CQP"]));
-        assert!(args.windows(2).any(|w| w == ["-ss", "30.000"]));
+        assert!(full_args.windows(2).any(|w| w == ["-hwaccel", "vaapi"]));
+        assert!(full_args.iter().any(|a| a.contains("scale_vaapi=")));
+        assert!(full_args.windows(2).any(|w| w == ["-c:v", "h264_vaapi"]));
+        assert!(full_args.windows(2).any(|w| w == ["-ss", "30.000"]));
+
+        // 混合 VAAPI 回退路径（CPU 解码 + hwupload）
+        let hybrid_args = build_hls_ffmpeg_args(&FfmpegBuildInput {
+            source_url: "http://192.168.9.165:8077/video.mkv",
+            source_headers: &[],
+            source_video_codec: Some("hevc"),
+            output_dir: &dir,
+            target: &target,
+            acceleration: AccelerationMethod::Vaapi,
+            vaapi_device: Some("/dev/dri/renderD128"),
+            vaapi_full_hwdecode: false,
+        });
+        assert!(hybrid_args.windows(2).any(|w| w == ["-vaapi_device", "/dev/dri/renderD128"]));
+        assert!(hybrid_args.iter().any(|a| a.contains("hwupload")));
+        assert!(hybrid_args.windows(2).any(|w| w == ["-rc_mode", "CQP"]));
     }
 }

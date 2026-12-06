@@ -1,7 +1,9 @@
 //! 应用全局运行态（AppState）：汇总存储层、三方媒体服务器适配器、转码客户端、活跃会话与文件管理器。
 
 use smp_adapters::{build_safe_http_client, MediaServerAdapter};
-use smp_core::{AppResult, MediaItem, MediaServerType, MediaSource, PlaybackSession};
+use smp_core::{
+    AppResult, HardwareReport, MediaItem, MediaServerType, MediaSource, PlaybackSession,
+};
 use smp_emby::EmbyAdapter;
 use smp_jellyfin::JellyfinAdapter;
 use smp_plex::PlexAdapter;
@@ -62,6 +64,8 @@ impl RateLimiter {
     }
 }
 
+type ItemDetailCache = Arc<RwLock<HashMap<(Uuid, String), (Instant, MediaItem)>>>;
+
 #[derive(Clone)]
 pub struct AppState {
     pub storage: Storage,
@@ -73,6 +77,10 @@ pub struct AppState {
     pub transcoder: TranscoderClient,
     pub stream_http: reqwest::Client,
     pub sessions: Arc<RwLock<HashMap<Uuid, ActivePlaybackSession>>>,
+    /// 媒体详情短时内存缓存（120s），避免切画质/切音轨时重复向上游服务器请求详情
+    pub item_detail_cache: ItemDetailCache,
+    /// 硬件探测结果短时缓存（30s），避免每次切画质阻塞等待转码器 /hardware
+    pub hardware_cache: Arc<RwLock<Option<(Instant, HardwareReport)>>>,
     pub auth_rate_limiter: RateLimiter,
     pub fframes: FframesExtension,
     pub file_manager: FileManager,
@@ -110,6 +118,8 @@ impl AppState {
             // Long timeout for proxied Direct Play video streams (supports multi-hour movies)
             stream_http: build_safe_http_client(3600)?,
             sessions: Arc::new(RwLock::new(HashMap::new())),
+            item_detail_cache: Arc::new(RwLock::new(HashMap::new())),
+            hardware_cache: Arc::new(RwLock::new(None)),
             auth_rate_limiter: RateLimiter::new(20, Duration::from_secs(60)),
             fframes,
             file_manager,

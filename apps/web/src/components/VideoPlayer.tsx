@@ -222,12 +222,12 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
 
           player.configure({
             streaming: {
-              bufferingGoal: 24,
-              rebufferingGoal: 2,
+              bufferingGoal: 18,
+              rebufferingGoal: 1,
               retryParameters: {
                 maxAttempts: 6,
-                baseDelay: 500,
-                backoffFactor: 1.5,
+                baseDelay: 350,
+                backoffFactor: 1.4,
               },
             },
           });
@@ -352,7 +352,12 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       setErrorMsg(null);
       const resumePos = effectiveTime;
       const prevSessionId = session.session_id;
+      const hadTranscode = Boolean(session.transcode_job_id);
       try {
+        // 若当前会话正在运行转码/封装任务，先立即释放旧 FFmpeg 与核显/带宽，再启动新画质
+        if (hadTranscode) {
+          await api.stopPlayback(prevSessionId, resumePos).catch(() => {});
+        }
         const nextSession = await api.startPlayback({
           server_id: item.server_id,
           external_item_id: item.external_id,
@@ -370,7 +375,9 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           start_position_secs: resumePos,
           capabilities,
         });
-        void api.stopPlayback(prevSessionId, resumePos);
+        if (!hadTranscode) {
+          void api.stopPlayback(prevSessionId, resumePos);
+        }
         setSession(nextSession);
         setCurrentTime(nextSession.stream_type === 'hls' ? 0 : resumePos);
       } catch (err) {

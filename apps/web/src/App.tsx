@@ -16,6 +16,7 @@ import {
   List,
   Loader2,
   Play,
+  RefreshCw,
   Search,
   Server,
   Settings,
@@ -256,6 +257,41 @@ export const App: React.FC = () => {
       search: currentParent ? undefined : searchText,
       sortBy: nextSortBy,
       sortOrder: nextSortOrder,
+    });
+  };
+
+  // 播放器关闭后仅在后台静默刷新「继续观看」，避免触发整页转圈重拉所有服务器
+  const refreshResumeSilent = useCallback(async () => {
+    if (servers.length === 0) return;
+    try {
+      const resPage = await api.listMedia({ resume: true, limit: 12 });
+      setResumeItems(resPage.items);
+    } catch {
+      // ignore background refresh error
+    }
+  }, [servers.length]);
+
+  const handleRefreshLibraryNow = async () => {
+    const targetServerId =
+      parentTrail.length > 0
+        ? parentTrail[parentTrail.length - 1].serverId
+        : selectedLibrary?.server_id;
+    if (targetServerId) {
+      await api
+        .refreshLibrary(targetServerId, selectedLibrary?.external_id)
+        .catch(() => {});
+    }
+    const currentParent =
+      parentTrail.length > 0
+        ? {
+            id: parentTrail[parentTrail.length - 1].id,
+            serverId: parentTrail[parentTrail.length - 1].serverId,
+          }
+        : null;
+    void fetchBrowse({
+      library: currentParent ? null : selectedLibrary,
+      parent: currentParent,
+      search: currentParent ? undefined : searchText,
     });
   };
 
@@ -803,6 +839,15 @@ export const App: React.FC = () => {
                       </>
                     )}
                   </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleRefreshLibraryNow()}
+                    disabled={loading}
+                    className="smp-btn-ghost inline-flex shrink-0 items-center justify-center rounded-lg border p-1.5 text-xs font-medium transition disabled:opacity-50"
+                    title={t.files.scanLibrary}
+                  >
+                    <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+                  </button>
                 </div>
 
                 {/* 视图切换：海报网格 / 紧凑墙 / 详细列表 */}
@@ -962,7 +1007,7 @@ export const App: React.FC = () => {
           t={t}
           onClose={() => {
             setActivePlayback(null);
-            void loadCoreData();
+            void refreshResumeSilent();
           }}
         />
       )}

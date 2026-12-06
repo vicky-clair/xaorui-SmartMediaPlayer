@@ -15,11 +15,18 @@ use smp_core::{
     MediaItemType, MediaServerType, MediaSortBy, MediaSource, ParsedSmbTarget, ServerConnection,
     ServerInfo, ServerUser, SortOrder, SubtitleStream, UpdateMediaItemMetadata, VideoStream,
 };
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::process::{Child, Command};
+use tokio::sync::RwLock;
+use tokio::task::JoinSet;
 use uuid::Uuid;
+
+/// Samba 目录列表内存缓存 TTL（秒）；点击刷新或执行改名/删除时会立即失效。
+const SMB_DIR_CACHE_TTL: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct SmbCredsPayload {
@@ -84,12 +91,24 @@ pub struct SmbStreamProcess {
     pub _auth_guard: Option<TempAuthFile>,
 }
 
+type SmbDirCache = Arc<RwLock<HashMap<(String, String), (Instant, Vec<SmbEntry>)>>>;
+
 #[derive(Clone, Default)]
-pub struct SambaAdapter;
+pub struct SambaAdapter {
+    dir_cache: SmbDirCache,
+}
 
 impl SambaAdapter {
     pub fn new() -> AppResult<Self> {
-        Ok(Self)
+        Ok(Self {
+            dir_cache: Arc::new(RwLock::new(HashMap::new())),
+        })
+    }
+
+    /// 清除指定 Samba 服务器的所有目录缓存（在手动刷新或改名/删除后调用）。
+    async fn invalidate_cache(&self, base_url: &str) {
+        let mut guard = self.dir_cache.write().await;
+        guard.retain(|(b, _), _| b != base_url);
     }
 
     pub fn encode_id(rel_path: &str) -> String {
@@ -216,6 +235,17 @@ impl SambaAdapter {
         let target = validate_smb_url(base_url)?;
         let full_sub = Self::full_share_subpath(&target, rel_dir)?;
         let clean_rel = sanitize_smb_rel_path(rel_dir)?;
+
+        let cache_key = (base_url.to_string(), clean_rel.clone());
+        {
+            let guard = self.dir_cache.read().await;
+            if let Some((ts, cached)) = guard.get(&cache_key) {
+                if ts.elapsed() < SMB_DIR_CACHE_TTL {
+                    return Ok(cached.clone());
+                }
+            }
+        }
+
         let smb_cmd = if full_sub.is_empty() {
             "ls".to_string()
         } else {
@@ -224,7 +254,17 @@ impl SambaAdapter {
         };
 
         let stdout = Self::run_smb_cmd(&target, creds, &smb_cmd).await?;
-        Ok(parse_smb_ls_output(&stdout, &clean_rel))
+        let parsed = parse_smb_ls_output(&stdout, &clean_rel);
+
+        {
+            let mut guard = self.dir_cache.write().await;
+            if guard.len() > 512 {
+                guard.retain(|_, (ts, _)| ts.elapsed() < SMB_DIR_CACHE_TTL);
+            }
+            guard.insert(cache_key, (Instant::now(), parsed.clone()));
+        }
+
+        Ok(parsed)
     }
 
     /// 打开 SMB 远端文件的流式读取子进程，供 HTTP Direct Play 代理与内部转码桥接使用。
@@ -291,25 +331,48 @@ impl SambaAdapter {
     ) -> AppResult<Vec<SmbEntry>> {
         let creds = Self::parse_creds(&conn.access_token);
         let mut out = Vec::new();
-        let mut queue: Vec<(String, usize)> = vec![(sanitize_smb_rel_path(start_dir)?, 0)];
-        while let Some((dir, depth)) = queue.pop() {
-            let entries = match self.list_dir(&conn.server.base_url, &creds, &dir).await {
-                Ok(v) => v,
-                Err(_) if depth > 0 => continue,
-                Err(e) => return Err(e),
-            };
-            for ent in entries {
-                if ent.is_dir {
-                    if depth < max_depth {
-                        queue.push((ent.rel_path, depth + 1));
-                    }
-                } else if is_video_filename(&ent.name) {
-                    out.push(ent);
-                }
-            }
-            if out.len() >= 500 {
+        let mut current_level: Vec<String> = vec![sanitize_smb_rel_path(start_dir)?];
+
+        for depth in 0..=max_depth {
+            if current_level.is_empty() || out.len() >= 500 {
                 break;
             }
+            let mut next_level = Vec::new();
+            // 每层按最多 4 个并发目录任务扫描，大幅降低首次扫描延迟
+            for chunk in current_level.chunks(4) {
+                let mut set = JoinSet::new();
+                for dir in chunk {
+                    let adapter = self.clone();
+                    let base = conn.server.base_url.clone();
+                    let c = creds.clone();
+                    let d = dir.clone();
+                    set.spawn(async move { adapter.list_dir(&base, &c, &d).await });
+                }
+                while let Some(joined) = set.join_next().await {
+                    let res = match joined {
+                        Ok(r) => r,
+                        Err(_) => continue,
+                    };
+                    let entries = match res {
+                        Ok(v) => v,
+                        Err(_) if depth > 0 => continue,
+                        Err(e) => return Err(e),
+                    };
+                    for ent in entries {
+                        if ent.is_dir {
+                            if depth < max_depth {
+                                next_level.push(ent.rel_path);
+                            }
+                        } else if is_video_filename(&ent.name) {
+                            out.push(ent);
+                        }
+                    }
+                }
+                if out.len() >= 500 {
+                    break;
+                }
+            }
+            current_level = next_level;
         }
         Ok(out)
     }
@@ -671,6 +734,7 @@ impl MediaServerAdapter for SambaAdapter {
         let new_full = Self::full_share_subpath(&target, &new_rel)?.replace('/', "\\");
         Self::run_smb_cmd(&target, &creds, &format!("rename \"{old_full}\" \"{new_full}\""))
             .await?;
+        self.invalidate_cache(&conn.server.base_url).await;
 
         let new_id = Self::encode_id(&new_rel);
         self.get_media_item(conn, &new_id).await
@@ -695,6 +759,16 @@ impl MediaServerAdapter for SambaAdapter {
         {
             Self::run_smb_cmd(&target, &creds, &format!("deltree \"{full_sub}\"")).await?;
         }
+        self.invalidate_cache(&conn.server.base_url).await;
+        Ok(())
+    }
+
+    async fn refresh_library(
+        &self,
+        conn: &ServerConnection,
+        _library_id: Option<&str>,
+    ) -> AppResult<()> {
+        self.invalidate_cache(&conn.server.base_url).await;
         Ok(())
     }
 }

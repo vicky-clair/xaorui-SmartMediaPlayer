@@ -22,8 +22,16 @@ use smp_core::{
     MediaItemType, MediaServerType, MediaSortBy, MediaSource, ServerConnection, ServerInfo,
     ServerUser, SortOrder, SubtitleStream, UpdateMediaItemMetadata, VideoStream,
 };
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::RwLock;
+use tokio::task::JoinSet;
 use url::Url;
 use uuid::Uuid;
+
+/// WebDAV 目录列表内存缓存 TTL（秒）；手动刷新或改名/删除后立即失效。
+const DAV_DIR_CACHE_TTL: Duration = Duration::from_secs(60);
 
 const PROPFIND_BODY: &str = r#"<?xml version="1.0" encoding="utf-8"?>
 <d:propfind xmlns:d="DAV:">
@@ -52,16 +60,25 @@ struct DavEntry {
     modified_at: Option<DateTime<Utc>>,
 }
 
+type DavDirCache = Arc<RwLock<HashMap<(String, String), (Instant, Vec<DavEntry>)>>>;
+
 #[derive(Clone)]
 pub struct WebDavAdapter {
     http: reqwest::Client,
+    dir_cache: DavDirCache,
 }
 
 impl WebDavAdapter {
     pub fn new() -> AppResult<Self> {
         Ok(Self {
-            http: build_safe_http_client(25)?,
+            http: build_safe_http_client(12)?,
+            dir_cache: Arc::new(RwLock::new(HashMap::new())),
         })
+    }
+
+    async fn invalidate_cache(&self, base_url: &str) {
+        let mut guard = self.dir_cache.write().await;
+        guard.retain(|(b, _), _| b != base_url);
     }
 
     /// 将相对路径编码为 URL 安全的外部条目 ID（避免路径斜杠干扰路由段）。
@@ -152,6 +169,17 @@ impl WebDavAdapter {
         password: &str,
         depth: &str,
     ) -> AppResult<Vec<DavEntry>> {
+        let current_rel = sanitize_rel_path(rel_dir)?;
+        let cache_key = (base_url.to_string(), current_rel.clone());
+        if depth == "1" {
+            let guard = self.dir_cache.read().await;
+            if let Some((ts, cached)) = guard.get(&cache_key) {
+                if ts.elapsed() < DAV_DIR_CACHE_TTL {
+                    return Ok(cached.clone());
+                }
+            }
+        }
+
         let target_url = Self::join_url(base_url, rel_dir, true)?;
         let base_parsed = validate_server_url(base_url)?;
         let base_path_prefix = percent_decode(base_parsed.path())
@@ -195,10 +223,16 @@ impl WebDavAdapter {
             .await
             .map_err(|e| AppError::Upstream(format!("failed reading WebDAV XML: {e}")))?;
 
-        let current_rel = sanitize_rel_path(rel_dir)?;
         let mut entries = parse_multistatus_xml(&xml, &base_path_prefix);
         // 过滤掉 PROPFIND 返回的当前目录自身条目
         entries.retain(|e| e.rel_path != current_rel);
+        if depth == "1" {
+            let mut guard = self.dir_cache.write().await;
+            if guard.len() > 512 {
+                guard.retain(|_, (ts, _)| ts.elapsed() < DAV_DIR_CACHE_TTL);
+            }
+            guard.insert(cache_key, (Instant::now(), entries.clone()));
+        }
         Ok(entries)
     }
 
@@ -210,28 +244,48 @@ impl WebDavAdapter {
     ) -> AppResult<Vec<DavEntry>> {
         let creds = Self::parse_creds(&conn.access_token);
         let mut out = Vec::new();
-        let mut queue: Vec<(String, usize)> = vec![(sanitize_rel_path(start_dir)?, 0)];
-        while let Some((dir, depth)) = queue.pop() {
-            let entries = match self
-                .propfind(&conn.server.base_url, &dir, &creds.username, &creds.password, "1")
-                .await
-            {
-                Ok(v) => v,
-                Err(_) if depth > 0 => continue,
-                Err(e) => return Err(e),
-            };
-            for ent in entries {
-                if ent.is_dir {
-                    if depth < max_depth {
-                        queue.push((ent.rel_path, depth + 1));
-                    }
-                } else if is_video_filename(&ent.name) {
-                    out.push(ent);
-                }
-            }
-            if out.len() >= 500 {
+        let mut current_level: Vec<String> = vec![sanitize_rel_path(start_dir)?];
+
+        for depth in 0..=max_depth {
+            if current_level.is_empty() || out.len() >= 500 {
                 break;
             }
+            let mut next_level = Vec::new();
+            for chunk in current_level.chunks(4) {
+                let mut set = JoinSet::new();
+                for dir in chunk {
+                    let adapter = self.clone();
+                    let base = conn.server.base_url.clone();
+                    let u = creds.username.clone();
+                    let p = creds.password.clone();
+                    let d = dir.clone();
+                    set.spawn(async move { adapter.propfind(&base, &d, &u, &p, "1").await });
+                }
+                while let Some(joined) = set.join_next().await {
+                    let res = match joined {
+                        Ok(r) => r,
+                        Err(_) => continue,
+                    };
+                    let entries = match res {
+                        Ok(v) => v,
+                        Err(_) if depth > 0 => continue,
+                        Err(e) => return Err(e),
+                    };
+                    for ent in entries {
+                        if ent.is_dir {
+                            if depth < max_depth {
+                                next_level.push(ent.rel_path);
+                            }
+                        } else if is_video_filename(&ent.name) {
+                            out.push(ent);
+                        }
+                    }
+                }
+                if out.len() >= 500 {
+                    break;
+                }
+            }
+            current_level = next_level;
         }
         Ok(out)
     }
@@ -655,6 +709,7 @@ impl MediaServerAdapter for WebDavAdapter {
             )));
         }
         let new_id = Self::encode_id(&new_rel);
+        self.invalidate_cache(&conn.server.base_url).await;
         self.get_media_item(conn, &new_id).await
     }
 
@@ -689,6 +744,16 @@ impl MediaServerAdapter for WebDavAdapter {
                 resp.status()
             )));
         }
+        self.invalidate_cache(&conn.server.base_url).await;
+        Ok(())
+    }
+
+    async fn refresh_library(
+        &self,
+        conn: &ServerConnection,
+        _library_id: Option<&str>,
+    ) -> AppResult<()> {
+        self.invalidate_cache(&conn.server.base_url).await;
         Ok(())
     }
 }

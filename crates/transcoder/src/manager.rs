@@ -245,7 +245,7 @@ impl TranscodeManager {
                     ));
                 }
             }
-            tokio::time::sleep(Duration::from_millis(150)).await;
+            tokio::time::sleep(Duration::from_millis(60)).await;
         }
 
         self.get_job(job_id)
@@ -262,18 +262,46 @@ impl TranscodeManager {
         vaapi_device: Option<String>,
         mut cancel_rx: oneshot::Receiver<()>,
     ) {
-        let first_attempt = self
+        let try_full_vaapi = initial_accel == AccelerationMethod::Vaapi
+            && req.target.mode == PlaybackMethod::Transcode
+            && !req.target.burn_in_subtitle;
+
+        let mut attempt = self
             .spawn_ffmpeg_once(
                 job_id,
                 &req,
                 &output_dir,
                 initial_accel,
                 vaapi_device.as_deref(),
+                try_full_vaapi,
                 &mut cancel_rx,
             )
             .await;
 
-        match first_attempt {
+        // 若全链路 VAAPI 硬解失败（如罕见色彩格式/Profile），优先回退至混合 VAAPI（CPU 解码 + GPU 编码）
+        if let AttemptOutcome::Failed(_, ref err_msg) = attempt {
+            if try_full_vaapi {
+                warn!(
+                    job_id = %job_id,
+                    error = %err_msg,
+                    "Full VAAPI hwdecode pipeline failed; retrying with hybrid VAAPI (CPU decode + GPU encode)"
+                );
+                let _ = clean_directory_contents(&output_dir).await;
+                attempt = self
+                    .spawn_ffmpeg_once(
+                        job_id,
+                        &req,
+                        &output_dir,
+                        AccelerationMethod::Vaapi,
+                        vaapi_device.as_deref(),
+                        false,
+                        &mut cancel_rx,
+                    )
+                    .await;
+            }
+        }
+
+        match attempt {
             AttemptOutcome::Completed => {
                 self.update_job(job_id, |j| {
                     j.status = TranscodeStatus::Completed;
@@ -324,6 +352,7 @@ impl TranscodeManager {
                             &output_dir,
                             AccelerationMethod::Software,
                             None,
+                            false,
                             &mut cancel_rx,
                         )
                         .await
@@ -369,6 +398,7 @@ impl TranscodeManager {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn spawn_ffmpeg_once(
         &self,
         job_id: Uuid,
@@ -376,6 +406,7 @@ impl TranscodeManager {
         output_dir: &Path,
         accel: AccelerationMethod,
         vaapi_device: Option<&str>,
+        vaapi_full_hwdecode: bool,
         cancel_rx: &mut oneshot::Receiver<()>,
     ) -> AttemptOutcome {
         let args = build_hls_ffmpeg_args(&FfmpegBuildInput {
@@ -386,6 +417,7 @@ impl TranscodeManager {
             target: &req.target,
             acceleration: accel,
             vaapi_device,
+            vaapi_full_hwdecode,
         });
 
         info!(
@@ -393,6 +425,7 @@ impl TranscodeManager {
             session_id = %req.session_id,
             mode = ?req.target.mode,
             accel = ?accel,
+            vaapi_full_hwdecode = vaapi_full_hwdecode,
             source = %redact_url(&req.source_url),
             "Starting FFmpeg transcode/remux process"
         );

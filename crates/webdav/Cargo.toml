@@ -13,10 +13,10 @@ serde.workspace = true
 serde_json.workspace = true
 smp-adapters.workspace = true
 smp-core.workspace = true
+tokio.workspace = true
 tracing.workspace = true
 url.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
 axum.workspace = true
-tokio.workspace = true
