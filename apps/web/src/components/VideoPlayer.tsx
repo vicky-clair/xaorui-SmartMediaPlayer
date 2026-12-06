@@ -309,6 +309,14 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           shakaRef.current = player;
 
           player.configure({
+            manifest: {
+              retryParameters: {
+                maxAttempts: 6,
+                baseDelay: 500,
+                backoffFactor: 1.5,
+                timeout: 30000,
+              },
+            },
             streaming: {
               bufferingGoal: 18,
               rebufferingGoal: 1,
@@ -319,6 +327,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                 maxAttempts: 6,
                 baseDelay: 350,
                 backoffFactor: 1.4,
+                timeout: 30000,
               },
             },
           });
@@ -353,14 +362,28 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
             setErrorMsg(t.player.shakaError(String(detail?.code ?? 'unknown')));
           });
 
-          try {
-            await player.load(session.playback_url);
-            if (attachEpochRef.current === myEpoch && shakaRef.current === player) {
-              await video.play().catch(() => {});
+          // 对超大文件 -ss 定位首片尚未完全就绪导致的瞬时 404 (Shaka 1001) 自动平滑重试最多 2 次
+          for (let attempt = 0; attempt < 3; attempt += 1) {
+            if (attachEpochRef.current !== myEpoch || shakaRef.current !== player) {
+              break;
             }
-          } catch (err) {
-            if (attachEpochRef.current === myEpoch && shakaRef.current === player) {
+            try {
+              await player.load(session.playback_url);
+              if (attachEpochRef.current === myEpoch && shakaRef.current === player) {
+                await video.play().catch(() => {});
+              }
+              break;
+            } catch (err) {
+              if (attachEpochRef.current !== myEpoch || shakaRef.current !== player) {
+                break;
+              }
               const errCode = (err as { code?: number })?.code;
+              const errData = (err as { data?: unknown[] })?.data;
+              const httpStatus = Array.isArray(errData) ? Number(errData[1]) : 0;
+              if (errCode === 1001 && httpStatus === 404 && attempt < 2) {
+                await new Promise((r) => window.setTimeout(r, 1500));
+                continue;
+              }
               if (
                 (errCode === 3014 || errCode === 3015) &&
                 sessionRef.current.decision.method === 'remux' &&
@@ -378,11 +401,12 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                   maxBitrateKbps: 8000,
                   startPositionSecs: resumeAt,
                 });
-                return;
+                break;
               }
               setErrorMsg(
                 t.player.hlsLoadError(err instanceof Error ? err.message : String(err)),
               );
+              break;
             }
           }
         } else if (video.canPlayType('application/vnd.apple.mpegurl')) {

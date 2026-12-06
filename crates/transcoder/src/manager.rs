@@ -275,10 +275,9 @@ impl TranscodeManager {
             .await;
         });
 
-        // Wait up to 10 seconds for index.m3u8 to become ready (containing at least one segment)
-        // so the browser/Shaka player gets an immediately playable HLS manifest!
+        // 等待最多 25 秒直到 index.m3u8 写出首个切片（常规影片 ~0.3s 即返回，超大 FLV 拖拽定位亦有充裕时间）
         let playlist_path = output_dir.join("index.m3u8");
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(25);
         while tokio::time::Instant::now() < deadline {
             if let Ok(content) = tokio::fs::read_to_string(&playlist_path).await {
                 if content.contains("#EXTINF:") {
@@ -297,7 +296,7 @@ impl TranscodeManager {
                     ));
                 }
             }
-            tokio::time::sleep(Duration::from_millis(60)).await;
+            tokio::time::sleep(Duration::from_millis(80)).await;
         }
 
         self.get_job(job_id)
@@ -652,12 +651,53 @@ impl TranscodeManager {
             .transcode_dir
             .join(job_id.to_string())
             .join(filename);
-        if !path.exists() {
-            return Err(AppError::NotFound(format!(
-                "segment '{filename}' not ready"
-            )));
+
+        // 若任务仍在运行且请求的是 index.m3u8（超大 FLV 拖拽首片可能超过 start_job 等待窗口），
+        // 在此处平滑长轮询等待首片生成，避免立刻返回 404 导致浏览器抛出 Shaka Error 1001。
+        let is_manifest = filename == "index.m3u8";
+        let wait_limit = if is_manifest {
+            Duration::from_secs(20)
+        } else {
+            Duration::from_secs(3)
+        };
+        let deadline = tokio::time::Instant::now() + wait_limit;
+
+        loop {
+            let ready = if is_manifest {
+                tokio::fs::read_to_string(&path)
+                    .await
+                    .map(|c| c.contains("#EXTINF:"))
+                    .unwrap_or(false)
+            } else {
+                path.exists()
+            };
+            if ready {
+                return Ok(path);
+            }
+
+            let still_active = {
+                let guard = self.jobs.read().await;
+                guard.get(&job_id).map(|rec| {
+                    matches!(
+                        rec.job.status,
+                        TranscodeStatus::Queued
+                            | TranscodeStatus::Preparing
+                            | TranscodeStatus::Running
+                    )
+                })
+            };
+
+            match still_active {
+                Some(true) if tokio::time::Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                _ => {
+                    return Err(AppError::NotFound(format!(
+                        "segment '{filename}' not ready"
+                    )));
+                }
+            }
         }
-        Ok(path)
     }
 
     /// Extracts or converts a subtitle track to WebVTT with caching in `cache/transcode/subtitles`.
