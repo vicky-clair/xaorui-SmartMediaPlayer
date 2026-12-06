@@ -1577,11 +1577,14 @@ async fn serve_session_subtitle(
                 if let Ok(resp) = req.send().await {
                     if resp.status().is_success() {
                         if let Ok(text) = resp.text().await {
-                            if text.trim_start().starts_with("WEBVTT") {
+                            // 剔除 UTF-8 BOM（\u{feff}）：Jellyfin/Emby 输出的 Stream.vtt 开头常带 BOM，
+                            // Rust 的 trim_start() 不会去除 \u{feff}，必须显式 strip。
+                            let stripped = text.trim_start_matches('\u{feff}');
+                            if stripped.trim_start().starts_with("WEBVTT") {
                                 return (
                                     StatusCode::OK,
                                     [(header::CONTENT_TYPE, "text/vtt; charset=utf-8")],
-                                    text,
+                                    stripped.to_string(),
                                 )
                                     .into_response();
                             }
@@ -1595,18 +1598,20 @@ async fn serve_session_subtitle(
                                 })
                                 .await
                             {
-                                return (
-                                    StatusCode::OK,
-                                    [(header::CONTENT_TYPE, "text/vtt; charset=utf-8")],
-                                    vtt,
-                                )
-                                    .into_response();
+                                if vtt.contains("-->") {
+                                    return (
+                                        StatusCode::OK,
+                                        [(header::CONTENT_TYPE, "text/vtt; charset=utf-8")],
+                                        vtt,
+                                    )
+                                        .into_response();
+                                }
                             }
-                            if text.contains("-->") {
+                            if stripped.contains("-->") {
                                 return (
                                     StatusCode::OK,
                                     [(header::CONTENT_TYPE, "text/vtt; charset=utf-8")],
-                                    srt_to_webvtt(&text),
+                                    srt_to_webvtt(stripped),
                                 )
                                     .into_response();
                             }
@@ -1983,6 +1988,9 @@ mod tests {
         assert!(vtt.starts_with("WEBVTT\n\n"));
         assert!(vtt.contains("00:00:01.250 --> 00:00:04.500"));
         assert!(vtt.contains("你好世界"));
+
+        let bom_vtt = "\u{feff}WEBVTT\r\n\r\n00:00:01.000 --> 00:00:03.000\r\n弹幕测试\r\n";
+        assert!(bom_vtt.trim_start_matches('\u{feff}').trim_start().starts_with("WEBVTT"));
 
         assert!(constant_time_eq("secret-token", "secret-token"));
         assert!(!constant_time_eq("secret-token", "secret-tokeN"));

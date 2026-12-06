@@ -35,11 +35,12 @@ export function parseWebVtt(raw: string): VttCue[] {
       .map((l) => l.trimEnd())
       .filter((l) => l.length > 0);
     if (lines.length === 0) continue;
+    const headerUpper = lines[0].toUpperCase();
     if (
-      lines[0].startsWith('WEBVTT') ||
-      lines[0].startsWith('NOTE') ||
-      lines[0].startsWith('STYLE') ||
-      lines[0].startsWith('REGION')
+      headerUpper.startsWith('WEBVTT') ||
+      headerUpper.startsWith('NOTE') ||
+      headerUpper.startsWith('STYLE') ||
+      headerUpper.startsWith('REGION')
     ) {
       continue;
     }
@@ -70,12 +71,17 @@ export function parseWebVtt(raw: string): VttCue[] {
 export function activeCuesAt(cues: VttCue[], currentTime: number, offsetSecs: number): string[] {
   const t = currentTime - offsetSecs;
   const out: string[] = [];
+  const seen = new Set<string>();
   for (const cue of cues) {
     if (t >= cue.start && t <= cue.end) {
-      out.push(cue.text);
+      // 对直播弹幕等高并发重叠字幕去重并限制同时显示行数，避免铺满屏幕
+      if (!seen.has(cue.text)) {
+        seen.add(cue.text);
+        out.push(cue.text);
+      }
     }
   }
-  return out;
+  return out.length > 5 ? out.slice(-5) : out;
 }
 
 export function formatTime(secs: number): string {
