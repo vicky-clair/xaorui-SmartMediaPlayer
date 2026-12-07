@@ -228,10 +228,13 @@ export const api = {
     }),
 
   reportProgress: (sessionId: string, position_secs: number, is_paused: boolean) =>
-    request<{ ok: boolean }>(`/api/v1/playback/sessions/${sessionId}/progress`, {
-      method: 'POST',
-      body: JSON.stringify({ position_secs, is_paused }),
-    }),
+    request<{ ok: boolean; job_alive?: boolean }>(
+      `/api/v1/playback/sessions/${sessionId}/progress`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ position_secs, is_paused }),
+      },
+    ),
 
   stopPlayback: (sessionId: string, positionSecs?: number) => {
     const qs = positionSecs != null ? `?position_secs=${positionSecs.toFixed(2)}` : '';

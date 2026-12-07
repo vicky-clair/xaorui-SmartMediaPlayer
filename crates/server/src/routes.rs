@@ -1246,6 +1246,13 @@ async fn report_playback_progress(
         })
         .await;
 
+    // 同步刷新关联转码任务的 last_accessed，避免长时间暂停时分片目录被 30 分钟定时器提前清理
+    let job_alive = if let Some(job_id) = active.session.transcode_job_id {
+        state.transcoder.get_job(job_id).await.is_ok()
+    } else {
+        true
+    };
+
     if let Ok(conn) = state
         .storage
         .get_server_connection(active.session.server_id)
@@ -1269,7 +1276,7 @@ async fn report_playback_progress(
         let _ = adapter.report_playback_progress(&conn, &report).await;
     }
 
-    Json(json!({ "ok": true })).into_response()
+    Json(json!({ "ok": true, "job_alive": job_alive })).into_response()
 }
 
 #[derive(Deserialize, Default)]

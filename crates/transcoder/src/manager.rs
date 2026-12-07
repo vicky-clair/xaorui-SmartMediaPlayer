@@ -1039,6 +1039,9 @@ impl TranscodeManager {
         }
 
         for dir in dirs_to_delete {
+            if !dir.exists() {
+                continue;
+            }
             if let Err(e) = tokio::fs::remove_dir_all(&dir).await {
                 warn!(path = %dir.display(), error = %e, "Failed removing expired transcode dir");
             }

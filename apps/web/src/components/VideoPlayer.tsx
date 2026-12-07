@@ -108,6 +108,18 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   const attachEpochRef = useRef<number>(0);
   const seekOpIdRef = useRef<number>(0);
   const mseFallbackTriedRef = useRef<boolean>(false);
+  const sessionRecoveryTriedRef = useRef<boolean>(false);
+  const jobExpiredRef = useRef<boolean>(false);
+  const selectedQualityRef = useRef<string>('auto');
+  const qualityOptionsRef = useRef<
+    {
+      id: string;
+      label: string;
+      forceMethod?: PlaybackMethod;
+      maxHeight?: number;
+      maxBitrateKbps?: number;
+    }[]
+  >([]);
   const restartSessionRef = useRef<
     ((opts: {
       audioStreamIndex?: number;
@@ -210,6 +222,9 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     ],
     [t.player.qAuto, t.player.qRemux],
   );
+
+  selectedQualityRef.current = selectedQuality;
+  qualityOptionsRef.current = qualityOptions;
 
   const showOsd = useCallback((msg: string) => {
     setOsdText(msg);
@@ -339,6 +354,28 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
             }
             const detail = (evt as CustomEvent).detail;
             const code = Number(detail?.code ?? 0);
+            // 长时间暂停/电脑休眠后若旧 HLS 任务或会话已过期（Shaka 1001 404/断连），自动从当前进度无感重建续播
+            if (
+              code === 1001 &&
+              sessionRef.current.server_id !== 'fframes-studio' &&
+              !sessionRecoveryTriedRef.current &&
+              restartSessionRef.current
+            ) {
+              sessionRecoveryTriedRef.current = true;
+              jobExpiredRef.current = false;
+              const resumeAt =
+                (sessionRef.current.start_position_secs || 0) + currentTimeRef.current;
+              const curQ = qualityOptionsRef.current.find(
+                (q) => q.id === selectedQualityRef.current,
+              );
+              void restartSessionRef.current({
+                forceMethod: curQ?.forceMethod,
+                maxHeight: curQ?.maxHeight,
+                maxBitrateKbps: curQ?.maxBitrateKbps,
+                startPositionSecs: resumeAt,
+              });
+              return;
+            }
             // 若 Remux 模式下遇到 MSE 解码/缓冲异常（3014/3015），自动静默切换 1080p 转码重试一次
             if (
               (code === 3014 || code === 3015) &&
@@ -471,18 +508,38 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     };
   }, [selectedSubIdx, session.session_id, session.subtitles, session.decision.subtitle_mode]);
 
-  // Periodic progress reporting (every 10s; skipped for local/studio clips)
+  // 周期性上报进度并保活转码任务（每 10s 及页面从休眠/后台切回前台时立即执行）
   useEffect(() => {
-    const id = window.setInterval(() => {
+    const ping = () => {
       const video = videoRef.current;
       if (!video || sessionRef.current.server_id === 'fframes-studio') return;
       const pos =
         sessionRef.current.stream_type === 'hls'
           ? (sessionRef.current.start_position_secs || 0) + video.currentTime
           : video.currentTime;
-      api.reportProgress(sessionRef.current.session_id, pos, video.paused).catch(() => {});
-    }, 10_000);
-    return () => window.clearInterval(id);
+      api
+        .reportProgress(sessionRef.current.session_id, pos, video.paused)
+        .then((res) => {
+          if (res && res.job_alive === false) {
+            jobExpiredRef.current = true;
+          }
+        })
+        .catch(() => {
+          // 会话因服务重启或过期失效时标记，待用户点击播放时自动原地重建
+          jobExpiredRef.current = true;
+        });
+    };
+    const id = window.setInterval(ping, 10_000);
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        ping();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.clearInterval(id);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
   }, []);
 
   // Cleanup session on unmount or page unload
@@ -789,13 +846,41 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     if (!v) return;
     setEndedOverlay(false);
     setAutoNextSecs(null);
-    if (v.paused) {
-      void v.play();
+    if (v.paused || errorMsg) {
+      // 若暂停过久导致后端会话/转码已失效，点击播放时自动在当前暂停秒数原地重建会话续播
+      if (
+        (jobExpiredRef.current || Boolean(v.error) || Boolean(errorMsg)) &&
+        sessionRef.current.server_id !== 'fframes-studio'
+      ) {
+        jobExpiredRef.current = false;
+        sessionRecoveryTriedRef.current = true;
+        const curQ = qualityOptions.find((q) => q.id === selectedQuality);
+        void restartSession({
+          forceMethod: curQ?.forceMethod,
+          maxHeight: curQ?.maxHeight,
+          maxBitrateKbps: curQ?.maxBitrateKbps,
+          startPositionSecs: effectiveTime,
+        });
+        wakeControls();
+        return;
+      }
+      void v.play().catch(() => {
+        if (sessionRef.current.server_id !== 'fframes-studio' && !sessionRecoveryTriedRef.current) {
+          sessionRecoveryTriedRef.current = true;
+          const curQ = qualityOptions.find((q) => q.id === selectedQuality);
+          void restartSession({
+            forceMethod: curQ?.forceMethod,
+            maxHeight: curQ?.maxHeight,
+            maxBitrateKbps: curQ?.maxBitrateKbps,
+            startPositionSecs: effectiveTime,
+          });
+        }
+      });
     } else {
       v.pause();
     }
     wakeControls();
-  }, [wakeControls]);
+  }, [effectiveTime, errorMsg, qualityOptions, restartSession, selectedQuality, wakeControls]);
 
   const seekRelative = useCallback(
     (delta: number) => {
@@ -1110,7 +1195,11 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
             onPause={() => setPlaying(false)}
             onEnded={handleVideoEnded}
             onWaiting={() => setBuffering(true)}
-            onPlaying={() => setBuffering(false)}
+            onPlaying={() => {
+              setBuffering(false);
+              sessionRecoveryTriedRef.current = false;
+              jobExpiredRef.current = false;
+            }}
             onCanPlay={() => setBuffering(false)}
             onLoadedMetadata={(e) => {
               const d = e.currentTarget.duration;
@@ -1129,6 +1218,27 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
             }}
             onError={() => {
               if (session.stream_type === 'native') {
+                // 原画直通长暂停或电脑休眠导致底层 HTTP 长连接断开时，自动从当前秒数重连续播一次
+                if (!sessionRecoveryTriedRef.current) {
+                  sessionRecoveryTriedRef.current = true;
+                  const resumeAt = currentTimeRef.current;
+                  if (session.server_id !== 'fframes-studio') {
+                    void restartSession({ startPositionSecs: resumeAt });
+                    return;
+                  }
+                  const v = videoRef.current;
+                  if (v) {
+                    v.src = session.playback_url;
+                    v.load();
+                    const seekAfterReload = () => {
+                      if (resumeAt > 0.5) v.currentTime = resumeAt;
+                      void v.play().catch(() => {});
+                      v.removeEventListener('loadedmetadata', seekAfterReload);
+                    };
+                    v.addEventListener('loadedmetadata', seekAfterReload);
+                    return;
+                  }
+                }
                 setErrorMsg(t.player.nativeError);
               }
             }}
