@@ -15,11 +15,21 @@
    - 浏览器原生支持源容器（MP4/WebM）与音视频编码，且无需图形字幕烧录或切换非默认内嵌音轨。
    - 后端经 `/api/v1/playback/sessions/{id}/stream` 执行无凭据 HTTP 206 Byte-Range 代理（支持 HTTP 上游与 Samba SMB 流），零转码开销。
 2. **Remux（无损封装）**
-   - 浏览器可硬解原始视频编码，但容器（MKV/FLV/TS/AVI 等）或音频（AC3/EAC3/DTS/TrueHD）不兼容。
-   - FFmpeg 执行 `-c:v copy`（HEVC/AV1/VP9 自动切换 fMP4 分片并写入 `hvc1` 标签），仅将不兼容音频转为 AAC 48kHz，输出 2 秒低延迟 HLS 交由 Shaka Player (MSE) 播放。
+   - 浏览器可硬解原始视频编码（且 Profile/色深兼容），但现代流式容器（MKV/FLV/TS/M2TS 等）或音频不兼容。
+   - FFmpeg 执行 `-c:v copy`（HEVC/AV1/VP9 自动切换 fMP4 分片并写入 `hvc1` 标签）。
+   - **HLS 音频安全转换**：仅对 AAC（TS/fMP4 均通用）与 MP3（仅 MPEG-TS）保留零拷贝；对 Opus/FLAC/Vorbis/AC3/EAC3/DTS/TrueHD/PCM 等音轨统一以极低 CPU 开销转为 48kHz 立体声 AAC 并启用 `-af aresample=async=1:first_pts=0`，避免浏览器 MSE 静音或报错。
 3. **Transcode（硬件加速转码 + 自动两级回退）**
-   - 浏览器无法解码源视频、超出分辨率/码率限制、或用户开启图形字幕烧录（PGS/VobSub）或手动选档（1080p/720p/480p）时触发。
-   - Intel VAAPI 优先走 **全链路硬解 + `scale_vaapi` 核显缩放 + `h264_vaapi` CQP**；若某片源硬解失败自动回退 **混合 VAAPI（CPU 解码 + `hwupload` + `h264_vaapi`）**；若硬件仍失败则平滑回退 **`libx264` 软编**并明确上报 `fallback_used=true`。
+   - 触发场景：
+     - 浏览器不支持源视频编码，或 H.264 属于浏览器无法硬/软解的 **High 4:4:4 / 4:2:2 / 10-bit（High 10）** Profile；
+     - 老旧封装容器（**AVI / RM / RMVB / WMV / ASF / OGG / MPG / VOB / 3GP**，返回原因码 `legacy_container_requires_transcode`），避免直接拷贝打包 B 帧与变帧率导致 Shaka 3015 或花屏卡顿；
+     - 超出分辨率/码率限制、图形字幕烧录（PGS/VobSub）或用户手动选档（1080p/720p/480p）。
+   - Intel VAAPI 智能分流：
+     - 主流硬解编码（H.264 8-bit 4:2:0 / HEVC / VP9 / MPEG-2）优先走 **全链路硬解 + `scale_vaapi` 核显缩放 + `h264_vaapi` CQP**；
+     - 对不支持硬件解码的编码或 Profile（如 **H.264 4:4:4/10-bit、RV40、MSMPEG4v3、WMV3、VC-1、MPEG-4/Xvid、AV1** 或未知编码）直接路由至 **混合 VAAPI（CPU 软解 + `hwupload` + `h264_vaapi` 核显编码）**，省去 2~5 秒无效硬件探测耗时；
+     - 若硬件仍失败则平滑回退 **`libx264` 软编**并明确上报 `fallback_used=true`。
+4. **Samba / WebDAV 文件型媒体源智能编码推断**
+   - 扩展视频识别覆盖 `rm/rmvb/asf/mpg/mpeg/vob/ogv/3gp/divx` 等老旧格式；
+   - 结合扩展名与文件名关键词（`HEVC/x265/Ma10p/Hi10p/AV1/Xvid/AC3/DTS/FLAC`）精确推断编码与色深，并对 MKV/TS/FLV 音频默认按 AAC 转码处理、对 AVI/RMVB/WMV 直接走混合 VAAPI 转码。
 
 ---
 
@@ -31,7 +41,7 @@
 
 ### 进度条拖拽与 HLS 跳转管线
 - **FFmpeg 侧**（`crates/transcoder/src/ffmpeg_args.rs`）：
-  - 统一使用 `-fflags +genpts`、`-probesize 1M`、`-analyzeduration 1000000`、`-avoid_negative_ts make_zero`、2 秒切片与 `-hls_flags independent_segments`（去除会导致首片前插入 `#EXT-X-DISCONTINUITY` 的 `+append_list`）。
+  - 统一使用 `-fflags +genpts+discardcorrupt`、`-probesize 5M`、`-analyzeduration 2000000`、`-max_muxing_queue_size 4096`、`-avoid_negative_ts make_zero`、2 秒切片与 `-hls_flags independent_segments`（去除会导致首片前插入 `#EXT-X-DISCONTINUITY` 的 `+append_list`），兼顾带大体积内嵌字体的动漫 MKV、老旧 RMVB/AVI/WMV 容错与超大 FLV 起播稳定。
   - 取消任务后 400ms 自动异步删除临时切片目录，且转码服务启动时自动清理残留孤儿 UUID 缓存目录（保留 `fframes/` 与 `subtitles/`）。
 - **前端播放器侧**（`apps/web/src/components/VideoPlayer.tsx`）：
   - 进度条支持鼠标按住拖拽、触屏滑动与点击定位，拖动过程实时预览目标时间。

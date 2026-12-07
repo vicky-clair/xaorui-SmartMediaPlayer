@@ -17,19 +17,26 @@ pub struct DecisionRequest {
     pub burn_in_subtitle: bool,
 }
 
-/// 标准化容器名称（如 m4v/mov -> mp4，matroska -> mkv）。
+/// 标准化容器名称（如 m4v/mov -> mp4，matroska -> mkv，rmvb -> rm，asf -> wmv）。
 pub fn normalize_container(raw: &str) -> String {
     let lower = raw.trim().to_ascii_lowercase();
     match lower.as_str() {
         "mp4" | "m4v" | "mov" | "mov,mp4,m4a,3gp,3g2,mj2" => "mp4".into(),
         "webm" => "webm".into(),
         "mkv" | "matroska" | "matroska,webm" => "mkv".into(),
-        "ts" | "m2ts" | "mpegts" => "mpegts".into(),
+        "ts" | "m2ts" | "mts" | "mpegts" => "mpegts".into(),
+        "flv" | "f4v" => "flv".into(),
+        "avi" | "divx" => "avi".into(),
+        "rm" | "rmvb" | "realmedia" => "rm".into(),
+        "wmv" | "asf" => "wmv".into(),
+        "ogg" | "ogv" | "ogm" => "ogg".into(),
+        "mpg" | "mpeg" | "vob" | "m2v" => "mpeg".into(),
+        "3gp" | "3g2" => "3gp".into(),
         other => other.to_string(),
     }
 }
 
-/// 标准化视频编码名称（如 avc1/x264 -> h264，h265/hvc1 -> hevc）。
+/// 标准化视频编码名称（如 avc1/x264 -> h264，h265/hvc1 -> hevc，xvid/divx -> mpeg4）。
 pub fn normalize_video_codec(raw: &str) -> String {
     let lower = raw.trim().to_ascii_lowercase();
     match lower.as_str() {
@@ -39,12 +46,12 @@ pub fn normalize_video_codec(raw: &str) -> String {
         "vp8" => "vp8".into(),
         "av1" | "av01" => "av1".into(),
         "mpeg2" | "mpeg2video" => "mpeg2".into(),
-        "mpeg4" | "xvid" | "divx" => "mpeg4".into(),
+        "mpeg4" | "xvid" | "divx" | "mp4v" => "mpeg4".into(),
         other => other.to_string(),
     }
 }
 
-/// 标准化音频编码名称（如 mp4a -> aac，dca -> dts）。
+/// 标准化音频编码名称（如 mp4a -> aac，dca -> dts，pcm_* -> pcm）。
 pub fn normalize_audio_codec(raw: &str) -> String {
     let lower = raw.trim().to_ascii_lowercase();
     match lower.as_str() {
@@ -57,7 +64,58 @@ pub fn normalize_audio_codec(raw: &str) -> String {
         "eac3" | "ec3" => "eac3".into(),
         "dts" | "dca" => "dts".into(),
         "truehd" => "truehd".into(),
+        "lpcm" => "pcm".into(),
+        other if other.starts_with("pcm_") => "pcm".into(),
         other => other.to_string(),
+    }
+}
+
+/// 校验视频编码的 Profile 与色深是否被桌面浏览器原生解码器支持。
+/// Chrome / Edge 无法原生播放 H.264 10-bit（High 10）、4:4:4（High 4:4:4 Predictive）与 4:2:2，
+/// 必须由服务端转码为标准 8-bit 4:2:0 H.264，避免黑屏或解码器崩溃。
+fn video_profile_supported_by_browser(
+    video_codec: &str,
+    video: Option<&smp_core::VideoStream>,
+) -> bool {
+    let Some(v) = video else {
+        return true;
+    };
+    if video_codec == "h264" {
+        if v.bit_depth.unwrap_or(8) > 8 {
+            return false;
+        }
+        if let Some(ref prof) = v.profile {
+            let p = prof.to_ascii_lowercase();
+            if p.contains("4:4:4")
+                || p.contains("444")
+                || p.contains("4:2:2")
+                || p.contains("422")
+                || p.contains("high 10")
+                || p.contains("high10")
+                || p.contains("hi10")
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// 判断封装容器是否适合无损拷贝（`-c:v copy`）重封装为 HLS。
+/// 老旧容器（avi/rm/wmv/ogg/mpeg/3gp）普遍存在打包 B 帧、非单调 DTS 或变帧率，
+/// 直接拷贝进 MPEG-TS 极易触发 Shaka 3015 或花屏卡顿，转码输出标准 HLS 反而更流畅稳定。
+fn container_supports_hls_remux(container: &str) -> bool {
+    !matches!(container, "avi" | "rm" | "wmv" | "ogg" | "mpeg" | "3gp")
+}
+
+/// 判断音频编码是否可安全 `-c:a copy` 写入 HLS 切片并被 Chrome/Edge MSE 稳定解码。
+/// Opus/FLAC/Vorbis/AC3/DTS/TrueHD/WMA/Cook 直接写入 MPEG-TS HLS 会导致静音或 MSE 报错，
+/// 在 Remux 阶段以极低 CPU 开销转为标准 AAC 即可保证所有非 MP4 视频声音正常。
+fn audio_safe_for_hls_copy(audio_codec: &str, use_fmp4: bool) -> bool {
+    match audio_codec {
+        "aac" => true,
+        "mp3" => !use_fmp4,
+        _ => false,
     }
 }
 
@@ -195,9 +253,25 @@ pub fn decide_playback(
         };
     }
 
-    // 3. Check video codec support
+    // 3. 校验浏览器视频编码及 Profile/色深支持（拦截 H.264 4:4:4 / 4:2:2 / 10-bit）
     let video_supported = client_supports_video(client_caps, &video_codec);
-    if !video_supported {
+    let profile_supported = video_profile_supported_by_browser(&video_codec, video);
+    if !video_supported || !profile_supported {
+        let explanation = if !video_supported {
+            format!(
+                "Client browser does not report support for video codec '{video_codec}'; transcoding to H.264 using {:?}.",
+                accel
+            )
+        } else {
+            let prof_desc = video
+                .and_then(|v| v.profile.as_deref())
+                .unwrap_or("non-standard profile");
+            let depth = video.and_then(|v| v.bit_depth).unwrap_or(8);
+            format!(
+                "Video '{video_codec}' ({prof_desc}, {depth}-bit) is not reliably decoded by desktop browsers; transcoding to standard 8-bit H.264 using {:?}.",
+                accel
+            )
+        };
         return PlaybackDecision {
             method: PlaybackMethod::Transcode,
             target_container: "hls".into(),
@@ -210,10 +284,7 @@ pub fn decide_playback(
             selected_subtitle_stream_index: selected_sub_idx,
             acceleration: accel,
             reason: DecisionReason::VideoCodecUnsupported,
-            explanation: format!(
-                "Client browser does not report support for video codec '{video_codec}'; transcoding to H.264 using {:?}.",
-                accel
-            ),
+            explanation,
         };
     }
 
@@ -303,8 +374,38 @@ pub fn decide_playback(
         };
     }
 
-    // Remux preserves the original encoded video stream without re-encoding!
-    let target_audio = if audio_ok { None } else { Some("aac".into()) };
+    // 老旧容器（如 AVI/RM/WMV/OGG/MPG）即使内含 H.264 也常有打包 B 帧或时间戳乱序，
+    // 未显式强制 Remux 时直接走硬件/软件转码生成规范 HLS 切片，显著降低卡顿与 3015 报错。
+    if !container_supports_hls_remux(&container) && !force_remux {
+        return PlaybackDecision {
+            method: PlaybackMethod::Transcode,
+            target_container: "hls".into(),
+            target_video_codec: Some("h264".into()),
+            target_audio_codec: Some("aac".into()),
+            target_max_height: Some(effective_max_height),
+            target_video_bitrate_kbps: Some(effective_max_bitrate_kbps),
+            subtitle_mode,
+            selected_audio_stream_index: selected_audio_idx,
+            selected_subtitle_stream_index: selected_sub_idx,
+            acceleration: accel,
+            reason: DecisionReason::LegacyContainerRequiresTranscode,
+            explanation: format!(
+                "Legacy container '{container}' is unsafe for stream-copy HLS remux; transcoding cleanly to H.264/AAC using {:?}.",
+                accel
+            ),
+        };
+    }
+
+    // Remux 保留原始视频流不做重编码；仅对 HLS 切片中浏览器 MSE 原生支持的音频（AAC / TS内MP3）零拷贝，
+    // 其余音轨（Opus/FLAC/Vorbis/AC3/DTS/TrueHD/PCM 等）自动转为标准 AAC，彻底避免无声或 MSE 报错。
+    let remux_uses_fmp4 = matches!(video_codec.as_str(), "hevc" | "av1" | "vp9");
+    let hls_audio_copy_ok =
+        audio.is_none() || audio_safe_for_hls_copy(&audio_codec, remux_uses_fmp4);
+    let target_audio = if hls_audio_copy_ok {
+        None
+    } else {
+        Some("aac".into())
+    };
     let (reason, explanation) = if force_remux {
         (
             DecisionReason::UserForcedRemux,
@@ -315,10 +416,10 @@ pub fn decide_playback(
             DecisionReason::SourceDoesNotSupportDirectPlay,
             format!("Source does not allow Direct Play; remuxing '{video_codec}' into HLS."),
         )
-    } else if !container_ok && !audio_ok {
+    } else if !container_ok && !hls_audio_copy_ok {
         (
             DecisionReason::ContainerAndAudioRequireRemux,
-            format!("Container '{container}' and audio '{audio_codec}' are not natively playable; remuxing video '{video_codec}' (copy) with AAC audio into HLS."),
+            format!("Container '{container}' and audio '{audio_codec}' require HLS remux; copying video '{video_codec}' with AAC audio."),
         )
     } else if !container_ok {
         (
@@ -524,5 +625,95 @@ mod tests {
         assert_eq!(d.method, PlaybackMethod::Transcode);
         assert_eq!(d.reason, DecisionReason::ImageSubtitleRequiresBurnIn);
         assert_eq!(d.subtitle_mode, SubtitleMode::BurnIn);
+    }
+
+    #[test]
+    fn mp4_h264_high_444_or_10bit_forces_transcode() {
+        let mut src_444 = sample_source("mp4", "h264", "aac", None);
+        src_444.video_streams[0].profile = Some("High 4:4:4 Predictive".into());
+        let caps = PlaybackCapabilities::default();
+        let d = decide_playback(
+            &src_444,
+            &caps,
+            Some(&mock_vaapi_hw()),
+            &AppSettings::default(),
+            &DecisionRequest::default(),
+        );
+        assert_eq!(d.method, PlaybackMethod::Transcode);
+        assert_eq!(d.reason, DecisionReason::VideoCodecUnsupported);
+        assert_eq!(d.acceleration, AccelerationMethod::Vaapi);
+
+        let mut src_10bit = sample_source("mp4", "h264", "aac", None);
+        src_10bit.video_streams[0].bit_depth = Some(10);
+        src_10bit.video_streams[0].profile = Some("High 10".into());
+        let d10 = decide_playback(
+            &src_10bit,
+            &caps,
+            Some(&mock_vaapi_hw()),
+            &AppSettings::default(),
+            &DecisionRequest::default(),
+        );
+        assert_eq!(d10.method, PlaybackMethod::Transcode);
+        assert_eq!(d10.reason, DecisionReason::VideoCodecUnsupported);
+    }
+
+    #[test]
+    fn mkv_h264_opus_and_flac_remux_converts_audio_to_aac() {
+        let caps = PlaybackCapabilities::default(); // 默认包含 opus 与 flac
+        for acodec in ["opus", "flac", "vorbis", "dts", "truehd", "pcm_s16le"] {
+            let src = sample_source("mkv", "h264", acodec, None);
+            let d = decide_playback(
+                &src,
+                &caps,
+                Some(&mock_vaapi_hw()),
+                &AppSettings::default(),
+                &DecisionRequest::default(),
+            );
+            assert_eq!(d.method, PlaybackMethod::Remux, "acodec={acodec}");
+            assert_eq!(d.target_video_codec, None, "acodec={acodec}");
+            assert_eq!(
+                d.target_audio_codec.as_deref(),
+                Some("aac"),
+                "acodec={acodec} must transcode to AAC for HLS"
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_containers_avi_rm_wmv_transcode_cleanly() {
+        let caps = PlaybackCapabilities::default();
+        // AVI 内含 H.264 也应走规范转码而非不稳定的 MPEG-TS copy
+        let avi_h264 = sample_source("avi", "h264", "mp3", None);
+        let d_avi = decide_playback(
+            &avi_h264,
+            &caps,
+            Some(&mock_vaapi_hw()),
+            &AppSettings::default(),
+            &DecisionRequest::default(),
+        );
+        assert_eq!(d_avi.method, PlaybackMethod::Transcode);
+        assert_eq!(
+            d_avi.reason,
+            DecisionReason::LegacyContainerRequiresTranscode
+        );
+
+        // RM/RMVB (rv40 + cook) 与 ASF/WMV (vc1 + wmapro) 走转码
+        for (cont, vc, ac) in [
+            ("rmvb", "rv40", "cook"),
+            ("asf", "vc1", "wmapro"),
+            ("avi", "msmpeg4v3", "mp3"),
+            ("ogg", "mpeg4", "vorbis"),
+        ] {
+            let src = sample_source(cont, vc, ac, None);
+            let d = decide_playback(
+                &src,
+                &caps,
+                Some(&mock_vaapi_hw()),
+                &AppSettings::default(),
+                &DecisionRequest::default(),
+            );
+            assert_eq!(d.method, PlaybackMethod::Transcode, "{cont}/{vc}/{ac}");
+            assert_eq!(d.acceleration, AccelerationMethod::Vaapi);
+        }
     }
 }

@@ -9,6 +9,8 @@ pub struct FfmpegBuildInput<'a> {
     pub source_url: &'a str,
     pub source_headers: &'a [(String, String)],
     pub source_video_codec: Option<&'a str>,
+    pub source_video_profile: Option<&'a str>,
+    pub source_video_bit_depth: Option<u8>,
     pub output_dir: &'a Path,
     pub target: &'a TranscodeTargetConfig,
     pub acceleration: AccelerationMethod,
@@ -17,21 +19,40 @@ pub struct FfmpegBuildInput<'a> {
     pub vaapi_full_hwdecode: bool,
 }
 
-fn codec_supports_vaapi_hwdecode(codec: Option<&str>) -> bool {
+/// 判断源视频编码与 Profile 是否支持主流 Linux VAAPI（Intel iHD / AMD Mesa）全链路硬件解码。
+/// 对老旧/罕见编码（RV40/WMV3/VC1/MSMPEG4v3/MPEG4）、AV1（JasperLake N5095A 不支持硬解）、
+/// 未知编码及 H.264 10-bit / 4:4:4 / 4:2:2 直接返回 false，跳过注定失败的全硬解探测，
+/// 第一时间进入「CPU 软解 + VAAPI 硬件编码」混合链路，减少 2~5 秒无效启动耗时。
+pub fn codec_supports_vaapi_hwdecode(
+    codec: Option<&str>,
+    profile: Option<&str>,
+    bit_depth: Option<u8>,
+) -> bool {
+    let lower = match codec.map(|s| s.trim().to_ascii_lowercase()) {
+        Some(c) if !c.is_empty() => c,
+        _ => return false,
+    };
+    if matches!(lower.as_str(), "h264" | "avc" | "avc1") {
+        if bit_depth.unwrap_or(8) > 8 {
+            return false;
+        }
+        if let Some(p) = profile.map(|s| s.to_ascii_lowercase()) {
+            if p.contains("4:4:4")
+                || p.contains("444")
+                || p.contains("4:2:2")
+                || p.contains("422")
+                || p.contains("high 10")
+                || p.contains("high10")
+                || p.contains("hi10")
+            {
+                return false;
+            }
+        }
+        return true;
+    }
     matches!(
-        codec.map(|s| s.to_ascii_lowercase()).as_deref(),
-        Some("h264")
-            | Some("avc")
-            | Some("avc1")
-            | Some("hevc")
-            | Some("h265")
-            | Some("hvc1")
-            | Some("hev1")
-            | Some("vp9")
-            | Some("av1")
-            | Some("mpeg2video")
-            | Some("vc1")
-            | None
+        lower.as_str(),
+        "hevc" | "h265" | "hvc1" | "hev1" | "vp9" | "mpeg2" | "mpeg2video"
     )
 }
 
@@ -53,7 +74,11 @@ pub fn build_hls_ffmpeg_args(input: &FfmpegBuildInput<'_>) -> Vec<String> {
         && input.acceleration == AccelerationMethod::Vaapi
         && input.vaapi_full_hwdecode
         && !burn_image_sub
-        && codec_supports_vaapi_hwdecode(input.source_video_codec);
+        && codec_supports_vaapi_hwdecode(
+            input.source_video_codec,
+            input.source_video_profile,
+            input.source_video_bit_depth,
+        );
 
     // Hardware device initialization before input
     if is_transcode {
@@ -84,14 +109,15 @@ pub fn build_hls_ffmpeg_args(input: &FfmpegBuildInput<'_>) -> Vec<String> {
         }
     }
 
-    // 缩短远程流封装探测时间（1MB / 1s），并自动补全缺失 PTS，避免 FLV/MKV 拖拽起播时间戳异常
+    // 兼顾起播速度与复杂封装兼容：5MB/2s 足以解析带大体积内嵌字体的动漫 MKV 及老旧 RMVB/AVI/WMV 头信息，
+    // 常规流一旦识别完毕会立即结束探测；+genpts+discardcorrupt 自动补全缺失 PTS 并容忍老片局部损坏包。
     args.extend([
         "-fflags".into(),
-        "+genpts".into(),
+        "+genpts+discardcorrupt".into(),
         "-probesize".into(),
-        "1M".into(),
+        "5M".into(),
         "-analyzeduration".into(),
-        "1000000".into(),
+        "2000000".into(),
     ]);
 
     // Upstream HTTP reconnect flags & auth headers (structured arg, never shell-expanded)
@@ -321,6 +347,7 @@ pub fn build_hls_ffmpeg_args(input: &FfmpegBuildInput<'_>) -> Vec<String> {
             args.push("copy".into());
         }
         _ => {
+            // 对重编码音频启用异步重采样平滑对齐，确保变帧率 RMVB/WMV/AVI/FLV 音画长期同步
             args.extend([
                 "-c:a".into(),
                 "aac".into(),
@@ -330,6 +357,8 @@ pub fn build_hls_ffmpeg_args(input: &FfmpegBuildInput<'_>) -> Vec<String> {
                 "192k".into(),
                 "-ar".into(),
                 "48000".into(),
+                "-af".into(),
+                "aresample=async=1:first_pts=0".into(),
             ]);
         }
     }
@@ -340,8 +369,13 @@ pub fn build_hls_ffmpeg_args(input: &FfmpegBuildInput<'_>) -> Vec<String> {
     // Machine-readable progress output on stdout
     args.extend(["-progress".into(), "pipe:1".into(), "-nostats".into()]);
 
-    // 防止 -ss 跳转后首包出现负 DTS/PTS，避免浏览器 MSE SourceBuffer 抛出 Shaka 3015 异常
-    args.extend(["-avoid_negative_ts".into(), "make_zero".into()]);
+    // 增大复用队列并防止 -ss 跳转后首包负 DTS/PTS，避免高码率 MKV 或交错不良的 AVI/RMVB 溢出报错或触发 Shaka 3015
+    args.extend([
+        "-max_muxing_queue_size".into(),
+        "4096".into(),
+        "-avoid_negative_ts".into(),
+        "make_zero".into(),
+    ]);
 
     // HLS output（2 秒切片减少首片等待，移除多余 append_list 避免首片前输出 #EXT-X-DISCONTINUITY）
     let playlist_path = input.output_dir.join("index.m3u8");
@@ -456,6 +490,8 @@ mod tests {
             source_url: "http://192.168.9.165:8077/emby/Videos/1/stream?static=true",
             source_headers: &[("X-Emby-Token".into(), "secret".into())],
             source_video_codec: Some("h264"),
+            source_video_profile: Some("High"),
+            source_video_bit_depth: Some(8),
             output_dir: &dir,
             target: &target,
             acceleration: AccelerationMethod::None,
@@ -464,6 +500,12 @@ mod tests {
         });
         assert!(args.windows(2).any(|w| w == ["-c:v", "copy"]));
         assert!(args.windows(2).any(|w| w == ["-c:a", "aac"]));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["-af", "aresample=async=1:first_pts=0"]));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["-max_muxing_queue_size", "4096"]));
         assert!(args.windows(2).any(|w| w == ["-map", "0:a:1?"]));
         assert!(args
             .windows(2)
@@ -497,6 +539,8 @@ mod tests {
             source_url: "http://192.168.9.165:8077/video.mkv",
             source_headers: &[],
             source_video_codec: Some("hevc"),
+            source_video_profile: Some("Main 10"),
+            source_video_bit_depth: Some(10),
             output_dir: &dir,
             target: &target,
             acceleration: AccelerationMethod::None,
@@ -529,6 +573,8 @@ mod tests {
             source_url: "http://192.168.9.165:8077/video.mkv",
             source_headers: &[],
             source_video_codec: Some("hevc"),
+            source_video_profile: Some("Main 10"),
+            source_video_bit_depth: Some(10),
             output_dir: &dir,
             target: &target,
             acceleration: AccelerationMethod::Vaapi,
@@ -545,6 +591,8 @@ mod tests {
             source_url: "http://192.168.9.165:8077/video.mkv",
             source_headers: &[],
             source_video_codec: Some("hevc"),
+            source_video_profile: None,
+            source_video_bit_depth: None,
             output_dir: &dir,
             target: &target,
             acceleration: AccelerationMethod::Vaapi,
@@ -556,5 +604,35 @@ mod tests {
             .any(|w| w == ["-vaapi_device", "/dev/dri/renderD128"]));
         assert!(hybrid_args.iter().any(|a| a.contains("hwupload")));
         assert!(hybrid_args.windows(2).any(|w| w == ["-rc_mode", "CQP"]));
+
+        // H.264 High 4:4:4、老旧编码 rv40 与未知编码直接走混合 VAAPI，不触发无效全硬解
+        for (vc, prof, bd) in [
+            (Some("h264"), Some("High 4:4:4 Predictive"), Some(8)),
+            (Some("h264"), Some("High 10"), Some(10)),
+            (Some("rv40"), None, None),
+            (Some("msmpeg4v3"), None, None),
+            (Some("vc1"), None, None),
+            (Some("av1"), None, None),
+            (None, None, None),
+        ] {
+            let legacy_args = build_hls_ffmpeg_args(&FfmpegBuildInput {
+                source_url: "http://192.168.9.165:8077/legacy.rm",
+                source_headers: &[],
+                source_video_codec: vc,
+                source_video_profile: prof,
+                source_video_bit_depth: bd,
+                output_dir: &dir,
+                target: &target,
+                acceleration: AccelerationMethod::Vaapi,
+                vaapi_device: Some("/dev/dri/renderD128"),
+                vaapi_full_hwdecode: true,
+            });
+            assert!(
+                !legacy_args.windows(2).any(|w| w == ["-hwaccel", "vaapi"]),
+                "expected hybrid VAAPI for {vc:?}/{prof:?}/{bd:?}"
+            );
+            assert!(legacy_args.iter().any(|a| a.contains("hwupload")));
+            assert!(legacy_args.windows(2).any(|w| w == ["-c:v", "h264_vaapi"]));
+        }
     }
 }

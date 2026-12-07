@@ -20,7 +20,9 @@ use tokio::sync::{oneshot, RwLock};
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
-use crate::ffmpeg_args::{build_hls_ffmpeg_args, build_subtitle_vtt_args, FfmpegBuildInput};
+use crate::ffmpeg_args::{
+    build_hls_ffmpeg_args, build_subtitle_vtt_args, codec_supports_vaapi_hwdecode, FfmpegBuildInput,
+};
 
 #[derive(Debug, Clone)]
 pub struct TranscoderConfig {
@@ -52,6 +54,10 @@ pub struct StartJobRequest {
     #[serde(default)]
     pub source_headers: Vec<(String, String)>,
     pub source_video_codec: Option<String>,
+    #[serde(default)]
+    pub source_video_profile: Option<String>,
+    #[serde(default)]
+    pub source_video_bit_depth: Option<u8>,
     pub duration_secs: Option<f64>,
     pub target: TranscodeTargetConfig,
 }
@@ -315,7 +321,12 @@ impl TranscodeManager {
     ) {
         let try_full_vaapi = initial_accel == AccelerationMethod::Vaapi
             && req.target.mode == PlaybackMethod::Transcode
-            && !req.target.burn_in_subtitle;
+            && !req.target.burn_in_subtitle
+            && codec_supports_vaapi_hwdecode(
+                req.source_video_codec.as_deref(),
+                req.source_video_profile.as_deref(),
+                req.source_video_bit_depth,
+            );
 
         let mut attempt = self
             .spawn_ffmpeg_once(
@@ -464,6 +475,8 @@ impl TranscodeManager {
             source_url: &req.source_url,
             source_headers: &req.source_headers,
             source_video_codec: req.source_video_codec.as_deref(),
+            source_video_profile: req.source_video_profile.as_deref(),
+            source_video_bit_depth: req.source_video_bit_depth,
             output_dir,
             target: &req.target,
             acceleration: accel,

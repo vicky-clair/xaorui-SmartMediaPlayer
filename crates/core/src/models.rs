@@ -358,6 +358,7 @@ pub enum DecisionReason {
     ContainerRequiresRemux,
     AudioCodecRequiresRemux,
     ContainerAndAudioRequireRemux,
+    LegacyContainerRequiresTranscode,
     VideoCodecUnsupported,
     ResolutionExceedsLimit,
     BitrateExceedsLimit,

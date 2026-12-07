@@ -667,7 +667,8 @@ pub fn classify_entry(is_dir: bool, ext: Option<&str>) -> FileEntryKind {
         return FileEntryKind::Folder;
     }
     match ext.unwrap_or("") {
-        "mp4" | "mkv" | "webm" | "mov" | "avi" | "m4v" | "ts" | "m2ts" | "flv" | "wmv" => {
+        "mp4" | "mkv" | "webm" | "mov" | "avi" | "m4v" | "ts" | "m2ts" | "mts" | "flv" | "f4v"
+        | "wmv" | "asf" | "rm" | "rmvb" | "mpg" | "mpeg" | "vob" | "ogv" | "3gp" | "divx" => {
             FileEntryKind::Video
         }
         "mp3" | "flac" | "aac" | "m4a" | "ogg" | "opus" | "wav" | "ac3" | "dts" => {
@@ -690,8 +691,14 @@ pub fn content_type_for_path(path: &Path) -> &'static str {
         Some("webm") => "video/webm",
         Some("mkv") => "video/x-matroska",
         Some("mov") => "video/quicktime",
-        Some("avi") => "video/x-msvideo",
-        Some("ts") | Some("m2ts") => "video/mp2t",
+        Some("avi") | Some("divx") => "video/x-msvideo",
+        Some("ts") | Some("m2ts") | Some("mts") => "video/mp2t",
+        Some("flv") | Some("f4v") => "video/x-flv",
+        Some("wmv") | Some("asf") => "video/x-ms-wmv",
+        Some("rm") | Some("rmvb") => "application/vnd.rn-realmedia",
+        Some("mpg") | Some("mpeg") | Some("vob") => "video/mpeg",
+        Some("ogv") => "video/ogg",
+        Some("3gp") => "video/3gpp",
         Some("mp3") => "audio/mpeg",
         Some("flac") => "audio/flac",
         Some("aac") | Some("m4a") => "audio/mp4",

@@ -7,9 +7,9 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64_URL, Engine};
 use chrono::{DateTime, NaiveDateTime, Utc};
 use serde::{Deserialize, Serialize};
 use smp_adapters::{
-    matches_search_tokens, sort_media_items, split_search_tokens, AuthCredentials, AuthResult,
-    ImageKind, MediaListPage, MediaQuery, MediaServerAdapter, PlaybackReport,
-    ResolvedUpstreamStream,
+    infer_codecs_from_filename, is_supported_video_filename, matches_search_tokens,
+    sort_media_items, split_search_tokens, AuthCredentials, AuthResult, ImageKind, MediaListPage,
+    MediaQuery, MediaServerAdapter, PlaybackReport, ResolvedUpstreamStream,
 };
 use smp_core::{
     validate_smb_url, AdapterCapabilities, AppError, AppResult, AudioStream, Library, MediaItem,
@@ -890,11 +890,7 @@ fn parent_rel_path(rel: &str) -> String {
 }
 
 fn is_video_filename(name: &str) -> bool {
-    let ext = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
-    matches!(
-        ext.as_str(),
-        "mp4" | "mkv" | "webm" | "mov" | "avi" | "m4v" | "ts" | "m2ts" | "flv" | "wmv"
-    )
+    is_supported_video_filename(name)
 }
 
 fn is_subtitle_filename(name: &str) -> Option<&'static str> {
@@ -950,14 +946,7 @@ fn build_inferred_media_source(
         .next()
         .unwrap_or("mp4")
         .to_ascii_lowercase();
-    let default_vcodec = match container.as_str() {
-        "webm" => "vp9",
-        _ => "h264",
-    };
-    let default_acodec = match container.as_str() {
-        "webm" => "opus",
-        _ => "aac",
-    };
+    let hint = infer_codecs_from_filename(&entry.name, &container);
     MediaSource {
         external_id: ext_id.to_string(),
         name: Some(entry.name.clone()),
@@ -969,13 +958,13 @@ fn build_inferred_media_source(
         streams: Vec::new(),
         video_streams: vec![VideoStream {
             index: 0,
-            codec: default_vcodec.into(),
-            profile: None,
+            codec: hint.video_codec.into(),
+            profile: hint.video_profile.map(str::to_string),
             width: 1920,
             height: 1080,
             frame_rate: None,
             bitrate_bps: None,
-            bit_depth: None,
+            bit_depth: hint.video_bit_depth,
             color_space: None,
             color_transfer: None,
             is_hdr: false,
@@ -983,7 +972,7 @@ fn build_inferred_media_source(
         }],
         audio_streams: vec![AudioStream {
             index: 1,
-            codec: default_acodec.into(),
+            codec: hint.audio_codec.into(),
             channels: Some(2),
             sample_rate: None,
             bitrate_bps: None,

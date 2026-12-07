@@ -1005,7 +1005,14 @@ async fn create_playback_session(
             format!("/api/v1/playback/sessions/{session_id}/stream"),
         ),
         PlaybackMethod::Remux | PlaybackMethod::Transcode => {
-            let source_video_codec = source.video_streams.first().map(|v| v.codec.clone());
+            let primary_video = source
+                .video_streams
+                .iter()
+                .find(|v| v.is_default)
+                .or_else(|| source.video_streams.first());
+            let source_video_codec = primary_video.map(|v| v.codec.clone());
+            let source_video_profile = primary_video.and_then(|v| v.profile.clone());
+            let source_video_bit_depth = primary_video.and_then(|v| v.bit_depth);
 
             // 若媒体源为 Samba（smp-smb://），先预写入会话，再通过内部 HTTP 桥接端口提供给转码容器
             let (transcode_source_url, transcode_source_headers) = if is_smb_source {
@@ -1073,6 +1080,8 @@ async fn create_playback_session(
                 source_url: transcode_source_url,
                 source_headers: transcode_source_headers,
                 source_video_codec,
+                source_video_profile,
+                source_video_bit_depth,
                 duration_secs: source.duration_secs.or(item.runtime_secs),
                 target: TranscodeTargetConfig {
                     mode: decision.method,
@@ -1387,10 +1396,13 @@ fn parse_byte_range(header_val: &str, total_size: u64) -> Option<(u64, u64)> {
 }
 
 /// 通过 `SambaAdapter::open_file_stream` 将 SMB 共享文件按 HTTP 200 / 206 流式转发给浏览器或内部转码器。
+/// 当 `allow_range == false`（如内网转码桥接读取非 MP4/MOV 容器时），声明 `Accept-Ranges: none` 并直接顺序输出，
+/// 避免 FFmpeg 探测 AVI 尾部 `idx1` 索引时触发 `smbclient` 整文件空读丢弃，将起播耗时从数十秒降至 1~2 秒。
 async fn stream_smb_session(
     state: &AppState,
     active: &ActivePlaybackSession,
     req_headers: &HeaderMap,
+    allow_range: bool,
 ) -> Response {
     use tokio::io::AsyncReadExt;
 
@@ -1421,40 +1433,42 @@ async fn stream_smb_session(
     let ct = content_type_for_path(std::path::Path::new(rel_path));
     let total_size = active.source.size_bytes;
 
-    if let (Some(total), Some(range_hdr)) = (
-        total_size,
-        req_headers.get(header::RANGE).and_then(|v| v.to_str().ok()),
-    ) {
-        if let Some((start, end)) = parse_byte_range(range_hdr, total) {
-            if start > 0 {
-                let mut skip = (&mut stdout).take(start);
-                if tokio::io::copy(&mut skip, &mut tokio::io::sink())
-                    .await
-                    .is_err()
-                {
-                    return err_resp(AppError::Upstream(
-                        "failed seeking SMB stream to requested byte range".into(),
-                    ));
+    if allow_range {
+        if let (Some(total), Some(range_hdr)) = (
+            total_size,
+            req_headers.get(header::RANGE).and_then(|v| v.to_str().ok()),
+        ) {
+            if let Some((start, end)) = parse_byte_range(range_hdr, total) {
+                if start > 0 {
+                    let mut skip = (&mut stdout).take(start);
+                    if tokio::io::copy(&mut skip, &mut tokio::io::sink())
+                        .await
+                        .is_err()
+                    {
+                        return err_resp(AppError::Upstream(
+                            "failed seeking SMB stream to requested byte range".into(),
+                        ));
+                    }
                 }
+                let len = end - start + 1;
+                let reader = SmbChildReader {
+                    stdout,
+                    _child: proc.child,
+                    _auth_guard: proc._auth_guard,
+                };
+                let stream = ReaderStream::new(reader.take(len));
+                return Response::builder()
+                    .status(StatusCode::PARTIAL_CONTENT)
+                    .header(header::CONTENT_TYPE, ct)
+                    .header(header::ACCEPT_RANGES, "bytes")
+                    .header(
+                        header::CONTENT_RANGE,
+                        format!("bytes {start}-{end}/{total}"),
+                    )
+                    .header(header::CONTENT_LENGTH, len.to_string())
+                    .body(Body::from_stream(stream))
+                    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
             }
-            let len = end - start + 1;
-            let reader = SmbChildReader {
-                stdout,
-                _child: proc.child,
-                _auth_guard: proc._auth_guard,
-            };
-            let stream = ReaderStream::new(reader.take(len));
-            return Response::builder()
-                .status(StatusCode::PARTIAL_CONTENT)
-                .header(header::CONTENT_TYPE, ct)
-                .header(header::ACCEPT_RANGES, "bytes")
-                .header(
-                    header::CONTENT_RANGE,
-                    format!("bytes {start}-{end}/{total}"),
-                )
-                .header(header::CONTENT_LENGTH, len.to_string())
-                .body(Body::from_stream(stream))
-                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
         }
     }
 
@@ -1467,7 +1481,10 @@ async fn stream_smb_session(
     let mut builder = Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, ct)
-        .header(header::ACCEPT_RANGES, "bytes");
+        .header(
+            header::ACCEPT_RANGES,
+            if allow_range { "bytes" } else { "none" },
+        );
     if let Some(total) = total_size {
         builder = builder.header(header::CONTENT_LENGTH, total.to_string());
     }
@@ -1501,7 +1518,13 @@ async fn internal_raw_session_stream(
     };
 
     if active.upstream_stream_url.starts_with("smp-smb://") {
-        return stream_smb_session(&state, &active, &req_headers).await;
+        // 仅对可能将 moov 原子放在文件尾部的 MP4/MOV/M4V 保留字节范围跳转；
+        // 对 AVI/MKV/FLV/RM/WMV 等顺序流式容器禁用 Range，避免 FFmpeg 探测尾部索引触发 SMB 整文件空读。
+        let allow_range = matches!(
+            active.source.container.to_ascii_lowercase().as_str(),
+            "mp4" | "m4v" | "mov"
+        );
+        return stream_smb_session(&state, &active, &req_headers, allow_range).await;
     }
 
     proxy_http_upstream_stream(&state, &active, &req_headers).await
@@ -1569,7 +1592,7 @@ async fn proxy_direct_stream(
     };
 
     if active.upstream_stream_url.starts_with("smp-smb://") {
-        return stream_smb_session(&state, &active, &req_headers).await;
+        return stream_smb_session(&state, &active, &req_headers, true).await;
     }
 
     proxy_http_upstream_stream(&state, &active, &req_headers).await

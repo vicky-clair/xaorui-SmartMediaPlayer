@@ -289,6 +289,152 @@ pub trait MediaServerAdapter: Send + Sync {
     }
 }
 
+/// 从无服务端元数据的文件型媒体源（Samba / WebDAV）的文件名与扩展名推断音视频编码提示。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InferredCodecHint {
+    pub video_codec: &'static str,
+    pub video_profile: Option<&'static str>,
+    pub video_bit_depth: Option<u8>,
+    pub audio_codec: &'static str,
+}
+
+/// 判断文件扩展名（不含点、大小写无关）是否为受支持的视频容器格式。
+pub fn is_supported_video_extension(ext: &str) -> bool {
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "mp4"
+            | "mkv"
+            | "webm"
+            | "mov"
+            | "avi"
+            | "m4v"
+            | "ts"
+            | "m2ts"
+            | "mts"
+            | "flv"
+            | "f4v"
+            | "wmv"
+            | "asf"
+            | "rm"
+            | "rmvb"
+            | "mpg"
+            | "mpeg"
+            | "vob"
+            | "ogv"
+            | "3gp"
+            | "divx"
+    )
+}
+
+/// 判断文件名扩展名是否为受支持的视频格式。
+pub fn is_supported_video_filename(name: &str) -> bool {
+    name.rsplit_once('.')
+        .map(|(_, ext)| is_supported_video_extension(ext))
+        .unwrap_or(false)
+}
+
+/// 根据容器扩展名与文件名常见编码标识（HEVC/x265/Ma10p/Hi10p/AV1/Xvid/AC3/DTS/FLAC）
+/// 为 Samba / WebDAV 推断更准确的音视频编码，避免对 AVI/RMVB/WMV 或 Opus/FLAC MKV 做出错误的直播/拷贝决策。
+pub fn infer_codecs_from_filename(filename: &str, container: &str) -> InferredCodecHint {
+    let cont = container.trim().to_ascii_lowercase();
+    let lower = filename.to_ascii_lowercase();
+
+    // 老旧封装容器统一标为 unknown，由服务端混合 VAAPI 直接转码为规范 H.264/AAC HLS
+    if matches!(
+        cont.as_str(),
+        "avi"
+            | "wmv"
+            | "asf"
+            | "rm"
+            | "rmvb"
+            | "mpg"
+            | "mpeg"
+            | "vob"
+            | "ogv"
+            | "ogg"
+            | "3gp"
+            | "divx"
+    ) {
+        return InferredCodecHint {
+            video_codec: "unknown",
+            video_profile: None,
+            video_bit_depth: None,
+            audio_codec: "unknown",
+        };
+    }
+
+    if cont == "webm" {
+        let vcodec = if lower.contains("av1") || lower.contains("av01") {
+            "av1"
+        } else if lower.contains("vp8") {
+            "vp8"
+        } else {
+            "vp9"
+        };
+        return InferredCodecHint {
+            video_codec: vcodec,
+            video_profile: None,
+            video_bit_depth: Some(8),
+            audio_codec: "opus",
+        };
+    }
+
+    let mentions_hevc = lower.contains("hevc")
+        || lower.contains("h265")
+        || lower.contains("h.265")
+        || lower.contains("x265")
+        || lower.contains("ma10p");
+    let mentions_h264_hi10 = lower.contains("hi10p")
+        || lower.contains("hi10")
+        || ((lower.contains("10bit") || lower.contains("10-bit"))
+            && (lower.contains("x264") || lower.contains("h264") || lower.contains("avc")));
+    let mentions_av1 = lower.contains("av1") || lower.contains("av01");
+    let mentions_vp9 = lower.contains("vp9");
+    let mentions_legacy_v = lower.contains("xvid") || lower.contains("divx");
+
+    let (video_codec, video_profile, video_bit_depth) = if mentions_h264_hi10 {
+        ("h264", Some("High 10"), Some(10))
+    } else if mentions_hevc {
+        let is_10 = lower.contains("10bit") || lower.contains("10-bit") || lower.contains("ma10p");
+        (
+            "hevc",
+            if is_10 { Some("Main 10") } else { Some("Main") },
+            Some(if is_10 { 10 } else { 8 }),
+        )
+    } else if mentions_av1 {
+        ("av1", None, Some(8))
+    } else if mentions_vp9 {
+        ("vp9", None, Some(8))
+    } else if mentions_legacy_v {
+        ("mpeg4", None, Some(8))
+    } else {
+        ("h264", None, Some(8))
+    };
+
+    // 非 MP4/MOV 容器（MKV/TS/M2TS/FLV）的音频统一标为 unknown，确保 Remux 时转为浏览器通用的 AAC
+    let audio_codec = if matches!(cont.as_str(), "mp4" | "m4v" | "mov") {
+        if lower.contains("ac3")
+            || lower.contains("eac3")
+            || lower.contains("dts")
+            || lower.contains("truehd")
+            || lower.contains("flac")
+        {
+            "unknown"
+        } else {
+            "aac"
+        }
+    } else {
+        "unknown"
+    };
+
+    InferredCodecHint {
+        video_codec,
+        video_profile,
+        video_bit_depth,
+        audio_codec,
+    }
+}
+
 /// 构造带 SSRF 跳转校验的 reqwest 客户端，每一跳重定向均经过安全 URL 检查。
 pub fn build_safe_http_client(timeout_secs: u64) -> AppResult<reqwest::Client> {
     let policy = Policy::custom(|attempt| {
@@ -332,5 +478,35 @@ mod tests {
             &tokens,
             &[Some("2026 团队招新.mp4"), None]
         ));
+    }
+
+    #[test]
+    fn filename_codec_inference_handles_legacy_and_anime_mkv() {
+        assert!(is_supported_video_filename("classic.rmvb"));
+        assert!(is_supported_video_filename("old_show.avi"));
+        assert!(is_supported_video_filename("clip.wmv"));
+        assert!(is_supported_video_filename("dvd.vob"));
+        assert!(!is_supported_video_filename("notes.txt"));
+
+        let avi = infer_codecs_from_filename("东京印象2009.avi", "avi");
+        assert_eq!(avi.video_codec, "unknown");
+        assert_eq!(avi.audio_codec, "unknown");
+
+        let rmvb = infer_codecs_from_filename("movie.rmvb", "rmvb");
+        assert_eq!(rmvb.video_codec, "unknown");
+
+        let mkv_hevc = infer_codecs_from_filename("[VCB][Ma10p_1080p][x265_flac].mkv", "mkv");
+        assert_eq!(mkv_hevc.video_codec, "hevc");
+        assert_eq!(mkv_hevc.video_bit_depth, Some(10));
+        assert_eq!(mkv_hevc.audio_codec, "unknown");
+
+        let mkv_hi10 = infer_codecs_from_filename("Anime.[Hi10p][x264_opus].mkv", "mkv");
+        assert_eq!(mkv_hi10.video_codec, "h264");
+        assert_eq!(mkv_hi10.video_bit_depth, Some(10));
+        assert_eq!(mkv_hi10.audio_codec, "unknown");
+
+        let mp4 = infer_codecs_from_filename("Normal.Movie.2025.mp4", "mp4");
+        assert_eq!(mp4.video_codec, "h264");
+        assert_eq!(mp4.audio_codec, "aac");
     }
 }
