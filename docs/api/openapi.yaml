@@ -288,15 +288,39 @@ paths:
           description: 完整媒体流
         '206':
           description: 部分字节范围流
-  /playback/sessions/{session_id}/hls/{*file}:
+  /playback/sessions/{session_id}/hls/{filename}:
     get:
       summary: 从内部转码子系统代理 HLS index.m3u8 与 TS/fMP4 分片
+      parameters:
+        - name: session_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: filename
+          in: path
+          required: true
+          schema:
+            type: string
       responses:
         '200':
           description: HLS 清单或分片文件
-  /playback/sessions/{session_id}/subtitles/{stream_index}.vtt:
+  /playback/sessions/{session_id}/subtitles/{stream_index}:
     get:
       summary: 获取标准化 WebVTT 字幕轨（自动去 UTF-8 BOM / 转换 SRT/ASS）
+      parameters:
+        - name: session_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: stream_index
+          in: path
+          required: true
+          schema:
+            type: integer
       responses:
         '200':
           description: WebVTT 字幕文本
@@ -322,10 +346,39 @@ paths:
           description: 转码任务列表
   /transcodes/{job_id}/cancel:
     post:
-      summary: 取消指定转码任务并自动清理临时切片目录
+      summary: 取消指定转码任务并自动清理临时切片目录（必须携带归属 session_id 校验权限）
+      parameters:
+        - name: job_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: session_id
+          in: query
+          required: true
+          schema:
+            type: string
+            format: uuid
       responses:
         '200':
           description: 已取消任务状态
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TranscodeJob'
+        '400':
+          description: 缺少 session_id
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: session_id 与任务归属不匹配
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
   /hardware:
     get:
       summary: 获取服务端硬件加速与 FFmpeg 能力探测报告（30s 缓存）
@@ -392,15 +445,157 @@ paths:
       responses:
         '204':
           description: 已删除
-  /extensions/fframes/posters/{filename}:
+  /extensions/fframes/assets/{filename}:
     get:
-      summary: 获取工坊成片封面图
+      summary: 获取工坊成片封面图（PNG/JPG）或同步测试片 WebVTT 字幕资产
+      parameters:
+        - name: filename
+          in: path
+          required: true
+          schema:
+            type: string
       responses:
         '200':
-          description: 图片字节流
-  /extensions/fframes/subtitles/{filename}:
-    get:
-      summary: 获取工坊同步测试片 WebVTT 字幕
-      responses:
-        '200':
-          description: WebVTT 文本
+          description: 封面图片或 WebVTT 字幕资产
+
+components:
+  securitySchemes:
+    AdminTokenHeader:
+      type: apiKey
+      in: header
+      name: X-Admin-Token
+    AdminBearerAuth:
+      type: http
+      scheme: bearer
+  schemas:
+    ErrorResponse:
+      type: object
+      required: [code, message]
+      properties:
+        code:
+          type: string
+        message:
+          type: string
+    MediaServer:
+      type: object
+      required: [id, name, server_type, base_url, created_at, updated_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        server_type:
+          type: string
+          enum: [emby, jellyfin, plex, webdav, samba]
+        base_url:
+          type: string
+        external_server_id:
+          type: [string, 'null']
+        server_version:
+          type: [string, 'null']
+        user_id:
+          type: [string, 'null']
+        username:
+          type: [string, 'null']
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+    PlaybackDecision:
+      type: object
+      required: [method, target_container, subtitle_mode, acceleration, reason, explanation]
+      properties:
+        method:
+          type: string
+          enum: [direct_play, remux, transcode]
+        target_container:
+          type: string
+        target_video_codec:
+          type: [string, 'null']
+        target_audio_codec:
+          type: [string, 'null']
+        target_max_height:
+          type: [integer, 'null']
+        target_video_bitrate_kbps:
+          type: [integer, 'null']
+        subtitle_mode:
+          type: string
+          enum: [none, sidecar_vtt, burn_in]
+        acceleration:
+          type: string
+          enum: [none, vaapi, qsv, nvenc, software]
+        reason:
+          type: string
+        explanation:
+          type: string
+    PlaybackSession:
+      type: object
+      required: [session_id, server_id, server_type, external_item_id, media_source_id, decision, stream_type, playback_url, created_at]
+      properties:
+        session_id:
+          type: string
+          format: uuid
+        server_id:
+          type: string
+          format: uuid
+        server_type:
+          type: string
+          enum: [emby, jellyfin, plex, webdav, samba]
+        external_item_id:
+          type: string
+        media_source_id:
+          type: string
+        decision:
+          $ref: '#/components/schemas/PlaybackDecision'
+        stream_type:
+          type: string
+          enum: [native, hls]
+        playback_url:
+          type: string
+        transcode_job_id:
+          type: [string, 'null']
+          format: uuid
+        duration_secs:
+          type: [number, 'null']
+        start_position_secs:
+          type: number
+        created_at:
+          type: string
+          format: date-time
+    TranscodeJob:
+      type: object
+      required: [job_id, session_id, source_ref, status, active_acceleration, fallback_used, output_dir, started_at, updated_at]
+      properties:
+        job_id:
+          type: string
+          format: uuid
+        session_id:
+          type: string
+          format: uuid
+        source_ref:
+          type: string
+        status:
+          type: string
+          enum: [queued, preparing, running, completed, failed, cancelled, expired]
+        active_acceleration:
+          type: string
+          enum: [none, vaapi, qsv, nvenc, software]
+        fallback_used:
+          type: boolean
+        progress_percent:
+          type: [number, 'null']
+        exit_code:
+          type: [integer, 'null']
+        error_details:
+          type: [string, 'null']
+        output_dir:
+          type: string
+        started_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time

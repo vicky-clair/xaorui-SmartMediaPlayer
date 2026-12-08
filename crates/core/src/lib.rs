@@ -8,5 +8,6 @@ pub mod security;
 pub use error::{AppError, AppResult, ErrorResponse};
 pub use models::*;
 pub use security::{
-    redact_url, validate_server_url, validate_smb_url, ParsedSmbTarget, SecretVault,
+    redact_text_secrets, redact_url, validate_server_url, validate_smb_url, ParsedSmbTarget,
+    SecretVault,
 };

@@ -70,9 +70,10 @@ pub fn normalize_audio_codec(raw: &str) -> String {
     }
 }
 
-/// 校验视频编码的 Profile 与色深是否被桌面浏览器原生解码器支持。
-/// Chrome / Edge 无法原生播放 H.264 10-bit（High 10）、4:4:4（High 4:4:4 Predictive）与 4:2:2，
-/// 必须由服务端转码为标准 8-bit 4:2:0 H.264，避免黑屏或解码器崩溃。
+/// 校验视频编码的 Profile 与色深是否被桌面浏览器原生解码器支持：
+/// - H.264：Chrome / Edge 不支持 10-bit（High 10）、4:4:4（High 4:4:4 Predictive）与 4:2:2；
+/// - HEVC / AV1：现代桌面 GPU 与 Win11 Edge/Chrome 普遍原生硬解 Main 10（10-bit 4:2:0），
+///   但仍不支持 4:4:4 / 4:2:2（Rext）或 12-bit（bit_depth > 10），命中时触发服务端转码为标准 8-bit H.264。
 fn video_profile_supported_by_browser(
     video_codec: &str,
     video: Option<&smp_core::VideoStream>,
@@ -80,25 +81,43 @@ fn video_profile_supported_by_browser(
     let Some(v) = video else {
         return true;
     };
-    if video_codec == "h264" {
-        if v.bit_depth.unwrap_or(8) > 8 {
-            return false;
-        }
-        if let Some(ref prof) = v.profile {
-            let p = prof.to_ascii_lowercase();
-            if p.contains("4:4:4")
-                || p.contains("444")
-                || p.contains("4:2:2")
-                || p.contains("422")
-                || p.contains("high 10")
-                || p.contains("high10")
-                || p.contains("hi10")
-            {
+    let prof_lower = v.profile.as_deref().map(|s| s.to_ascii_lowercase());
+    let has_non_420 = prof_lower.as_deref().is_some_and(|p| {
+        p.contains("4:4:4")
+            || p.contains("444")
+            || p.contains("4:2:2")
+            || p.contains("422")
+            || p.contains("rext")
+    });
+    match video_codec {
+        "h264" => {
+            if v.bit_depth.unwrap_or(8) > 8 || has_non_420 {
                 return false;
             }
+            if let Some(ref p) = prof_lower {
+                if p.contains("high 10") || p.contains("high10") || p.contains("hi10") {
+                    return false;
+                }
+            }
+            true
         }
+        "hevc" | "av1" => {
+            // 保留 Main 10 (10-bit 4:2:0) 原生硬解，仅拦截 12-bit 与 4:2:2 / 4:4:4 / Rext
+            if v.bit_depth.unwrap_or(8) > 10 || has_non_420 {
+                return false;
+            }
+            true
+        }
+        _ => true,
     }
-    true
+}
+
+/// 统一判定无损 Remux HLS 时是否必须使用 fMP4（`init.mp4` + `.m4s`）分片封装。
+pub fn remux_uses_fmp4(video_codec: &str) -> bool {
+    matches!(
+        normalize_video_codec(video_codec).as_str(),
+        "hevc" | "av1" | "vp9"
+    )
 }
 
 /// 判断封装容器是否适合无损拷贝（`-c:v copy`）重封装为 HLS。
@@ -398,9 +417,8 @@ pub fn decide_playback(
 
     // Remux 保留原始视频流不做重编码；仅对 HLS 切片中浏览器 MSE 原生支持的音频（AAC / TS内MP3）零拷贝，
     // 其余音轨（Opus/FLAC/Vorbis/AC3/DTS/TrueHD/PCM 等）自动转为标准 AAC，彻底避免无声或 MSE 报错。
-    let remux_uses_fmp4 = matches!(video_codec.as_str(), "hevc" | "av1" | "vp9");
-    let hls_audio_copy_ok =
-        audio.is_none() || audio_safe_for_hls_copy(&audio_codec, remux_uses_fmp4);
+    let remux_fmp4 = remux_uses_fmp4(&video_codec);
+    let hls_audio_copy_ok = audio.is_none() || audio_safe_for_hls_copy(&audio_codec, remux_fmp4);
     let target_audio = if hls_audio_copy_ok {
         None
     } else {
@@ -655,6 +673,55 @@ mod tests {
         );
         assert_eq!(d10.method, PlaybackMethod::Transcode);
         assert_eq!(d10.reason, DecisionReason::VideoCodecUnsupported);
+    }
+
+    #[test]
+    fn hevc_main10_remuxes_while_hevc_444_or_12bit_transcodes() {
+        let mut caps = PlaybackCapabilities::default();
+        caps.video_codecs.push(ClientCodecSupport {
+            codec: "hevc".into(),
+            supported: true,
+            smooth: true,
+            power_efficient: true,
+        });
+
+        // HEVC Main 10 (10-bit 4:2:0) 应允许无损 fMP4 Remux，不强行转码
+        let mut main10 = sample_source("mkv", "hevc", "aac", None);
+        main10.video_streams[0].bit_depth = Some(10);
+        main10.video_streams[0].profile = Some("Main 10".into());
+        let d_m10 = decide_playback(
+            &main10,
+            &caps,
+            Some(&mock_vaapi_hw()),
+            &AppSettings::default(),
+            &DecisionRequest::default(),
+        );
+        assert_eq!(d_m10.method, PlaybackMethod::Remux);
+
+        // HEVC Rext 4:4:4 或 12-bit 浏览器无法硬解，应拦截转码
+        let mut hevc_444 = sample_source("mkv", "hevc", "aac", None);
+        hevc_444.video_streams[0].bit_depth = Some(10);
+        hevc_444.video_streams[0].profile = Some("Rext 4:4:4".into());
+        let d_444 = decide_playback(
+            &hevc_444,
+            &caps,
+            Some(&mock_vaapi_hw()),
+            &AppSettings::default(),
+            &DecisionRequest::default(),
+        );
+        assert_eq!(d_444.method, PlaybackMethod::Transcode);
+
+        let mut hevc_12 = sample_source("mkv", "hevc", "aac", None);
+        hevc_12.video_streams[0].bit_depth = Some(12);
+        hevc_12.video_streams[0].profile = Some("Main 12".into());
+        let d_12 = decide_playback(
+            &hevc_12,
+            &caps,
+            Some(&mock_vaapi_hw()),
+            &AppSettings::default(),
+            &DecisionRequest::default(),
+        );
+        assert_eq!(d_12.method, PlaybackMethod::Transcode);
     }
 
     #[test]

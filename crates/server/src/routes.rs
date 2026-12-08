@@ -3,8 +3,9 @@
 
 use axum::{
     body::Body,
-    extract::{DefaultBodyLimit, Multipart, Path, Query, State},
-    http::{header, HeaderMap, StatusCode},
+    extract::{DefaultBodyLimit, Multipart, Path, Query, Request, State},
+    http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode},
+    middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{delete, get, post},
     Json, Router,
@@ -27,7 +28,7 @@ use std::time::{Duration, Instant};
 use tokio::task::JoinSet;
 use tokio_util::io::ReaderStream;
 use tower_http::{
-    cors::{Any, CorsLayer},
+    cors::{AllowOrigin, CorsLayer},
     services::{ServeDir, ServeFile},
     trace::TraceLayer,
 };
@@ -114,15 +115,43 @@ pub fn build_app_router(state: AppState, static_dir: Option<PathBuf>) -> Router 
             get(fframes_serve_asset),
         );
 
+    // 严格收敛 CORS：禁止 allow_origin(Any)，仅允许显式配置的白名单源与本地 Vite 开发源，
+    // 同源部署的前端页面（与后端同域名端口）无需 CORS 放行即可正常调用，彻底阻断跨源恶意网页攻击。
+    let allowed_origins = state.allowed_origins.clone();
+    let cors = CorsLayer::new()
+        .allow_origin(AllowOrigin::predicate(move |origin: &HeaderValue, _| {
+            let Ok(origin_str) = origin.to_str() else {
+                return false;
+            };
+            let normalized = origin_str.trim_end_matches('/');
+            normalized == "http://localhost:5173"
+                || normalized == "http://127.0.0.1:5173"
+                || allowed_origins.iter().any(|o| o == normalized)
+        }))
+        .allow_methods([
+            Method::GET,
+            Method::POST,
+            Method::PUT,
+            Method::PATCH,
+            Method::DELETE,
+            Method::OPTIONS,
+        ])
+        .allow_headers([
+            header::CONTENT_TYPE,
+            header::AUTHORIZATION,
+            header::RANGE,
+            HeaderName::from_static("x-admin-token"),
+        ]);
+
+    let protected_api = api.layer(middleware::from_fn_with_state(
+        state.clone(),
+        optional_admin_auth,
+    ));
+
     let mut router = Router::new()
-        .nest("/api/v1", api)
+        .nest("/api/v1", protected_api)
         .with_state(state)
-        .layer(
-            CorsLayer::new()
-                .allow_origin(Any)
-                .allow_methods(Any)
-                .allow_headers(Any),
-        )
+        .layer(cors)
         .layer(TraceLayer::new_for_http());
 
     if let Some(dir) = static_dir.filter(|d| d.exists()) {
@@ -132,6 +161,47 @@ pub fn build_app_router(state: AppState, static_dir: Option<PathBuf>) -> Router 
     }
 
     router
+}
+
+/// 可选管理令牌鉴权中间件（当环境变量 `SMP_ADMIN_TOKEN` 非空时启用）。
+/// 放行健康检查与拥有独立内网/会话鉴权的桥接与媒体流端点，对其余 `/api/v1/*` 校验 Bearer / `X-Admin-Token`。
+async fn optional_admin_auth(State(state): State<AppState>, req: Request, next: Next) -> Response {
+    let Some(ref expected) = state.admin_token else {
+        return next.run(req).await;
+    };
+    let path = req.uri().path();
+    let is_exempt = path == "/health"
+        || path.starts_with("/internal/")
+        || (req.method() == Method::GET
+            && (path.ends_with("/stream")
+                || path.ends_with("/image")
+                || path.contains("/hls/")
+                || path.contains("/subtitles/")
+                || path.starts_with("/files/stream")
+                || path.starts_with("/extensions/fframes/clips/")
+                || path.starts_with("/extensions/fframes/assets/")));
+    if is_exempt || req.method() == Method::OPTIONS {
+        return next.run(req).await;
+    }
+
+    let provided = req
+        .headers()
+        .get("x-admin-token")
+        .and_then(|v| v.to_str().ok())
+        .or_else(|| {
+            req.headers()
+                .get(header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.strip_prefix("Bearer "))
+        })
+        .unwrap_or("");
+
+    if !constant_time_eq(provided, expected) {
+        return err_resp(AppError::Unauthorized(
+            "admin authentication required (provide X-Admin-Token or Authorization: Bearer)".into(),
+        ));
+    }
+    next.run(req).await
 }
 
 fn err_resp(err: AppError) -> Response {
@@ -974,8 +1044,24 @@ async fn create_playback_session(
     };
 
     let session_id = Uuid::new_v4();
+    let bridge_token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
     let mut transcode_job_id = None;
-    let is_smb_source = resolved_stream.url.starts_with("smp-smb://");
+
+    // 清理超时闲置会话（>4h）并限制最大会话数，防止浏览器异常关闭导致内存无限增长
+    {
+        let mut guard = state.sessions.write().await;
+        let max_idle = Duration::from_secs(4 * 3600);
+        guard.retain(|_, v| v.last_accessed.elapsed() < max_idle);
+        if guard.len() >= 256 {
+            if let Some(oldest_key) = guard
+                .iter()
+                .min_by_key(|(_, v)| v.last_accessed)
+                .map(|(k, _)| *k)
+            {
+                guard.remove(&oldest_key);
+            }
+        }
+    }
 
     let subtitles: Vec<SubtitleTrackInfo> = source
         .subtitle_streams
@@ -1014,49 +1100,47 @@ async fn create_playback_session(
             let source_video_profile = primary_video.and_then(|v| v.profile.clone());
             let source_video_bit_depth = primary_video.and_then(|v| v.bit_depth);
 
-            // 若媒体源为 Samba（smp-smb://），先预写入会话，再通过内部 HTTP 桥接端口提供给转码容器
-            let (transcode_source_url, transcode_source_headers) = if is_smb_source {
-                let provisional = PlaybackSession {
-                    session_id,
-                    server_id: conn.server.id,
-                    server_type: conn.server.server_type,
-                    external_item_id: item.external_id.clone(),
-                    media_source_id: source.external_id.clone(),
-                    decision: decision.clone(),
-                    stream_type: StreamDeliveryType::Hls,
-                    playback_url: format!("/api/v1/playback/sessions/{session_id}/hls/index.m3u8"),
-                    transcode_job_id: None,
-                    subtitles: subtitles.clone(),
-                    audio_tracks: source.audio_streams.clone(),
-                    duration_secs: source.duration_secs.or(item.runtime_secs),
-                    start_position_secs: payload.start_position_secs.max(0.0),
-                    created_at: Utc::now(),
-                };
-                {
-                    let mut guard = state.sessions.write().await;
-                    guard.insert(
-                        session_id,
-                        ActivePlaybackSession {
-                            session: provisional,
-                            item_title: item.title.clone(),
-                            source: source.clone(),
-                            upstream_stream_url: resolved_stream.url.clone(),
-                            upstream_headers: resolved_stream.headers.clone(),
-                        },
-                    );
-                }
-                (
-                    format!(
-                        "{}/api/v1/internal/sessions/{session_id}/raw",
-                        state.internal_base_url.trim_end_matches('/')
-                    ),
-                    vec![("X-Internal-Token".into(), state.internal_token.clone())],
-                )
-            } else {
-                (resolved_stream.url.clone(), resolved_stream.headers.clone())
+            // 所有转码/封装任务（含 Emby/Jellyfin/Plex/WebDAV/Samba）统一经内部桥接端口读取，
+            // 并使用单会话随机 X-Bridge-Token，确保上游媒体服务器凭据与 SMP_INTERNAL_TOKEN 绝不进入 FFmpeg argv。
+            let provisional = PlaybackSession {
+                session_id,
+                server_id: conn.server.id,
+                server_type: conn.server.server_type,
+                external_item_id: item.external_id.clone(),
+                media_source_id: source.external_id.clone(),
+                decision: decision.clone(),
+                stream_type: StreamDeliveryType::Hls,
+                playback_url: format!("/api/v1/playback/sessions/{session_id}/hls/index.m3u8"),
+                transcode_job_id: None,
+                subtitles: subtitles.clone(),
+                audio_tracks: source.audio_streams.clone(),
+                duration_secs: source.duration_secs.or(item.runtime_secs),
+                start_position_secs: payload.start_position_secs.max(0.0),
+                created_at: Utc::now(),
             };
+            {
+                let mut guard = state.sessions.write().await;
+                guard.insert(
+                    session_id,
+                    ActivePlaybackSession {
+                        session: provisional,
+                        item_title: item.title.clone(),
+                        source: source.clone(),
+                        upstream_stream_url: resolved_stream.url.clone(),
+                        upstream_headers: resolved_stream.headers.clone(),
+                        bridge_token: bridge_token.clone(),
+                        last_accessed: Instant::now(),
+                    },
+                );
+            }
 
-            // 将上游全局流索引转换为媒体文件内的音频/内封字幕相对序号，
+            let transcode_source_url = format!(
+                "{}/api/v1/internal/sessions/{session_id}/raw",
+                state.internal_base_url.trim_end_matches('/')
+            );
+            let transcode_source_headers = vec![("X-Bridge-Token".into(), bridge_token.clone())];
+
+            // 将上游全局流索引转换为媒体文件内的音频相对序号，
             // 防止 Jellyfin/Emby 外挂字幕占位（如 index=0 为外部 ASS）导致 FFmpeg 映射不到音轨。
             let audio_ordinal = decision.selected_audio_stream_index.and_then(|sel_idx| {
                 source
@@ -1065,15 +1149,57 @@ async fn create_playback_session(
                     .position(|a| a.index == sel_idx)
                     .map(|pos| pos as i32)
             });
-            let embedded_subtitle_ordinal =
-                decision.selected_subtitle_stream_index.and_then(|sel_idx| {
-                    source
-                        .subtitle_streams
-                        .iter()
-                        .filter(|s| !s.is_external)
-                        .position(|s| s.index == sel_idx)
-                        .map(|pos| pos as i32)
-                });
+
+            // 严格区分「内封图形字幕（PGS/VobSub -> overlay）」与「文本字幕（外挂/内封 SRT/ASS -> libass subtitles=）」：
+            // 绝不再出现外挂字幕序号变 None 却仍返回 subtitle_mode=burn_in 的静默丢字幕缺陷。
+            let mut embedded_subtitle_ordinal: Option<i32> = None;
+            let mut burn_in_subtitle_file: Option<String> = None;
+            if decision.subtitle_mode == SubtitleMode::BurnIn {
+                let selected_sub = decision
+                    .selected_subtitle_stream_index
+                    .and_then(|idx| source.subtitle_streams.iter().find(|s| s.index == idx));
+                match selected_sub {
+                    Some(sub) if !sub.is_external && !sub.is_text_based => {
+                        embedded_subtitle_ordinal = source
+                            .subtitle_streams
+                            .iter()
+                            .filter(|s| !s.is_external)
+                            .position(|s| s.index == sub.index)
+                            .map(|pos| pos as i32);
+                    }
+                    Some(sub) if sub.is_text_based => {
+                        // 提取文本字幕为 WebVTT 并写入共享 subtitles 缓存，交由 FFmpeg libass 烧录
+                        match prepare_text_subtitle_for_burn_in(
+                            &state,
+                            &conn,
+                            &item.external_id,
+                            &source,
+                            sub.index,
+                            &transcode_source_url,
+                            &transcode_source_headers,
+                            session_id,
+                        )
+                        .await
+                        {
+                            Ok(fname) => {
+                                burn_in_subtitle_file = Some(fname);
+                            }
+                            Err(e) => {
+                                state.sessions.write().await.remove(&session_id);
+                                return err_resp(AppError::Transcoder(format!(
+                                    "failed preparing text subtitle for burn-in: {e}"
+                                )));
+                            }
+                        }
+                    }
+                    _ => {
+                        state.sessions.write().await.remove(&session_id);
+                        return err_resp(AppError::BadRequest(
+                            "requested burn-in subtitle stream is unavailable for server-side burn-in".into(),
+                        ));
+                    }
+                }
+            }
 
             let job_req = StartJobRequest {
                 session_id,
@@ -1082,6 +1208,7 @@ async fn create_playback_session(
                 source_video_codec,
                 source_video_profile,
                 source_video_bit_depth,
+                burn_in_subtitle_file,
                 duration_secs: source.duration_secs.or(item.runtime_secs),
                 target: TranscodeTargetConfig {
                     mode: decision.method,
@@ -1109,10 +1236,14 @@ async fn create_playback_session(
                     )
                 }
                 Err(e) => {
-                    if is_smb_source {
-                        let mut guard = state.sessions.write().await;
-                        guard.remove(&session_id);
-                    }
+                    state.sessions.write().await.remove(&session_id);
+                    let _ = tokio::fs::remove_file(
+                        state
+                            .transcode_dir
+                            .join("subtitles")
+                            .join(format!("burn-{session_id}.vtt")),
+                    )
+                    .await;
                     return err_resp(e);
                 }
             }
@@ -1157,6 +1288,8 @@ async fn create_playback_session(
                 source: source.clone(),
                 upstream_stream_url: resolved_stream.url,
                 upstream_headers: resolved_stream.headers,
+                bridge_token,
+                last_accessed: Instant::now(),
             },
         );
     }
@@ -1231,8 +1364,13 @@ async fn report_playback_progress(
     Json(payload): Json<ProgressPayload>,
 ) -> Response {
     let active = {
-        let guard = state.sessions.read().await;
-        guard.get(&session_id).cloned()
+        let mut guard = state.sessions.write().await;
+        if let Some(a) = guard.get_mut(&session_id) {
+            a.last_accessed = Instant::now();
+            Some(a.clone())
+        } else {
+            None
+        }
     };
     let Some(active) = active else {
         return err_resp(AppError::NotFound(format!(
@@ -1311,6 +1449,13 @@ async fn stop_playback_session(
             let _ = state.storage.upsert_transcode_job(&job).await;
         }
     }
+    let _ = tokio::fs::remove_file(
+        state
+            .transcode_dir
+            .join("subtitles")
+            .join(format!("burn-{session_id}.vtt")),
+    )
+    .await;
 
     if let Ok(conn) = state
         .storage
@@ -1493,26 +1638,46 @@ async fn stream_smb_session(
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
-/// 仅限 Docker 内网转码服务调用的原始会话流桥接端点（须校验 X-Internal-Token）。
+/// 仅限 Docker 内网转码服务调用的原始会话流桥接端点。
+/// 支持两种鉴权方式（均使用常量时间比较）：
+/// 1. 单会话随机 `X-Bridge-Token`（转码 FFmpeg 默认携带，杜绝上游服务器令牌与全局内部令牌出现在 `/proc/<pid>/cmdline`）
+/// 2. 全局内部令牌 `X-Internal-Token`
 async fn internal_raw_session_stream(
     State(state): State<AppState>,
     Path(session_id): Path<Uuid>,
     req_headers: HeaderMap,
 ) -> Response {
-    let token = req_headers
+    let active = {
+        let mut guard = state.sessions.write().await;
+        if let Some(a) = guard.get_mut(&session_id) {
+            a.last_accessed = Instant::now();
+            Some(a.clone())
+        } else {
+            None
+        }
+    };
+
+    let internal_tok = req_headers
         .get("x-internal-token")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    if !constant_time_eq(token, &state.internal_token) {
+    let bridge_tok = req_headers
+        .get("x-bridge-token")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+
+    let internal_ok =
+        !state.internal_token.is_empty() && constant_time_eq(internal_tok, &state.internal_token);
+    let bridge_ok = active.as_ref().is_some_and(|a| {
+        !a.bridge_token.is_empty() && constant_time_eq(bridge_tok, &a.bridge_token)
+    });
+
+    if !internal_ok && !bridge_ok {
         return err_resp(AppError::Unauthorized(
             "missing or invalid internal bridge token".into(),
         ));
     }
 
-    let active = {
-        let guard = state.sessions.read().await;
-        guard.get(&session_id).cloned()
-    };
     let Some(active) = active else {
         return err_resp(AppError::NotFound("playback session not found".into()));
     };
@@ -1735,18 +1900,12 @@ async fn serve_session_subtitle(
         }
     }
 
-    // 2. Fallback: extract embedded subtitle stream directly from the source media via transcoder FFmpeg
-    let (extract_url, extract_headers) = if active.upstream_stream_url.starts_with("smp-smb://") {
-        (
-            format!(
-                "{}/api/v1/internal/sessions/{session_id}/raw",
-                state.internal_base_url.trim_end_matches('/')
-            ),
-            vec![("X-Internal-Token".into(), state.internal_token.clone())],
-        )
-    } else {
-        (active.upstream_stream_url, active.upstream_headers)
-    };
+    // 2. Fallback: extract embedded subtitle stream via internal bridge (keeps upstream tokens out of FFmpeg argv)
+    let extract_url = format!(
+        "{}/api/v1/internal/sessions/{session_id}/raw",
+        state.internal_base_url.trim_end_matches('/')
+    );
+    let extract_headers = vec![("X-Bridge-Token".into(), active.bridge_token.clone())];
 
     let embedded_sub_ordinal = active
         .source
@@ -1818,8 +1977,109 @@ async fn list_transcodes(State(state): State<AppState>) -> Response {
     }
 }
 
-async fn cancel_transcode(State(state): State<AppState>, Path(job_id): Path<Uuid>) -> Response {
-    match state.transcoder.cancel_job(job_id, None).await {
+/// 提取文本字幕（外挂或内封 SRT/ASS/VTT）并写入共享 `cache/transcode/subtitles/burn-<session_id>.vtt`，
+/// 供转码器 FFmpeg 通过 libass `subtitles=` 滤镜执行真实硬烧录。
+#[allow(clippy::too_many_arguments)]
+async fn prepare_text_subtitle_for_burn_in(
+    state: &AppState,
+    conn: &ServerConnection,
+    external_item_id: &str,
+    source: &smp_core::MediaSource,
+    stream_index: i32,
+    bridge_url: &str,
+    bridge_headers: &[(String, String)],
+    session_id: Uuid,
+) -> Result<String, AppError> {
+    let adapter = state.adapter_for(conn.server.server_type);
+    let mut vtt_content: Option<String> = None;
+
+    if let Ok(Some(sub_res)) =
+        adapter.resolve_subtitle_stream(conn, external_item_id, source, stream_index)
+    {
+        if let Some(smb_rel) = sub_res.url.strip_prefix("smp-smb://") {
+            if let Ok(bytes) = state.samba.read_small_file(conn, smb_rel).await {
+                let text = String::from_utf8_lossy(&bytes).into_owned();
+                let vtt = srt_to_webvtt(&text);
+                if vtt.contains("-->") {
+                    vtt_content = Some(vtt);
+                }
+            }
+        } else {
+            let mut req = state.stream_http.get(&sub_res.url);
+            for (k, v) in &sub_res.headers {
+                req = req.header(k.as_str(), v.as_str());
+            }
+            if let Ok(resp) = req.send().await {
+                if resp.status().is_success() {
+                    if let Ok(text) = resp.text().await {
+                        let stripped = text.trim_start_matches('\u{feff}');
+                        if stripped.trim_start().starts_with("WEBVTT") {
+                            vtt_content = Some(stripped.to_string());
+                        } else if stripped.contains("-->") {
+                            vtt_content = Some(srt_to_webvtt(stripped));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if vtt_content.is_none() {
+        let embedded_sub_ordinal = source
+            .subtitle_streams
+            .iter()
+            .filter(|s| !s.is_external)
+            .position(|s| s.index == stream_index)
+            .map(|pos| pos as i32);
+        if embedded_sub_ordinal.is_some() {
+            let extracted = state
+                .transcoder
+                .extract_subtitle_vtt(&ExtractSubtitleRequest {
+                    source_url: bridge_url.to_string(),
+                    source_headers: bridge_headers.to_vec(),
+                    stream_index: embedded_sub_ordinal,
+                })
+                .await?;
+            if extracted.contains("-->") {
+                vtt_content = Some(extracted);
+            }
+        }
+    }
+
+    let Some(vtt) = vtt_content else {
+        return Err(AppError::NotFound(
+            "could not obtain text subtitle cues for burn-in".into(),
+        ));
+    };
+
+    let sub_dir = state.transcode_dir.join("subtitles");
+    tokio::fs::create_dir_all(&sub_dir)
+        .await
+        .map_err(|e| AppError::Transcoder(format!("failed creating subtitle dir: {e}")))?;
+    let fname = format!("burn-{session_id}.vtt");
+    tokio::fs::write(sub_dir.join(&fname), vtt.as_bytes())
+        .await
+        .map_err(|e| AppError::Transcoder(format!("failed writing burn-in subtitle: {e}")))?;
+    Ok(fname)
+}
+
+#[derive(Deserialize)]
+struct CancelTranscodeQuery {
+    session_id: Option<Uuid>,
+}
+
+async fn cancel_transcode(
+    State(state): State<AppState>,
+    Path(job_id): Path<Uuid>,
+    Query(q): Query<CancelTranscodeQuery>,
+) -> Response {
+    // 强制校验归属 session_id，防止任意请求凭 job_id 取消他人正在进行的转码任务（AGENTS.md §11）
+    let Some(sid) = q.session_id else {
+        return err_resp(AppError::BadRequest(
+            "session_id query parameter is required to verify transcode job ownership".into(),
+        ));
+    };
+    match state.transcoder.cancel_job(job_id, Some(sid)).await {
         Ok(job) => {
             let _ = state.storage.upsert_transcode_job(&job).await;
             Json(job).into_response()
@@ -2401,5 +2661,65 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn cors_blocks_evil_origin_cancel_requires_session_and_optional_admin_auth_works() {
+        let vault = SecretVault::from_raw_key(b"server-test-key-4");
+        let storage = Storage::connect_in_memory(vault).await.unwrap();
+        let transcoder =
+            TranscoderClient::new("http://127.0.0.1:1".into(), "test-token".into()).unwrap();
+        let fframes = FframesExtension::new(None, None, PathBuf::from("./cache/transcode/fframes"));
+        let mut state = AppState::new(storage, transcoder, fframes).unwrap();
+        state.admin_token = Some("super-admin-pass".into());
+        let app = build_app_router(state, None);
+
+        // 1. 恶意跨源预检不得返回 Access-Control-Allow-Origin: *
+        let preflight = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("OPTIONS")
+                    .uri("/api/v1/files/entry")
+                    .header("Origin", "https://evil.example.com")
+                    .header("Access-Control-Request-Method", "DELETE")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(preflight
+            .headers()
+            .get("access-control-allow-origin")
+            .is_none());
+
+        // 2. 开启 SMP_ADMIN_TOKEN 时未携带令牌访问写/管理接口必须返回 401
+        let unauth_del = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/api/v1/servers/{}", Uuid::new_v4()))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth_del.status(), StatusCode::UNAUTHORIZED);
+
+        // 3. 携带正确令牌但取消转码未携带 session_id 时必须返回 400（阻断越权盲删他人转码任务）
+        let missing_sid = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/transcodes/{}/cancel", Uuid::new_v4()))
+                    .header("X-Admin-Token", "super-admin-pass")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing_sid.status(), StatusCode::BAD_REQUEST);
     }
 }

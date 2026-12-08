@@ -28,6 +28,9 @@ pub struct ActivePlaybackSession {
     pub source: MediaSource,
     pub upstream_stream_url: String,
     pub upstream_headers: Vec<(String, String)>,
+    /// 单会话随机内网桥接令牌（仅用于 FFmpeg 读取 `/internal/sessions/{id}/raw`，避免上游凭据进入 FFmpeg argv）
+    pub bridge_token: String,
+    pub last_accessed: Instant,
 }
 
 /// 面向敏感接口（如服务器认证测试/创建）的滑动窗口限流器。
@@ -87,6 +90,12 @@ pub struct AppState {
     pub file_manager: FileManager,
     pub internal_token: String,
     pub internal_base_url: String,
+    /// 可选管理鉴权令牌（设置 `SMP_ADMIN_TOKEN` 时强制保护管理与写操作接口）
+    pub admin_token: Option<String>,
+    /// 显式允许的跨源白名单（`SMP_ALLOWED_ORIGINS`，逗号分隔）
+    pub allowed_origins: Vec<String>,
+    /// 共享转码缓存目录（用于向转码器传递文本硬烧录字幕文件）
+    pub transcode_dir: std::path::PathBuf,
 }
 
 impl AppState {
@@ -108,6 +117,20 @@ impl AppState {
             .unwrap_or_else(|_| "smp-dev-internal-token".to_string());
         let internal_base_url = std::env::var("SMP_SELF_URL")
             .unwrap_or_else(|_| "http://smart-media-player:8080".to_string());
+        let admin_token = std::env::var("SMP_ADMIN_TOKEN")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let allowed_origins: Vec<String> = std::env::var("SMP_ALLOWED_ORIGINS")
+            .unwrap_or_default()
+            .split(',')
+            .map(|s| s.trim().trim_end_matches('/').to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let transcode_dir = std::path::PathBuf::from(
+            std::env::var("SMP_TRANSCODE_DIR")
+                .unwrap_or_else(|_| "/app/cache/transcode".to_string()),
+        );
         Ok(Self {
             storage,
             emby: EmbyAdapter::new()?,
@@ -126,6 +149,9 @@ impl AppState {
             file_manager,
             internal_token,
             internal_base_url,
+            admin_token,
+            allowed_origins,
+            transcode_dir,
         })
     }
 

@@ -50,6 +50,18 @@ pub fn build_router(state: TranscoderApiState) -> Router {
         .with_state(state)
 }
 
+fn constant_time_eq(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() {
+        return false;
+    }
+    ab.iter()
+        .zip(bb.iter())
+        .fold(0u8, |acc, (x, y)| acc | (x ^ y))
+        == 0
+}
+
 async fn require_internal_token(
     State(state): State<TranscoderApiState>,
     req: Request,
@@ -60,7 +72,7 @@ async fn require_internal_token(
         .get("X-Internal-Token")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    if state.internal_token.is_empty() || provided != state.internal_token {
+    if state.internal_token.is_empty() || !constant_time_eq(provided, &state.internal_token) {
         return (
             StatusCode::UNAUTHORIZED,
             Json(ErrorResponse {

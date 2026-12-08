@@ -120,6 +120,10 @@ fn is_blocked_metadata_ip(ip: IpAddr) -> bool {
                 || octets[0] == 0
         }
         IpAddr::V6(v6) => {
+            // 先对 IPv4-mapped（::ffff:169.254.169.254）与 IPv4-compatible（::169.254.169.254）地址归一化再按 IPv4 规则校验
+            if let Some(v4) = v6.to_ipv4_mapped().or_else(|| v6.to_ipv4()) {
+                return is_blocked_metadata_ip(IpAddr::V4(v4));
+            }
             let segs = v6.segments();
             // fe80::/10 link-local or unspecified :: or fd00:ec2::254
             (segs[0] & 0xffc0) == 0xfe80
@@ -283,6 +287,62 @@ pub fn redact_url(raw: &str) -> String {
     url.to_string()
 }
 
+/// 对任意日志或 FFmpeg stderr 诊断文本中的 URL 查询凭据与敏感请求头执行脱敏，避免令牌落库或外泄。
+pub fn redact_text_secrets(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for (idx, tok) in input.split(' ').enumerate() {
+        if idx > 0 {
+            out.push(' ');
+        }
+        let trimmed = tok.trim_matches(|c: char| matches!(c, '\'' | '"' | '(' | ')' | ',' | ';'));
+        if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+            let redacted = redact_url(trimmed);
+            out.push_str(&tok.replace(trimmed, &redacted));
+            continue;
+        }
+        let lower = tok.to_ascii_lowercase();
+        if let Some(eq_pos) = tok.find('=') {
+            let key_lower = lower[..eq_pos]
+                .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-');
+            if key_lower.contains("token")
+                || key_lower.contains("key")
+                || key_lower.contains("pass")
+                || key_lower.contains("auth")
+                || key_lower.contains("secret")
+            {
+                out.push_str(&tok[..=eq_pos]);
+                out.push_str("REDACTED");
+                continue;
+            }
+        }
+        out.push_str(tok);
+    }
+    // 兜底屏蔽头值形式（如 Authorization: Basic xxx / X-Emby-Token: xxx）
+    for header_prefix in [
+        "Authorization:",
+        "authorization:",
+        "X-Emby-Token:",
+        "x-emby-token:",
+        "X-Plex-Token:",
+        "x-plex-token:",
+        "X-Internal-Token:",
+        "x-internal-token:",
+        "X-Bridge-Token:",
+        "x-bridge-token:",
+    ] {
+        while let Some(pos) = out.find(header_prefix) {
+            let val_start = pos + header_prefix.len();
+            let rest = &out[val_start..];
+            let end_rel = rest.find(['\r', '\n', '|']).unwrap_or(rest.len());
+            if rest[..end_rel].trim() == "REDACTED" {
+                break;
+            }
+            out.replace_range(val_start..val_start + end_rel, " REDACTED");
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -302,6 +362,10 @@ mod tests {
         assert!(validate_server_url("http://192.168.9.165:8077").is_ok());
         assert!(validate_server_url("https://plex.local:32400").is_ok());
         assert!(validate_server_url("http://169.254.169.254/latest/meta-data").is_err());
+        assert!(validate_server_url("http://[::ffff:169.254.169.254]/latest/meta-data").is_err());
+        assert!(validate_server_url("http://[::ffff:a9fe:a9fe]/latest/meta-data").is_err());
+        assert!(validate_server_url("http://[::ffff:100.100.100.200]/latest").is_err());
+        assert!(validate_server_url("http://[::169.254.169.254]/latest").is_err());
         assert!(validate_server_url("file:///etc/passwd").is_err());
         assert!(validate_server_url("http://user:pass@192.168.1.2:8096").is_err());
     }
@@ -317,6 +381,7 @@ mod tests {
         assert!(validate_smb_url("smb://192.168.9.165").is_err());
         assert!(validate_smb_url("smb://user:pass@192.168.9.165/share").is_err());
         assert!(validate_smb_url("smb://169.254.169.254/share").is_err());
+        assert!(validate_smb_url("smb://[::ffff:169.254.169.254]/share").is_err());
         assert!(validate_smb_url("smb://192.168.9.165/share/../etc").is_err());
         assert!(validate_smb_url("http://192.168.9.165/share").is_err());
     }
@@ -327,5 +392,11 @@ mod tests {
         assert!(!redacted.contains("SECRET123"));
         assert!(!redacted.contains("PLEXTOK"));
         assert!(redacted.contains("REDACTED"));
+
+        let stderr = "http://192.168.9.165:8077/stream?api_key=MYKEY999 | X-Emby-Token: EMBYSECRET | Token=\"ABC123\"";
+        let clean = redact_text_secrets(stderr);
+        assert!(!clean.contains("MYKEY999"));
+        assert!(!clean.contains("EMBYSECRET"));
+        assert!(!clean.contains("ABC123"));
     }
 }

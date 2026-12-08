@@ -11,6 +11,9 @@ pub struct FfmpegBuildInput<'a> {
     pub source_video_codec: Option<&'a str>,
     pub source_video_profile: Option<&'a str>,
     pub source_video_bit_depth: Option<u8>,
+    /// 当需要烧录文本字幕（外挂或内封 SRT/ASS/VTT）时传入缓存于 `cache/transcode/subtitles/` 的本地字幕路径，
+    /// 由 libass `subtitles=` 滤镜完成硬烧录；图形字幕（PGS/VobSub/DVB）则继续走 `[0:v:0][0:s:N]overlay`。
+    pub burn_in_subtitle_path: Option<&'a Path>,
     pub output_dir: &'a Path,
     pub target: &'a TranscodeTargetConfig,
     pub acceleration: AccelerationMethod,
@@ -21,7 +24,7 @@ pub struct FfmpegBuildInput<'a> {
 
 /// 判断源视频编码与 Profile 是否支持主流 Linux VAAPI（Intel iHD / AMD Mesa）全链路硬件解码。
 /// 对老旧/罕见编码（RV40/WMV3/VC1/MSMPEG4v3/MPEG4）、AV1（JasperLake N5095A 不支持硬解）、
-/// 未知编码及 H.264 10-bit / 4:4:4 / 4:2:2 直接返回 false，跳过注定失败的全硬解探测，
+/// 未知编码、H.264 10-bit / 4:4:4 / 4:2:2 以及 HEVC 12-bit / 4:4:4 / 4:2:2 直接返回 false，
 /// 第一时间进入「CPU 软解 + VAAPI 硬件编码」混合链路，减少 2~5 秒无效启动耗时。
 pub fn codec_supports_vaapi_hwdecode(
     codec: Option<&str>,
@@ -32,28 +35,50 @@ pub fn codec_supports_vaapi_hwdecode(
         Some(c) if !c.is_empty() => c,
         _ => return false,
     };
-    if matches!(lower.as_str(), "h264" | "avc" | "avc1") {
-        if bit_depth.unwrap_or(8) > 8 {
+    let prof_lower = profile.map(|s| s.to_ascii_lowercase());
+    let has_non_420 = prof_lower.as_deref().is_some_and(|p| {
+        p.contains("4:4:4")
+            || p.contains("444")
+            || p.contains("4:2:2")
+            || p.contains("422")
+            || p.contains("rext")
+    });
+    if matches!(lower.as_str(), "h264" | "avc" | "avc1" | "x264") {
+        if bit_depth.unwrap_or(8) > 8 || has_non_420 {
             return false;
         }
-        if let Some(p) = profile.map(|s| s.to_ascii_lowercase()) {
-            if p.contains("4:4:4")
-                || p.contains("444")
-                || p.contains("4:2:2")
-                || p.contains("422")
-                || p.contains("high 10")
-                || p.contains("high10")
-                || p.contains("hi10")
-            {
+        if let Some(ref p) = prof_lower {
+            if p.contains("high 10") || p.contains("high10") || p.contains("hi10") {
                 return false;
             }
         }
         return true;
     }
-    matches!(
-        lower.as_str(),
-        "hevc" | "h265" | "hvc1" | "hev1" | "vp9" | "mpeg2" | "mpeg2video"
-    )
+    if matches!(lower.as_str(), "hevc" | "h265" | "hvc1" | "hev1" | "x265") {
+        if bit_depth.unwrap_or(8) > 10 || has_non_420 {
+            return false;
+        }
+        return true;
+    }
+    matches!(lower.as_str(), "vp9" | "vp09" | "mpeg2" | "mpeg2video")
+}
+
+/// 按 FFmpeg libass 滤镜语法转义字幕文件路径（防止冒号/单引号/反斜杠破坏滤镜参数）。
+fn escape_ffmpeg_filter_path(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let mut out = String::with_capacity(raw.len() + 8);
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            ':' => out.push_str("\\:"),
+            '\'' => out.push_str("\\'"),
+            ',' => out.push_str("\\,"),
+            '[' => out.push_str("\\["),
+            ']' => out.push_str("\\]"),
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 /// 根据目标配置与硬件加速类型构造 HLS 封装/转码 FFmpeg 参数数组（无 Shell 注入风险）。
@@ -67,13 +92,17 @@ pub fn build_hls_ffmpeg_args(input: &FfmpegBuildInput<'_>) -> Vec<String> {
     ];
 
     let is_transcode = input.target.mode == PlaybackMethod::Transcode;
+    let burn_text_sub =
+        is_transcode && input.target.burn_in_subtitle && input.burn_in_subtitle_path.is_some();
     let burn_image_sub = is_transcode
         && input.target.burn_in_subtitle
+        && !burn_text_sub
         && input.target.subtitle_stream_index.is_some();
     let use_full_vaapi = is_transcode
         && input.acceleration == AccelerationMethod::Vaapi
         && input.vaapi_full_hwdecode
         && !burn_image_sub
+        && !burn_text_sub
         && codec_supports_vaapi_hwdecode(
             input.source_video_codec,
             input.source_video_profile,
@@ -167,14 +196,22 @@ pub fn build_hls_ffmpeg_args(input: &FfmpegBuildInput<'_>) -> Vec<String> {
         args.push("0:a:0?".into());
     }
 
-    // Video encoding / copy
+    // Video encoding / copy（别名集与 smp-playback::remux_uses_fmp4 保持严格一致）
     let use_fmp4 = !is_transcode
         && matches!(
             input
                 .source_video_codec
                 .map(|s| s.to_ascii_lowercase())
                 .as_deref(),
-            Some("hevc") | Some("h265") | Some("hvc1") | Some("hev1") | Some("av1") | Some("vp9")
+            Some("hevc")
+                | Some("h265")
+                | Some("hvc1")
+                | Some("hev1")
+                | Some("x265")
+                | Some("av1")
+                | Some("av01")
+                | Some("vp9")
+                | Some("vp09")
         );
 
     if !is_transcode {
@@ -187,7 +224,7 @@ pub fn build_hls_ffmpeg_args(input: &FfmpegBuildInput<'_>) -> Vec<String> {
                     .source_video_codec
                     .map(|s| s.to_ascii_lowercase())
                     .as_deref(),
-                Some("hevc") | Some("h265") | Some("hvc1") | Some("hev1")
+                Some("hevc") | Some("h265") | Some("hvc1") | Some("hev1") | Some("x265")
             )
         {
             args.push("-tag:v".into());
@@ -236,6 +273,13 @@ pub fn build_hls_ffmpeg_args(input: &FfmpegBuildInput<'_>) -> Vec<String> {
             args.push(vaapi_vf);
         } else {
             let mut vf_parts: Vec<String> = Vec::new();
+            if let Some(sub_path) = input.burn_in_subtitle_path.filter(|_| burn_text_sub) {
+                // 文本字幕硬烧录使用 libass subtitles= 滤镜（图形字幕 PGS/VobSub 走上方 overlay 分支）
+                vf_parts.push(format!(
+                    "subtitles=filename='{}'",
+                    escape_ffmpeg_filter_path(sub_path)
+                ));
+            }
             if let Some(sc) = scale_expr {
                 vf_parts.push(sc);
             }
@@ -492,6 +536,7 @@ mod tests {
             source_video_codec: Some("h264"),
             source_video_profile: Some("High"),
             source_video_bit_depth: Some(8),
+            burn_in_subtitle_path: None,
             output_dir: &dir,
             target: &target,
             acceleration: AccelerationMethod::None,
@@ -541,6 +586,7 @@ mod tests {
             source_video_codec: Some("hevc"),
             source_video_profile: Some("Main 10"),
             source_video_bit_depth: Some(10),
+            burn_in_subtitle_path: None,
             output_dir: &dir,
             target: &target,
             acceleration: AccelerationMethod::None,
@@ -575,6 +621,7 @@ mod tests {
             source_video_codec: Some("hevc"),
             source_video_profile: Some("Main 10"),
             source_video_bit_depth: Some(10),
+            burn_in_subtitle_path: None,
             output_dir: &dir,
             target: &target,
             acceleration: AccelerationMethod::Vaapi,
@@ -593,6 +640,7 @@ mod tests {
             source_video_codec: Some("hevc"),
             source_video_profile: None,
             source_video_bit_depth: None,
+            burn_in_subtitle_path: None,
             output_dir: &dir,
             target: &target,
             acceleration: AccelerationMethod::Vaapi,
@@ -621,6 +669,7 @@ mod tests {
                 source_video_codec: vc,
                 source_video_profile: prof,
                 source_video_bit_depth: bd,
+                burn_in_subtitle_path: None,
                 output_dir: &dir,
                 target: &target,
                 acceleration: AccelerationMethod::Vaapi,
@@ -634,5 +683,64 @@ mod tests {
             assert!(legacy_args.iter().any(|a| a.contains("hwupload")));
             assert!(legacy_args.windows(2).any(|w| w == ["-c:v", "h264_vaapi"]));
         }
+    }
+
+    #[test]
+    fn burn_in_uses_libass_for_text_subs_and_overlay_for_bitmap_subs() {
+        let dir = PathBuf::from("/tmp/job-sub");
+        let sub_file = PathBuf::from("/app/cache/transcode/subtitles/abc123.vtt");
+
+        // 1. 文本字幕烧录走 libass subtitles= 滤镜且关闭全硬解以便 CPU 叠字后再 hwupload
+        let text_target = TranscodeTargetConfig {
+            mode: PlaybackMethod::Transcode,
+            video_codec: Some("h264".into()),
+            audio_codec: Some("aac".into()),
+            max_height: Some(1080),
+            video_bitrate_kbps: Some(6000),
+            audio_stream_index: Some(0),
+            subtitle_stream_index: None,
+            burn_in_subtitle: true,
+            start_time_secs: 0.0,
+            preferred_acceleration: AccelerationMethod::Vaapi,
+            allow_software_fallback: true,
+        };
+        let text_args = build_hls_ffmpeg_args(&FfmpegBuildInput {
+            source_url: "http://smart-media-player:8080/api/v1/internal/sessions/1/raw",
+            source_headers: &[],
+            source_video_codec: Some("h264"),
+            source_video_profile: Some("High"),
+            source_video_bit_depth: Some(8),
+            burn_in_subtitle_path: Some(&sub_file),
+            output_dir: &dir,
+            target: &text_target,
+            acceleration: AccelerationMethod::Vaapi,
+            vaapi_device: Some("/dev/dri/renderD128"),
+            vaapi_full_hwdecode: true,
+        });
+        assert!(!text_args.windows(2).any(|w| w == ["-hwaccel", "vaapi"]));
+        assert!(text_args
+            .iter()
+            .any(|a| a.contains("subtitles=filename=") && a.contains("abc123.vtt")));
+        assert!(!text_args.iter().any(|a| a == "-filter_complex"));
+
+        // 2. 图形字幕（PGS/VobSub）烧录走 [0:v:0][0:s:0]overlay
+        let img_target = TranscodeTargetConfig {
+            subtitle_stream_index: Some(0),
+            ..text_target
+        };
+        let img_args = build_hls_ffmpeg_args(&FfmpegBuildInput {
+            source_url: "http://smart-media-player:8080/api/v1/internal/sessions/1/raw",
+            source_headers: &[],
+            source_video_codec: Some("h264"),
+            source_video_profile: Some("High"),
+            source_video_bit_depth: Some(8),
+            burn_in_subtitle_path: None,
+            output_dir: &dir,
+            target: &img_target,
+            acceleration: AccelerationMethod::Vaapi,
+            vaapi_device: Some("/dev/dri/renderD128"),
+            vaapi_full_hwdecode: true,
+        });
+        assert!(img_args.iter().any(|a| a.contains("[0:v:0][0:s:0]overlay")));
     }
 }

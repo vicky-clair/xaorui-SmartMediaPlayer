@@ -78,8 +78,8 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
     }
   };
 
-  const handleCancelJob = async (jobId: string) => {
-    await api.cancelTranscode(jobId);
+  const handleCancelJob = async (jobId: string, sessionId: string) => {
+    await api.cancelTranscode(jobId, sessionId);
     const updated = await api.listTranscodes();
     setJobs(updated);
   };
@@ -312,7 +312,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                 </div>
                 {(j.status === 'running' || j.status === 'preparing') && (
                   <button
-                    onClick={() => handleCancelJob(j.job_id)}
+                    onClick={() => handleCancelJob(j.job_id, j.session_id)}
                     className="rounded-lg bg-red-500/15 px-2.5 py-1 text-red-500 hover:bg-red-500/25"
                   >
                     {t.settings.cancel}

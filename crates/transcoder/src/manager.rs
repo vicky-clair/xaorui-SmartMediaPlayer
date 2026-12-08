@@ -5,8 +5,8 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use smp_core::{
-    redact_url, validate_server_url, AccelerationMethod, AppError, AppResult, HardwareReport,
-    PlaybackMethod, TranscodeJob, TranscodeStatus, TranscodeTargetConfig,
+    redact_text_secrets, redact_url, validate_server_url, AccelerationMethod, AppError, AppResult,
+    HardwareReport, PlaybackMethod, TranscodeJob, TranscodeStatus, TranscodeTargetConfig,
 };
 use smp_hardware::{first_vaapi_device, probe_hardware};
 use std::collections::HashMap;
@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
-use tokio::sync::{oneshot, RwLock};
+use tokio::sync::{oneshot, watch, RwLock};
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
@@ -58,6 +58,9 @@ pub struct StartJobRequest {
     pub source_video_profile: Option<String>,
     #[serde(default)]
     pub source_video_bit_depth: Option<u8>,
+    /// 文本字幕烧录时传入 `cache/transcode/subtitles/` 下的缓存文件名（仅允许单级文件名）
+    #[serde(default)]
+    pub burn_in_subtitle_file: Option<String>,
     pub duration_secs: Option<f64>,
     pub target: TranscodeTargetConfig,
 }
@@ -108,6 +111,7 @@ pub struct RenderStudioClipResponse {
 struct ActiveJobRecord {
     job: TranscodeJob,
     cancel_tx: Option<oneshot::Sender<()>>,
+    done_rx: watch::Receiver<bool>,
     last_accessed: DateTime<Utc>,
 }
 
@@ -189,6 +193,36 @@ impl TranscodeManager {
         // Validate upstream URL against SSRF
         validate_server_url(&req.source_url)?;
 
+        // 校验文本字幕烧录文件名（若提供，严格限制在 subtitles/ 缓存目录内，杜绝路径穿越）
+        let burn_in_sub_path = match req
+            .burn_in_subtitle_file
+            .as_deref()
+            .filter(|s| !s.is_empty())
+        {
+            Some(fname) => {
+                let safe = sanitize_single_subtitle_filename(fname)?;
+                let full = self.config.transcode_dir.join("subtitles").join(safe);
+                if !full.is_file() {
+                    return Err(AppError::BadRequest(
+                        "requested burn-in text subtitle file not found in cache".into(),
+                    ));
+                }
+                Some(full)
+            }
+            None => None,
+        };
+
+        // 严禁静默丢弃字幕：请求了烧录字幕时必须具备内封图形字幕序号或已提取的文本字幕文件之一
+        if req.target.mode == PlaybackMethod::Transcode
+            && req.target.burn_in_subtitle
+            && req.target.subtitle_stream_index.is_none()
+            && burn_in_sub_path.is_none()
+        {
+            return Err(AppError::BadRequest(
+                "burn_in_subtitle requested without a valid embedded image subtitle stream or cached text subtitle file".into(),
+            ));
+        }
+
         // Enforce configured output limits
         if let Some(h) = req.target.max_height {
             req.target.max_height = Some(h.min(self.config.max_output_height));
@@ -197,33 +231,8 @@ impl TranscodeManager {
             req.target.video_bitrate_kbps = Some(b.min(self.config.max_video_bitrate_kbps));
         }
 
-        // Enforce concurrency cap (cancel oldest idle job if at capacity? No — reject cleanly to avoid killing another user's job!)
-        {
-            let guard = self.jobs.read().await;
-            let running_count = guard
-                .values()
-                .filter(|r| {
-                    matches!(
-                        r.job.status,
-                        TranscodeStatus::Queued
-                            | TranscodeStatus::Preparing
-                            | TranscodeStatus::Running
-                    )
-                })
-                .count();
-            if running_count >= self.config.max_concurrent_jobs {
-                return Err(AppError::Conflict(format!(
-                    "maximum concurrent transcode jobs ({}) reached",
-                    self.config.max_concurrent_jobs
-                )));
-            }
-        }
-
         let job_id = Uuid::new_v4();
         let output_dir = self.config.transcode_dir.join(job_id.to_string());
-        tokio::fs::create_dir_all(&output_dir)
-            .await
-            .map_err(|e| AppError::Transcoder(format!("failed to create job dir: {e}")))?;
 
         let hw_report = self.hardware.read().await.clone();
         let vaapi_device = first_vaapi_device(&hw_report);
@@ -255,16 +264,44 @@ impl TranscodeManager {
         };
 
         let (cancel_tx, cancel_rx) = oneshot::channel();
+        let (done_tx, done_rx) = watch::channel(false);
+
+        // 单写锁内原子完成「并发上限检查 + 占位登记」，彻底消除 TOCTOU 竞态突破并发上限
         {
             let mut guard = self.jobs.write().await;
+            let running_count = guard
+                .values()
+                .filter(|r| {
+                    matches!(
+                        r.job.status,
+                        TranscodeStatus::Queued
+                            | TranscodeStatus::Preparing
+                            | TranscodeStatus::Running
+                    )
+                })
+                .count();
+            if running_count >= self.config.max_concurrent_jobs {
+                return Err(AppError::Conflict(format!(
+                    "maximum concurrent transcode jobs ({}) reached",
+                    self.config.max_concurrent_jobs
+                )));
+            }
             guard.insert(
                 job_id,
                 ActiveJobRecord {
                     job: job.clone(),
                     cancel_tx: Some(cancel_tx),
+                    done_rx,
                     last_accessed: now,
                 },
             );
+        }
+
+        if let Err(e) = tokio::fs::create_dir_all(&output_dir).await {
+            self.jobs.write().await.remove(&job_id);
+            return Err(AppError::Transcoder(format!(
+                "failed to create job dir: {e}"
+            )));
         }
 
         let mgr = self.clone();
@@ -273,10 +310,12 @@ impl TranscodeManager {
             mgr.run_job_with_fallback(
                 job_id,
                 req,
+                burn_in_sub_path,
                 out_dir_clone,
                 initial_accel,
                 vaapi_device,
                 cancel_rx,
+                done_tx,
             )
             .await;
         });
@@ -310,18 +349,25 @@ impl TranscodeManager {
             .ok_or_else(|| AppError::Internal("job vanished during startup".into()))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn run_job_with_fallback(
         self,
         job_id: Uuid,
         req: StartJobRequest,
+        burn_in_sub_path: Option<PathBuf>,
         output_dir: PathBuf,
         initial_accel: AccelerationMethod,
         vaapi_device: Option<String>,
         mut cancel_rx: oneshot::Receiver<()>,
+        done_tx: watch::Sender<bool>,
     ) {
+        // 全生命周期共享同一个超时截止时间，避免多次回退使总耗时膨胀至 3×timeout
+        let job_deadline =
+            tokio::time::Instant::now() + Duration::from_secs(self.config.job_timeout_secs);
         let try_full_vaapi = initial_accel == AccelerationMethod::Vaapi
             && req.target.mode == PlaybackMethod::Transcode
             && !req.target.burn_in_subtitle
+            && burn_in_sub_path.is_none()
             && codec_supports_vaapi_hwdecode(
                 req.source_video_codec.as_deref(),
                 req.source_video_profile.as_deref(),
@@ -332,17 +378,19 @@ impl TranscodeManager {
             .spawn_ffmpeg_once(
                 job_id,
                 &req,
+                burn_in_sub_path.as_deref(),
                 &output_dir,
                 initial_accel,
                 vaapi_device.as_deref(),
                 try_full_vaapi,
+                job_deadline,
                 &mut cancel_rx,
             )
             .await;
 
         // 若全链路 VAAPI 硬解失败（如罕见色彩格式/Profile），优先回退至混合 VAAPI（CPU 解码 + GPU 编码）
         if let AttemptOutcome::Failed(_, ref err_msg) = attempt {
-            if try_full_vaapi {
+            if try_full_vaapi && tokio::time::Instant::now() < job_deadline {
                 warn!(
                     job_id = %job_id,
                     error = %err_msg,
@@ -353,10 +401,12 @@ impl TranscodeManager {
                     .spawn_ffmpeg_once(
                         job_id,
                         &req,
+                        burn_in_sub_path.as_deref(),
                         &output_dir,
                         AccelerationMethod::Vaapi,
                         vaapi_device.as_deref(),
                         false,
+                        job_deadline,
                         &mut cancel_rx,
                     )
                     .await;
@@ -383,6 +433,7 @@ impl TranscodeManager {
             AttemptOutcome::Failed(code, err_msg) => {
                 let can_fallback = req.target.mode == PlaybackMethod::Transcode
                     && req.target.allow_software_fallback
+                    && tokio::time::Instant::now() < job_deadline
                     && !matches!(
                         initial_accel,
                         AccelerationMethod::Software | AccelerationMethod::None
@@ -411,10 +462,12 @@ impl TranscodeManager {
                         .spawn_ffmpeg_once(
                             job_id,
                             &req,
+                            burn_in_sub_path.as_deref(),
                             &output_dir,
                             AccelerationMethod::Software,
                             None,
                             false,
+                            job_deadline,
                             &mut cancel_rx,
                         )
                         .await
@@ -458,6 +511,7 @@ impl TranscodeManager {
                 }
             }
         }
+        let _ = done_tx.send(true);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -465,10 +519,12 @@ impl TranscodeManager {
         &self,
         job_id: Uuid,
         req: &StartJobRequest,
+        burn_in_subtitle_path: Option<&Path>,
         output_dir: &Path,
         accel: AccelerationMethod,
         vaapi_device: Option<&str>,
         vaapi_full_hwdecode: bool,
+        job_deadline: tokio::time::Instant,
         cancel_rx: &mut oneshot::Receiver<()>,
     ) -> AttemptOutcome {
         let args = build_hls_ffmpeg_args(&FfmpegBuildInput {
@@ -477,6 +533,7 @@ impl TranscodeManager {
             source_video_codec: req.source_video_codec.as_deref(),
             source_video_profile: req.source_video_profile.as_deref(),
             source_video_bit_depth: req.source_video_bit_depth,
+            burn_in_subtitle_path,
             output_dir,
             target: &req.target,
             acceleration: accel,
@@ -540,7 +597,7 @@ impl TranscodeManager {
             });
         }
 
-        // Capture last lines of stderr for diagnostics (redacting any potential secret)
+        // Capture last lines of stderr for diagnostics (redacting any credentials/tokens)
         let stderr_handle = child.stderr.take().map(|stderr| {
             tokio::spawn(async move {
                 let mut reader = BufReader::new(stderr).lines();
@@ -549,13 +606,12 @@ impl TranscodeManager {
                     if tail.len() >= 12 {
                         tail.remove(0);
                     }
-                    tail.push(line);
+                    tail.push(redact_text_secrets(&line));
                 }
                 tail.join(" | ")
             })
         });
 
-        let timeout = Duration::from_secs(self.config.job_timeout_secs);
         let outcome = tokio::select! {
             status_res = child.wait() => {
                 let stderr_text = match stderr_handle {
@@ -580,7 +636,7 @@ impl TranscodeManager {
                 let _ = child.wait().await;
                 AttemptOutcome::Cancelled
             }
-            _ = tokio::time::sleep(timeout) => {
+            _ = tokio::time::sleep_until(job_deadline) => {
                 let _ = child.kill().await;
                 let _ = child.wait().await;
                 AttemptOutcome::Failed(None, "transcode job exceeded configured timeout".into())
@@ -595,7 +651,7 @@ impl TranscodeManager {
         job_id: Uuid,
         session_id: Option<Uuid>,
     ) -> AppResult<TranscodeJob> {
-        let (job_snapshot, out_dir) = {
+        let (job_snapshot, out_dir, mut done_rx) = {
             let mut guard = self.jobs.write().await;
             let rec = guard
                 .get_mut(&job_id)
@@ -621,12 +677,17 @@ impl TranscodeManager {
                 rec.job.status = TranscodeStatus::Cancelled;
                 rec.job.updated_at = Utc::now();
             }
-            (rec.job.clone(), PathBuf::from(&rec.job.output_dir))
+            (
+                rec.job.clone(),
+                PathBuf::from(&rec.job.output_dir),
+                rec.done_rx.clone(),
+            )
         };
 
-        // 取消后异步短暂等待 FFmpeg 退出并立刻回收临时切片目录，避免磁盘堆积
+        // 取消后等待子进程真正退出信号（最多 5 秒）后再删除临时切片目录，避免 FFmpeg 尚未退出仍继续写入
         tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(400)).await;
+            let _ =
+                tokio::time::timeout(Duration::from_secs(5), done_rx.wait_for(|done| *done)).await;
             let _ = tokio::fs::remove_dir_all(&out_dir).await;
         });
 
@@ -1184,6 +1245,23 @@ async fn probe_local_video(path: &Path) -> AppResult<(f64, bool)> {
         })
         .unwrap_or(false);
     Ok((duration, has_audio))
+}
+
+fn sanitize_single_subtitle_filename(name: &str) -> AppResult<String> {
+    if name.is_empty()
+        || name.contains("..")
+        || name.contains('/')
+        || name.contains('\\')
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        || !(name.ends_with(".vtt") || name.ends_with(".ass") || name.ends_with(".srt"))
+    {
+        return Err(AppError::SecurityViolation(format!(
+            "invalid cached subtitle filename '{name}'"
+        )));
+    }
+    Ok(name.to_string())
 }
 
 fn sanitize_single_filename(name: &str, expected_ext: &str) -> AppResult<String> {

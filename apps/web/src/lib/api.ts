@@ -246,8 +246,11 @@ export const api = {
 
   listHistory: () => request<PlaybackHistoryItem[]>('/api/v1/playback/history'),
   listTranscodes: () => request<TranscodeJob[]>('/api/v1/transcodes'),
-  cancelTranscode: (jobId: string) =>
-    request<TranscodeJob>(`/api/v1/transcodes/${jobId}/cancel`, { method: 'POST' }),
+  cancelTranscode: (jobId: string, sessionId: string) =>
+    request<TranscodeJob>(
+      `/api/v1/transcodes/${jobId}/cancel?session_id=${encodeURIComponent(sessionId)}`,
+      { method: 'POST' },
+    ),
 
   getHardware: () => request<HardwareReport>('/api/v1/hardware'),
   refreshHardware: () => request<HardwareReport>('/api/v1/hardware/refresh', { method: 'POST' }),
