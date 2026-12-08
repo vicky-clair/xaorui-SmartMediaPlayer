@@ -455,9 +455,9 @@ struct LibrariesQuery {
 
 const ITEM_DETAIL_CACHE_TTL: Duration = Duration::from_secs(120);
 const HARDWARE_CACHE_TTL: Duration = Duration::from_secs(30);
-const MULTI_SERVER_LIB_TIMEOUT: Duration = Duration::from_secs(7);
-const MULTI_SERVER_MEDIA_TIMEOUT: Duration = Duration::from_secs(8);
-const MULTI_SERVER_SEARCH_TIMEOUT: Duration = Duration::from_secs(15);
+const MULTI_SERVER_LIB_TIMEOUT: Duration = Duration::from_secs(15);
+const MULTI_SERVER_MEDIA_TIMEOUT: Duration = Duration::from_secs(20);
+const MULTI_SERVER_SEARCH_TIMEOUT: Duration = Duration::from_secs(30);
 
 async fn get_cached_media_item(
     state: &AppState,

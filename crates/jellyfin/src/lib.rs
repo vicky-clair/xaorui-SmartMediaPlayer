@@ -7,9 +7,9 @@ use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, AUTHORIZATION};
 use serde::Deserialize;
 use serde_json::json;
 use smp_adapters::{
-    build_safe_http_client, media_item_matches_tokens, primary_search_term, split_search_tokens,
-    AuthCredentials, AuthResult, ImageKind, MediaListPage, MediaQuery, MediaServerAdapter,
-    PlaybackReport, ResolvedUpstreamStream,
+    build_safe_http_client, format_upstream_http_error, media_item_matches_tokens,
+    primary_search_term, split_search_tokens, AuthCredentials, AuthResult, ImageKind,
+    MediaListPage, MediaQuery, MediaServerAdapter, PlaybackReport, ResolvedUpstreamStream,
 };
 use smp_core::{
     validate_server_url, AdapterCapabilities, AppError, AppResult, AudioStream, Library, MediaItem,
@@ -30,7 +30,8 @@ pub struct JellyfinAdapter {
 impl JellyfinAdapter {
     pub fn new() -> AppResult<Self> {
         Ok(Self {
-            http: build_safe_http_client(20)?,
+            // 超大媒体库（如 8 万+ 条目）在冷启动或按时长排序时可能需要 20s+，放宽至 45s
+            http: build_safe_http_client(45)?,
         })
     }
 
@@ -588,7 +589,7 @@ impl MediaServerAdapter for JellyfinAdapter {
             .headers(self.headers_for(conn)?)
             .send()
             .await
-            .map_err(|e| AppError::Upstream(format!("failed to fetch Jellyfin libraries: {e}")))?;
+            .map_err(|e| format_upstream_http_error("Jellyfin", "获取媒体库列表", &e))?;
 
         if resp.status().as_u16() == 401 {
             return Err(AppError::Unauthorized(
@@ -658,9 +659,11 @@ impl MediaServerAdapter for JellyfinAdapter {
 
         {
             let mut pairs = url.query_pairs_mut();
+            // 列表页仅拉取卡片与搜索所需的轻量字段，移除沉重的 MediaSources/Overview/Genres 大表关联，
+            // 显著加速超大媒体库（8万+ 条目）翻页与排序；打开详情或起播时再由 get_media_item 按单条拉取完整流信息。
             pairs.append_pair(
                 "Fields",
-                "Overview,Genres,MediaSources,PrimaryImageAspectRatio,UserData,Path,DateCreated",
+                "PrimaryImageAspectRatio,UserData,Path,DateCreated",
             );
             pairs.append_pair("EnableTotalRecordCount", "true");
             pairs.append_pair("StartIndex", &upstream_start.to_string());
@@ -716,7 +719,7 @@ impl MediaServerAdapter for JellyfinAdapter {
             .headers(self.headers_for(conn)?)
             .send()
             .await
-            .map_err(|e| AppError::Upstream(format!("failed to list Jellyfin media items: {e}")))?;
+            .map_err(|e| format_upstream_http_error("Jellyfin", "查询媒体列表", &e))?;
 
         if !resp.status().is_success() {
             return Err(AppError::Upstream(format!(

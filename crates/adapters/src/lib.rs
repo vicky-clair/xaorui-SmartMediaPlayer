@@ -435,6 +435,26 @@ pub fn infer_codecs_from_filename(filename: &str, container: &str) -> InferredCo
     }
 }
 
+/// 将上游媒体服务器的 reqwest 网络/超时错误转换为友好、脱敏的应用错误，
+/// 避免将包含长查询参数或内部细节的原始 reqwest 错误文本直接暴露给前端（AGENTS.md §16）。
+pub fn format_upstream_http_error(
+    server_label: &str,
+    action: &str,
+    err: &reqwest::Error,
+) -> AppError {
+    if err.is_timeout() {
+        AppError::Upstream(format!(
+            "{server_label} 响应超时（当前媒体库条目较多或正在后台扫库，请稍后重试，或切换为按名称排序/文件夹模式）"
+        ))
+    } else if err.is_connect() {
+        AppError::Upstream(format!(
+            "无法连接到 {server_label}（请确认服务器已开机在线且局域网地址可达）"
+        ))
+    } else {
+        AppError::Upstream(format!("{server_label} {action}失败，请稍后重试"))
+    }
+}
+
 /// 构造带 SSRF 跳转校验的 reqwest 客户端，每一跳重定向均经过安全 URL 检查。
 pub fn build_safe_http_client(timeout_secs: u64) -> AppResult<reqwest::Client> {
     let policy = Policy::custom(|attempt| {
