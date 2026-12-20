@@ -44,6 +44,8 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
   const [refreshingHw, setRefreshingHw] = useState(false);
   const [jobs, setJobs] = useState<TranscodeJob[]>([]);
   const [fframes, setFframes] = useState<FframesStatus | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const savedTimerRef = React.useRef<number | null>(null);
 
   useEffect(() => {
     setForm(settings);
@@ -52,17 +54,24 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
   useEffect(() => {
     api.listTranscodes().then(setJobs).catch(() => {});
     api.getFframesStatus().then(setFframes).catch(() => {});
+    return () => {
+      if (savedTimerRef.current) window.clearTimeout(savedTimerRef.current);
+    };
   }, []);
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     setSaving(true);
     setSavedNotice(false);
+    setErrorMsg(null);
     try {
       const updated = await api.saveSettings(form);
       onSettingsUpdated(updated);
       setSavedNotice(true);
-      setTimeout(() => setSavedNotice(false), 2500);
+      if (savedTimerRef.current) window.clearTimeout(savedTimerRef.current);
+      savedTimerRef.current = window.setTimeout(() => setSavedNotice(false), 2500);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to save settings');
     } finally {
       setSaving(false);
     }
@@ -70,22 +79,35 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
 
   const handleRefreshHw = async () => {
     setRefreshingHw(true);
+    setErrorMsg(null);
     try {
       const next = await api.refreshHardware();
       onHardwareUpdated(next);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to refresh hardware');
     } finally {
       setRefreshingHw(false);
     }
   };
 
   const handleCancelJob = async (jobId: string, sessionId: string) => {
-    await api.cancelTranscode(jobId, sessionId);
-    const updated = await api.listTranscodes();
-    setJobs(updated);
+    setErrorMsg(null);
+    try {
+      await api.cancelTranscode(jobId, sessionId);
+      const updated = await api.listTranscodes();
+      setJobs(updated);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to cancel transcode job');
+    }
   };
 
   return (
     <div className="mx-auto max-w-4xl space-y-6">
+      {errorMsg && (
+        <div className="rounded-xl border border-red-500/30 bg-red-500/10 px-4 py-2.5 text-xs text-red-400">
+          {errorMsg}
+        </div>
+      )}
       {/* Playback Preferences */}
       <form onSubmit={handleSave} className="rounded-2xl border p-6 smp-surface">
         <div className="mb-4 flex items-center justify-between">
@@ -306,6 +328,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                     </span>
                     <span className="smp-muted">
                       {t.settings.accelPrefix}: {j.active_acceleration}
+                      {j.decode_mode ? ` · ${j.decode_mode}` : ''}
                       {j.fallback_used ? t.settings.fallbackTag : ''}
                     </span>
                   </div>

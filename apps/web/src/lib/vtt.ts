@@ -9,7 +9,8 @@ export interface VttCue {
 }
 
 function parseTimestamp(raw: string): number {
-  const cleaned = raw.trim().replace(',', '.').split(' ')[0];
+  // W3C WebVTT 允许时间戳后使用空格或 Tab 分隔 cue settings（CQR-019）
+  const cleaned = raw.trim().replace(',', '.').split(/\s+/)[0];
   const parts = cleaned.split(':').map(Number);
   if (parts.some((n) => Number.isNaN(n))) return 0;
   if (parts.length === 3) {

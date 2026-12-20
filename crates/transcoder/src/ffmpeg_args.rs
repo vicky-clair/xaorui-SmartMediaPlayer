@@ -242,7 +242,7 @@ pub fn build_hls_ffmpeg_args(input: &FfmpegBuildInput<'_>) -> Vec<String> {
         let scale_expr = input
             .target
             .max_height
-            .map(|h| format!("scale=-2:'min(ih,{h})'"));
+            .map(|h| format!("scale=-2:'min(ih,{})'", h.max(144)));
 
         if burn_image_sub {
             let sidx = input.target.subtitle_stream_index.unwrap();
@@ -274,11 +274,19 @@ pub fn build_hls_ffmpeg_args(input: &FfmpegBuildInput<'_>) -> Vec<String> {
         } else {
             let mut vf_parts: Vec<String> = Vec::new();
             if let Some(sub_path) = input.burn_in_subtitle_path.filter(|_| burn_text_sub) {
-                // 文本字幕硬烧录使用 libass subtitles= 滤镜（图形字幕 PGS/VobSub 走上方 overlay 分支）
+                // 文本字幕硬烧录使用 libass subtitles= 滤镜（图形字幕 PGS/VobSub 走上方 overlay 分支）；
+                // 当启用前置 -ss 快进起播时，先平移帧 PTS 对齐字幕绝对时间戳，烧录完再重置 PTS=0（CQR-016）。
+                let seek_offset = input.target.start_time_secs;
+                if seek_offset > 0.5 {
+                    vf_parts.push(format!("setpts=PTS+{seek_offset:.3}/TB"));
+                }
                 vf_parts.push(format!(
                     "subtitles=filename='{}'",
                     escape_ffmpeg_filter_path(sub_path)
                 ));
+                if seek_offset > 0.5 {
+                    vf_parts.push("setpts=PTS-STARTPTS".into());
+                }
             }
             if let Some(sc) = scale_expr {
                 vf_parts.push(sc);

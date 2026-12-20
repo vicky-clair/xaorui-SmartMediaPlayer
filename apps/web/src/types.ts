@@ -142,6 +142,14 @@ export interface PlaybackCapabilities {
 export type PlaybackMethod = 'direct_play' | 'remux' | 'transcode';
 export type SubtitleMode = 'none' | 'sidecar_vtt' | 'burn_in';
 export type AccelerationMethod = 'none' | 'vaapi' | 'qsv' | 'nvenc' | 'software';
+export type DecodeMode = 'remux_copy' | 'full_hw' | 'hybrid_cpu_decode' | 'software';
+export type TranscodeStatus =
+  | 'preparing'
+  | 'running'
+  | 'completed'
+  | 'failed'
+  | 'cancelled'
+  | 'expired';
 
 export interface PlaybackDecision {
   method: PlaybackMethod;
@@ -179,6 +187,8 @@ export interface PlaybackSession {
   stream_type: 'native' | 'hls';
   playback_url: string;
   transcode_job_id?: string | null;
+  decode_mode?: DecodeMode | null;
+  fallback_used?: boolean;
   subtitles: SubtitleTrackInfo[];
   audio_tracks: AudioStream[];
   duration_secs?: number | null;
@@ -211,8 +221,9 @@ export interface TranscodeJob {
   job_id: string;
   session_id: string;
   source_ref: string;
-  status: string;
+  status: TranscodeStatus;
   active_acceleration: AccelerationMethod;
+  decode_mode: DecodeMode;
   fallback_used: boolean;
   progress_percent?: number | null;
   pid?: number | null;

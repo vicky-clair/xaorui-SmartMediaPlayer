@@ -6,7 +6,7 @@
 **Project Type:** Self-hosted Web Media Player
 **Primary Platform:** Docker on Linux
 **Primary Client:** Windows 11 Edge / Chrome
-**Media Servers:** Emby + Plex
+**Media Servers:** Emby + Jellyfin + Plex + WebDAV + Samba (per ADR-0002 / ADR-0003)
 **Backend:** Rust + Axum
 **Frontend:** React + TypeScript
 **Media Engine:** FFmpeg / FFprobe
@@ -459,9 +459,8 @@ Every transcoding task must have:
 - Error details
 - Temporary output location
 
-Required states:
+Required states (amended by ADR-0007 — `queued` removed in favor of immediate `409 Conflict` when concurrent capacity is reached):
 
-- queued
 - preparing
 - running
 - completed
@@ -471,14 +470,14 @@ Required states:
 
 Requirements:
 
-- Limit concurrent jobs.
+- Limit concurrent jobs atomically under a single lock and return `409 Conflict` when full.
 - Limit output resolution and bitrate according to configuration.
-- Enforce process timeouts.
-- Support cancellation.
-- Clean expired temporary files.
+- Enforce process timeouts and `.kill_on_drop(true)` on every spawned media/network subprocess (`ffmpeg`, `ffprobe`, `smbclient`, `fframes-studio`).
+- Support cancellation and wait for process exit confirmation before deleting segment directories.
+- Clean expired temporary files and orphaned cache directories.
 - Prevent orphaned FFmpeg processes.
-- Prevent one user's job from cancelling another user's job.
-- Validate all input paths and URLs.
+- Prevent one user's job from cancelling another user's job (mandatory `session_id` ownership check).
+- Validate all input paths and URLs; never pass upstream media-server credentials into FFmpeg `argv`.
 - Never execute arbitrary user-supplied FFmpeg arguments.
 
 # 12. Database and Persistence
@@ -738,6 +737,8 @@ When a design decision changes:
 
 Maintain these documents:
 
+- PROJECT-STATUS.md
+- docs/SITEMAP.md
 - docs/architecture/system-overview.md
 - docs/architecture/playback-pipeline.md
 - docs/architecture/media-server-adapters.md
@@ -745,22 +746,70 @@ Maintain these documents:
 - docs/architecture/docker-deployment.md
 - docs/api/openapi.yaml
 - docs/compatibility/playback-matrix.md
-- docs/adr/
+- docs/adr/ (ADR-0001 through ADR-0007+)
+- docs/requirements/
+- docs/research/
+- docs/development/
+- docs/audits/
 
 # 22. Definition of Done
 
 A task is complete only when:
 
-- Implementation matches the approved architecture.
+- Implementation matches the approved architecture (`ADR-0001`–`0007`).
 - Relevant tests exist.
-- Relevant tests have actually been executed.
-- Formatting and lint checks pass.
-- Error handling is implemented.
+- Relevant tests have actually been executed (never skipped or fabricated; frontend tests must run with `CI=true`).
+- Formatting and lint checks pass (`cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `npm --prefix apps/web run lint`).
+- Error handling is implemented and upstream error status codes are preserved accurately.
 - Security requirements are respected.
-- Documentation is updated.
+- Documentation and `PROJECT-STATUS.md` are updated.
 - No secrets are committed.
 - No unverified claims are made in the completion report.
 
 A feature that only compiles but has not been tested must be reported as unverified.
+
+# 23. Agent Roles, Helper Subagents & EGM Governance
+
+This repository follows the **Engineering Governance Methodology (EGM)** 13-phase lifecycle tracked in `PROJECT-STATUS.md`:
+
+- **Primary Coding Agent (Coordinator / Implementer)**:
+  - Owns planning, task execution strictly within the currently approved milestone (`M0`–`M4` in `docs/development/task-breakdown.md`), verification, and user-facing gate reports.
+  - Must NEVER combine unapproved optional backlog tasks (`TASK-OPT-*`) into an approved milestone.
+- **Independent Read-Only Helper & Reviewer Subagents (Goldfish Protocol)**:
+  - Architecture reviews (Phase 4) and independent code quality audits (Phase 10) MUST be executed by fresh-context, read-only subagents (`egm-design`, `egm-codebase-details`, `egm-implementation-readiness`, `egm-zoom-out`, etc.) that do NOT inherit the implementer's bias and make ZERO edits to code or docs.
+  - Subagent findings are synthesized and resolved transparently in `docs/audits/review-resolution.md`.
+- **Mandatory Approval Gates**:
+  - Stop at every phase gate (Phases 0–13) and every milestone boundary (`M0` → verify → wait for approval → `M1` → ...).
+  - Status honesty rule: NEVER mark planned code fixes as `Resolved` in audit/resolution docs — use `Accepted` until implemented and verified, reserving `Resolved` strictly for pure documentation fixes already edited and verified, and `Verified` for code fixes actually implemented and tested.
+
+# 24. Non-Negotiable Hard Red Lines
+
+Every agent working in this repository MUST obey these red lines without exception:
+
+1. **No Unapproved Scope Creep**: Never execute `TASK-OPT-*` items or start the next milestone (`M(n+1)`) before the user explicitly approves completion of `M(n)`.
+2. **No Secret Exposure or Plaintext Persistence**: Never commit `.env`, `secret.key`, tokens, or passwords; never pass upstream credentials into FFmpeg `argv`; never log unredacted tokens or credential-bearing URLs.
+3. **No Sandbox or Access-Control Bypasses**: Never weaken `FileManager` canonicalized parent-dir/root-protection checks, SSRF/DNS rebinding defenses, CORS allowlists, or `SMP_ADMIN_TOKEN` auth checks to make a test pass.
+4. **No Live Production Mutation During Dev/Test**: Never test directly against live remote host data (`192.168.9.165`) or real media libraries; use isolated temp directories, in-memory SQLite, and mock servers.
+5. **No Hanging Test Runs**: Always set `CI=true` when executing frontend test runners (`vitest run`) so interactive watch mode can never hang.
+6. **No Fabricated Verification or Coverage**: Report exact executed commands, pass/fail counts, and real file/symbol coverage; never invent percentages or claim untested behavior works.
+7. **No Unapproved Git Publish / Push / Tag**: Never run `git commit`, `git push`, `git tag`, or deploy to remote servers unless explicitly instructed by the user.
+8. **No Accidental Manifest / Lockfile Drift**: Always inspect `git diff --stat` before handoff to verify only approved files for the active milestone were touched.
+
+# 25. Milestone Execution & Handoff Template
+
+At the end of every Phase 8 milestone (`M0`–`M4`) or governance handoff, report strictly in this structure:
+
+```markdown
+## Milestone <M#> Completion Report
+
+- **Approved Scope**: `TASK-XXX` – `TASK-YYY` (exact list of completed tasks)
+- **Files Changed** (`git diff --stat`): `<list of modified/created/deleted files>`
+- **Verification Commands & Actual Results**:
+  - `<command 1>` → `<exact exit code & pass/fail counts>`
+  - `<command 2>` → `<exact exit code & pass/fail counts>`
+- **Audits / Findings Closed (`Accepted` → `Verified`)**: `<GFR-XXX, ...>`
+- **Unverified / Remaining Items**: `<explicitly state None or list exact gaps>`
+- **Gate Status**: Stopped at `<M#>` boundary. Awaiting user approval to proceed to `<M#+1 / Phase 9>`.
+```
 
 **End of AGENTS.md**

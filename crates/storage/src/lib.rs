@@ -56,6 +56,7 @@ impl Storage {
 
         let storage = Self { pool, vault };
         storage.migrate().await?;
+        storage.verify_vault_key().await?;
         Ok(storage)
     }
 
@@ -69,7 +70,34 @@ impl Storage {
             .map_err(|e| AppError::Storage(e.to_string()))?;
         let storage = Self { pool, vault };
         storage.migrate().await?;
+        storage.verify_vault_key().await?;
         Ok(storage)
+    }
+
+    /// 启动期主密钥一致性校验（GFR-013 / ADR-0006 §4 方案 A）：
+    /// 若 `media_servers` 已存在记录，使用当前 `SecretVault` 对首条密文执行 AES-256-GCM 试解密；
+    /// 解密失败立即阻断启动并提示恢复原 `config/secret.key` 或 `SMP_MASTER_KEY`；0 行空库不误锁。
+    pub async fn verify_vault_key(&self) -> AppResult<()> {
+        let row = sqlx::query(
+            "SELECT encrypted_token FROM media_servers ORDER BY created_at ASC LIMIT 1",
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| {
+            AppError::Storage(format!("failed querying media_servers for key check: {e}"))
+        })?;
+
+        if let Some(row) = row {
+            let enc: String = row.get("encrypted_token");
+            self.vault.decrypt(&enc).map_err(|_| {
+                AppError::Storage(
+                    "master key mismatch: cannot decrypt existing media_servers credentials; \
+                     restore original config/secret.key or SMP_MASTER_KEY before starting"
+                        .into(),
+                )
+            })?;
+        }
+        Ok(())
     }
 
     pub async fn migrate(&self) -> AppResult<()> {
@@ -219,22 +247,27 @@ impl Storage {
         let status_str = serde_json::to_value(job.status)
             .ok()
             .and_then(|v| v.as_str().map(str::to_string))
-            .unwrap_or_else(|| "queued".to_string());
+            .unwrap_or_else(|| "preparing".to_string());
         let accel_str = serde_json::to_value(job.active_acceleration)
             .ok()
             .and_then(|v| v.as_str().map(str::to_string))
             .unwrap_or_else(|| "none".to_string());
+        let decode_mode_str = serde_json::to_value(job.decode_mode)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_string))
+            .unwrap_or_else(|| "software".to_string());
 
         sqlx::query(
             r#"
             INSERT INTO transcode_jobs (
                 job_id, session_id, source_ref, target_json, status, active_acceleration,
-                fallback_used, progress_percent, pid, exit_code, error_details, output_dir,
-                started_at, updated_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                decode_mode, fallback_used, progress_percent, pid, exit_code, error_details,
+                output_dir, started_at, updated_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
             ON CONFLICT(job_id) DO UPDATE SET
                 status = excluded.status,
                 active_acceleration = excluded.active_acceleration,
+                decode_mode = excluded.decode_mode,
                 fallback_used = excluded.fallback_used,
                 progress_percent = excluded.progress_percent,
                 pid = excluded.pid,
@@ -249,6 +282,7 @@ impl Storage {
         .bind(&target_json)
         .bind(&status_str)
         .bind(&accel_str)
+        .bind(&decode_mode_str)
         .bind(if job.fallback_used { 1i64 } else { 0i64 })
         .bind(job.progress_percent.map(f64::from))
         .bind(job.pid.map(i64::from))
@@ -485,5 +519,101 @@ mod tests {
             let loaded = storage.get_server_connection(sid).await.unwrap();
             assert_eq!(loaded.server.server_type, stype);
         }
+    }
+
+    #[tokio::test]
+    async fn verify_vault_key_blocks_mismatch_and_allows_empty_db() {
+        let dir = std::env::temp_dir().join(format!("smp-storage-key-{}", Uuid::new_v4()));
+        let db_path = dir.join("test.db");
+
+        // 1. 0 行空库更换密钥不会误锁
+        let s1 = Storage::connect(&db_path, SecretVault::from_raw_key(b"key-one"))
+            .await
+            .unwrap();
+        drop(s1);
+        let s2 = Storage::connect(&db_path, SecretVault::from_raw_key(b"key-two"))
+            .await
+            .unwrap();
+
+        // 2. 写入一条加密服务器凭据后，以相同密钥重连成功，以错误密钥重连必须失败
+        let now = Utc::now();
+        let conn = ServerConnection {
+            server: MediaServer {
+                id: Uuid::new_v4(),
+                name: "Test Emby".into(),
+                server_type: MediaServerType::Emby,
+                base_url: "http://192.168.1.10:8096".into(),
+                external_server_id: Some("e1".into()),
+                server_version: Some("4.10".into()),
+                user_id: Some("u1".into()),
+                username: Some("alice".into()),
+                created_at: now,
+                updated_at: now,
+            },
+            access_token: "secret-emby-tok".into(),
+            client_id: "cid-1".into(),
+        };
+        s2.upsert_server(&conn).await.unwrap();
+        drop(s2);
+
+        assert!(
+            Storage::connect(&db_path, SecretVault::from_raw_key(b"key-two"))
+                .await
+                .is_ok()
+        );
+        let mismatch = Storage::connect(&db_path, SecretVault::from_raw_key(b"wrong-key")).await;
+        assert!(
+            mismatch.is_err(),
+            "connecting with a wrong master key must fail fast"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn migration_0004_persists_decode_mode_on_transcode_jobs() {
+        let storage = Storage::connect_in_memory(SecretVault::from_raw_key(b"test-0004"))
+            .await
+            .unwrap();
+        let now = Utc::now();
+        let job = TranscodeJob {
+            job_id: Uuid::new_v4(),
+            session_id: Uuid::new_v4(),
+            source_ref: "http://smart-media-player:8080/api/v1/internal/sessions/x/raw".into(),
+            target: smp_core::TranscodeTargetConfig {
+                mode: smp_core::PlaybackMethod::Transcode,
+                video_codec: Some("h264".into()),
+                audio_codec: Some("aac".into()),
+                max_height: Some(1080),
+                video_bitrate_kbps: Some(12000),
+                audio_stream_index: Some(0),
+                subtitle_stream_index: None,
+                burn_in_subtitle: false,
+                start_time_secs: 0.0,
+                preferred_acceleration: smp_core::AccelerationMethod::Vaapi,
+                allow_software_fallback: true,
+            },
+            status: TranscodeStatus::Running,
+            active_acceleration: smp_core::AccelerationMethod::Vaapi,
+            decode_mode: smp_core::DecodeMode::HybridCpuDecode,
+            fallback_used: false,
+            progress_percent: Some(12.5),
+            pid: Some(1234),
+            exit_code: None,
+            error_details: None,
+            output_dir: "/tmp/job".into(),
+            started_at: now,
+            updated_at: now,
+        };
+        storage.upsert_transcode_job(&job).await.unwrap();
+        let row = sqlx::query("SELECT decode_mode, status FROM transcode_jobs WHERE job_id = ?1")
+            .bind(job.job_id.to_string())
+            .fetch_one(&storage.pool)
+            .await
+            .unwrap();
+        let dm: String = row.get("decode_mode");
+        let st: String = row.get("status");
+        assert_eq!(dm, "hybrid_cpu_decode");
+        assert_eq!(st, "running");
     }
 }

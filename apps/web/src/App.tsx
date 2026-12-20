@@ -2,7 +2,7 @@
  * SmartMediaPlayer 根组件：统一管理 6 色主题、中/英/日三语切换、自适应导航、
  * 首页轮播、媒体库浏览、双模式文件管理、影院工坊与全屏/影院播放器状态。
  */
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDownWideNarrow,
   ArrowUpNarrowWide,
@@ -41,7 +41,7 @@ import type {
   PlaybackSession,
   SortOrder,
 } from './types';
-import { api } from './lib/api';
+import { api, isAbortError, setUnauthorizedHandler } from './lib/api';
 import { probeClientCapabilities } from './lib/capabilities';
 import {
   loadSavedLocale,
@@ -60,6 +60,8 @@ import { StudioPanel } from './components/StudioPanel';
 import { FileManagerPanel } from './components/FileManagerPanel';
 import { HomeHeroCarousel } from './components/HomeHeroCarousel';
 import { ThemeLangControls } from './components/ThemeLangControls';
+import { AdminUnlockModal } from './components/AdminUnlockModal';
+import { ErrorBoundary } from './components/ErrorBoundary';
 
 type NavTab = 'home' | 'library' | 'files' | 'studio' | 'servers' | 'settings';
 type SearchScope = 'current' | 'server' | 'all';
@@ -174,6 +176,9 @@ export const App: React.FC = () => {
   } | null>(null);
   const [startingPlayback, setStartingPlayback] = useState(false);
   const [toastError, setToastError] = useState<string | null>(null);
+  const [adminAuthRequired, setAdminAuthRequired] = useState(false);
+  /** 单一 AbortController 守卫：切目录/连续搜索时即时中止旧请求并丢弃过期响应（GFR-018） */
+  const browseAbortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     applyTheme(theme);
@@ -226,6 +231,14 @@ export const App: React.FC = () => {
   }, []);
 
   useEffect(() => {
+    setUnauthorizedHandler(() => setAdminAuthRequired(true));
+    return () => {
+      setUnauthorizedHandler(null);
+      browseAbortRef.current?.abort();
+    };
+  }, []);
+
+  useEffect(() => {
     void probeClientCapabilities().then(setCapabilities);
     void loadCoreData();
   }, [loadCoreData]);
@@ -256,10 +269,16 @@ export const App: React.FC = () => {
       startIndex?: number;
       append?: boolean;
     }) => {
+      // 中止尚未完成的前序浏览/搜索请求，防止慢响应覆盖最新目录状态（GFR-018）
+      browseAbortRef.current?.abort();
+      const ctrl = new AbortController();
+      browseAbortRef.current = ctrl;
+
       const isAppend = Boolean(opts.append);
       if (isAppend) {
         setLoadingMore(true);
       } else {
+        setLoadingMore(false);
         setLoading(true);
       }
       try {
@@ -312,7 +331,10 @@ export const App: React.FC = () => {
           sort_order: opts.sortOrder ?? sortOrder,
           start_index: startIdx,
           limit: PAGE_SIZE,
+          signal: ctrl.signal,
         });
+
+        if (ctrl.signal.aborted) return;
 
         if (isAppend) {
           setBrowseItems((prev) => {
@@ -337,12 +359,15 @@ export const App: React.FC = () => {
             : page.total_count || page.items.length,
         );
       } catch (err) {
+        if (ctrl.signal.aborted || isAbortError(err)) return;
         setToastError(err instanceof Error ? err.message : t.home.loadMediaError);
       } finally {
-        if (isAppend) {
-          setLoadingMore(false);
-        } else {
-          setLoading(false);
+        if (!ctrl.signal.aborted) {
+          if (isAppend) {
+            setLoadingMore(false);
+          } else {
+            setLoading(false);
+          }
         }
       }
     },
@@ -973,6 +998,7 @@ export const App: React.FC = () => {
 
       {/* Main Content */}
       <main className="mx-auto max-w-[1600px] px-3 py-5 sm:px-6 sm:py-7 lg:px-8 lg:py-8">
+        <ErrorBoundary locale={locale} onReset={() => void loadCoreData()}>
         {loading && tab === 'home' && servers.length === 0 ? (
           <div className="flex h-64 items-center justify-center">
             <Loader2 className="h-7 w-7 animate-spin smp-accent-text" />
@@ -1534,26 +1560,30 @@ export const App: React.FC = () => {
             )}
           </div>
         ) : tab === 'files' ? (
-          <FileManagerPanel
-            servers={servers}
-            libraries={libraries}
-            t={t}
-            onGoServers={() => setTab('servers')}
-            onPlayServerItem={(it, siblings) => {
-              setDetailContextItems(siblings ?? null);
-              setDetailItem(it);
-            }}
-            onPlayLocalFile={(entry, subs, videos) =>
-              void handlePlayLocalFile(entry, subs, videos)
-            }
-          />
+          <ErrorBoundary locale={locale}>
+            <FileManagerPanel
+              servers={servers}
+              libraries={libraries}
+              t={t}
+              onGoServers={() => setTab('servers')}
+              onPlayServerItem={(it, siblings) => {
+                setDetailContextItems(siblings ?? null);
+                setDetailItem(it);
+              }}
+              onPlayLocalFile={(entry, subs, videos) =>
+                void handlePlayLocalFile(entry, subs, videos)
+              }
+            />
+          </ErrorBoundary>
         ) : tab === 'studio' ? (
-          <StudioPanel
-            status={fframesStatus}
-            t={t}
-            onRefresh={refreshStudio}
-            onPlayClip={(c) => void handlePlayStudioClip(c)}
-          />
+          <ErrorBoundary locale={locale} onReset={refreshStudio}>
+            <StudioPanel
+              status={fframesStatus}
+              t={t}
+              onRefresh={refreshStudio}
+              onPlayClip={(c) => void handlePlayStudioClip(c)}
+            />
+          </ErrorBoundary>
         ) : tab === 'servers' ? (
           <ServersPanel servers={servers} t={t} onRefresh={loadCoreData} />
         ) : (
@@ -1566,6 +1596,7 @@ export const App: React.FC = () => {
             onHardwareUpdated={setHardware}
           />
         )}
+        </ErrorBoundary>
       </main>
 
       {/* Media Detail Modal */}
@@ -1589,24 +1620,44 @@ export const App: React.FC = () => {
         </div>
       )}
 
+      {/* Optional Admin Token Unlock Modal (triggered only on 401 when SMP_ADMIN_TOKEN is enabled) */}
+      {adminAuthRequired && (
+        <AdminUnlockModal
+          locale={locale}
+          onUnlocked={() => {
+            setAdminAuthRequired(false);
+            void loadCoreData();
+          }}
+        />
+      )}
+
       {/* Fullscreen Cinema Video Player */}
       {activePlayback && capabilities && (
-        <VideoPlayer
-          key={`${activePlayback.item.server_id}:${activePlayback.item.external_id}`}
-          item={activePlayback.item}
-          initialSession={activePlayback.session}
-          capabilities={capabilities}
-          defaultSubtitleFontSize={settings.subtitle_font_size}
-          t={t}
-          prevTitle={prevAdjacent?.title}
-          nextTitle={nextAdjacent?.title}
-          onPlayPrev={prevAdjacent?.play}
-          onPlayNext={nextAdjacent?.play}
-          onClose={() => {
+        <ErrorBoundary
+          locale={locale}
+          overlay
+          onReset={() => {
             setActivePlayback(null);
             void refreshResumeSilent();
           }}
-        />
+        >
+          <VideoPlayer
+            key={`${activePlayback.item.server_id}:${activePlayback.item.external_id}`}
+            item={activePlayback.item}
+            initialSession={activePlayback.session}
+            capabilities={capabilities}
+            defaultSubtitleFontSize={settings.subtitle_font_size}
+            t={t}
+            prevTitle={prevAdjacent?.title}
+            nextTitle={nextAdjacent?.title}
+            onPlayPrev={prevAdjacent?.play}
+            onPlayNext={nextAdjacent?.play}
+            onClose={() => {
+              setActivePlayback(null);
+              void refreshResumeSilent();
+            }}
+          />
+        </ErrorBoundary>
       )}
     </div>
   );

@@ -36,12 +36,12 @@ export const MediaDetailModal: React.FC<MediaDetailModalProps> = ({
   const [subIdx, setSubIdx] = useState<number | undefined>(undefined);
 
   useEffect(() => {
-    let cancelled = false;
+    const ctrl = new AbortController();
     setLoading(true);
     api
-      .getMediaDetail(item.server_id, item.external_id)
+      .getMediaDetail(item.server_id, item.external_id, ctrl.signal)
       .then((full) => {
-        if (cancelled) return;
+        if (ctrl.signal.aborted) return;
         setDetail(full);
         const src = full.media_sources[0];
         if (src) {
@@ -55,10 +55,10 @@ export const MediaDetailModal: React.FC<MediaDetailModalProps> = ({
       })
       .catch(() => {})
       .finally(() => {
-        if (!cancelled) setLoading(false);
+        if (!ctrl.signal.aborted) setLoading(false);
       });
     return () => {
-      cancelled = true;
+      ctrl.abort();
     };
   }, [item.server_id, item.external_id]);
 

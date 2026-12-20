@@ -8,8 +8,9 @@ use serde::Deserialize;
 use serde_json::json;
 use smp_adapters::{
     build_safe_http_client, format_upstream_http_error, media_item_matches_tokens,
-    primary_search_term, split_search_tokens, AuthCredentials, AuthResult, ImageKind,
-    MediaListPage, MediaQuery, MediaServerAdapter, PlaybackReport, ResolvedUpstreamStream,
+    primary_search_term, split_search_tokens, validate_upstream_segment_id, AuthCredentials,
+    AuthResult, ImageKind, MediaListPage, MediaQuery, MediaServerAdapter, PlaybackReport,
+    ResolvedUpstreamStream,
 };
 use smp_core::{
     validate_server_url, AdapterCapabilities, AppError, AppResult, AudioStream, Library, MediaItem,
@@ -763,6 +764,7 @@ impl MediaServerAdapter for EmbyAdapter {
         conn: &ServerConnection,
         external_item_id: &str,
     ) -> AppResult<MediaItem> {
+        let external_item_id = validate_upstream_segment_id(external_item_id)?;
         let uid = self.resolve_user_id(conn)?;
         let url = Self::endpoint(
             &conn.server.base_url,
@@ -801,6 +803,7 @@ impl MediaServerAdapter for EmbyAdapter {
         external_item_id: &str,
         source: &MediaSource,
     ) -> AppResult<ResolvedUpstreamStream> {
+        let external_item_id = validate_upstream_segment_id(external_item_id)?;
         let base = Self::endpoint(
             &conn.server.base_url,
             &format!("/emby/Videos/{external_item_id}/stream"),
@@ -863,6 +866,7 @@ impl MediaServerAdapter for EmbyAdapter {
         external_item_id: &str,
         kind: ImageKind,
     ) -> AppResult<ResolvedUpstreamStream> {
+        let external_item_id = validate_upstream_segment_id(external_item_id)?;
         let path = match kind {
             ImageKind::Poster => {
                 format!("/emby/Items/{external_item_id}/Images/Primary?maxWidth=480&quality=88")
@@ -1044,6 +1048,7 @@ impl MediaServerAdapter for EmbyAdapter {
         conn: &ServerConnection,
         external_item_id: &str,
     ) -> AppResult<()> {
+        let external_item_id = validate_upstream_segment_id(external_item_id)?;
         let url = Self::endpoint(
             &conn.server.base_url,
             &format!("/emby/Items/{external_item_id}"),
@@ -1081,7 +1086,10 @@ impl MediaServerAdapter for EmbyAdapter {
         library_id: Option<&str>,
     ) -> AppResult<()> {
         let path = match library_id {
-            Some(id) if !id.is_empty() => format!("/emby/Items/{id}/Refresh?Recursive=true"),
+            Some(id) if !id.is_empty() => {
+                let id = validate_upstream_segment_id(id)?;
+                format!("/emby/Items/{id}/Refresh?Recursive=true")
+            }
             _ => "/emby/Library/Refresh".to_string(),
         };
         let url = Self::endpoint(&conn.server.base_url, &path)?;

@@ -15,10 +15,14 @@ services:
       SMP_STATIC_DIR: "/app/web"
       SMP_TRANSCODER_URL: "http://smart-media-transcoder:8081"
       SMP_TRANSCODE_DIR: "/app/cache/transcode"
-      SMP_INTERNAL_TOKEN: "${SMP_INTERNAL_TOKEN:-change-me-in-env-file}"
+      SMP_INTERNAL_TOKEN: "${SMP_INTERNAL_TOKEN:?set a strong >=16-char SMP_INTERNAL_TOKEN in .env}"
+      SMP_ALLOW_DEV_TOKEN: "${SMP_ALLOW_DEV_TOKEN:-}"
       SMP_MASTER_KEY: "${SMP_MASTER_KEY:-}"
       SMP_ADMIN_TOKEN: "${SMP_ADMIN_TOKEN:-}"
       SMP_ALLOWED_ORIGINS: "${SMP_ALLOWED_ORIGINS:-}"
+      SMP_TRUST_PROXY: "${SMP_TRUST_PROXY:-false}"
+      SMP_ALLOW_LOOPBACK_UPSTREAM: "${SMP_ALLOW_LOOPBACK_UPSTREAM:-false}"
+      SMP_SELF_URL: "${SMP_SELF_URL:-http://smart-media-player:8080}"
       SMP_FFRAMES_BIN: "/app/extensions/fframes-studio"
       SMP_FFRAMES_MEDIA_DIR: "/app/extensions/media"
       SMP_FFRAMES_CLIPS_DIR: "/app/cache/transcode/fframes"
@@ -53,23 +57,22 @@ services:
     environment:
       SMP_TRANSCODER_BIND: "0.0.0.0:8081"
       SMP_TRANSCODE_DIR: "/app/cache/transcode"
-      SMP_INTERNAL_TOKEN: "${SMP_INTERNAL_TOKEN:-change-me-in-env-file}"
+      SMP_INTERNAL_TOKEN: "${SMP_INTERNAL_TOKEN:?set a strong >=16-char SMP_INTERNAL_TOKEN in .env}"
+      SMP_ALLOW_DEV_TOKEN: "${SMP_ALLOW_DEV_TOKEN:-}"
       SMP_MAX_CONCURRENT_JOBS: "${SMP_MAX_CONCURRENT_JOBS:-2}"
       SMP_MAX_OUTPUT_HEIGHT: "${SMP_MAX_OUTPUT_HEIGHT:-2160}"
       SMP_MAX_VIDEO_BITRATE_KBPS: "${SMP_MAX_VIDEO_BITRATE_KBPS:-25000}"
-      LIBVA_DRIVER_NAME: "${LIBVA_DRIVER_NAME:-iHD}"
+      LIBVA_DRIVER_NAME: "${LIBVA_DRIVER_NAME:-}"
       RUST_LOG: "${RUST_LOG:-info}"
     volumes:
       - ./cache/transcode:/app/cache/transcode
       - ./logs:/app/logs
-    devices:
-      - /dev/dri:/dev/dri
-    group_add:
-      - "${VIDEO_GID:-44}"
-      - "${RENDER_GID:-992}"
+    # GPU /dev/dri 透传已拆分为可选覆盖文件 docker-compose.vaapi.yml（ADR-0008 / CQR-011）：
+    # 无 GPU 宿主机直接 `docker compose up -d` 即可纯 CPU 运行；
+    # Intel/AMD VAAPI 核显宿主机使用 `docker compose -f docker-compose.yml -f docker-compose.vaapi.yml up -d`。
+    # 转码器仅接入内部隔离网 smp-internal，不再挂接 smp-lan（GFR-002 / ADR-0006 §1）
     networks:
       - smp-internal
-      - smp-lan
     security_opt:
       - no-new-privileges:true
 

@@ -32,15 +32,15 @@
 - **Jellyfin**：独立 `smp-jellyfin` 适配器，兼容 Jellyfin 10.8–10.10+ REST API。
 - **Plex**：支持现代 **Plex PIN OAuth 网页授权登录** 与局域网 `X-Plex-Token`，支持时间线进度同步。
 - **WebDAV**：纯 Rust 独立适配器，兼容 Alist / OpenList、Nextcloud、群晖/威联通/飞牛 WebDAV，支持匿名或 Basic Auth、自动发现同目录外挂字幕（`.vtt`/`.srt`/`.ass`）、改名与删除。
-- **Samba (SMB2/SMB3)**：无特权独立适配器（容器内通过 `smbclient` 与 `0600` 进程级临时凭据文件实现，无需 `CAP_SYS_ADMIN` 特权挂载），原生 `-D` 目录定位，免疫目录名中的分号 `;`、中文及空格，支持原画直通、外挂字幕读取与内网桥接转码。
-- **零凭据泄漏**：所有账号密码与 Token 均以 **AES-256-GCM** 加密存入 SQLite；音视频流、字幕与海报全部经后端无凭据代理，浏览器绝不接触原始服务器密钥。
+- **Samba (SMB2/SMB3)**：无特权独立适配器（容器内通过 `smbclient` 与原子 `0600` 进程级临时凭据文件实现，无需 `CAP_SYS_ADMIN` 特权挂载），原生 `-D` 目录定位，严格拦截 `;` 命令注入与通配符删除，支持中文/空格目录、原画直通、外挂字幕读取与内网桥接转码。
+- **零凭据泄漏与可选管理保护**：所有账号密码与 Token 均以 **AES-256-GCM** 加密存入 SQLite（启动自动验密防密钥失配）；音视频流、字幕与海报全部经后端无凭据代理；支持通过 `SMP_ADMIN_TOKEN` 开启 `HttpOnly; SameSite=Strict` 会话 Cookie 保护与前端解锁弹窗。
 
 ### 2. 智能三级播放引擎与全链路硬件加速
 - **Direct Play（原画直通）**：浏览器原生支持封装与编码时，后端直接 HTTP 206 Byte-Range 转发原始流，零 CPU 损耗。
 - **Remux（无损封装）**：容器（MKV/FLV/TS 等）或音频（AC3/DTS/TrueHD）不兼容但视频编码浏览器可硬解时，FFmpeg 执行 `-c:v copy`（HEVC/AV1/VP9 自动封装 fMP4 + `hvc1`），仅转换音频为 AAC 48kHz，2 秒低延迟切片快速起播。
-- **Transcode（全链路硬件加速 + 两级自动回退）**：
-  - Linux 端支持 **Intel VAAPI（全链路硬解 + `scale_vaapi` 核显缩放 + 无 HuC 固件可用的 CQP 码控）/ Intel QSV / AMD VAAPI / NVIDIA NVENC**；
-  - 启动时单帧实测验证硬件可用性；运行异常时自动按「全链路 VAAPI → 混合 VAAPI → `libx264` 软编」平滑回退，并在诊断面板明确标注，绝不静默造假；
+- **Transcode（全链路硬件加速 + 两级自动回退 + `DecodeMode` 可观测）**：
+  - Linux 端支持 **Intel VAAPI（全链路硬解 + `scale_vaapi` 核显缩放 + 无 HuC 固件可用的 CQP 码控）/ Intel QSV / AMD VAAPI / NVIDIA NVENC**；配备 `/dev/dri` 核显时使用 `docker compose -f docker-compose.yml -f docker-compose.vaapi.yml up -d` 按需启用，无 GPU 宿主机直接 `docker compose up -d` 即可纯 CPU 运行；
+  - 启动时单帧实测验证硬件可用性；运行异常时自动按「全链路 VAAPI → 混合 VAAPI → `libx264` 软编」平滑回退，并在诊断 HUD 实时展示 `decode_mode`（`remux_copy` / `full_hw` / `hybrid_cpu_decode` / `software`）与回退标记，绝不静默造假；
   - **临时缓存自动回收**：停止或切换播放 400ms 后自动清理临时分片目录，且转码服务重启时自动清扫历史孤儿缓存目录。
 
 ### 3. 人性化媒体库导航与精准多词搜索

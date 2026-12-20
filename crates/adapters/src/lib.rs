@@ -4,9 +4,8 @@ use async_trait::async_trait;
 use reqwest::redirect::Policy;
 use serde::{Deserialize, Serialize};
 use smp_core::{
-    validate_server_url, AdapterCapabilities, AppError, AppResult, Library, MediaItem,
-    MediaItemType, MediaSortBy, MediaSource, ServerConnection, ServerInfo, ServerUser, SortOrder,
-    UpdateMediaItemMetadata,
+    AdapterCapabilities, AppError, AppResult, Library, MediaItem, MediaItemType, MediaSortBy,
+    MediaSource, ServerConnection, ServerInfo, ServerUser, SortOrder, UpdateMediaItemMetadata,
 };
 use std::time::Duration;
 
@@ -455,14 +454,141 @@ pub fn format_upstream_http_error(
     }
 }
 
-/// 构造带 SSRF 跳转校验的 reqwest 客户端，每一跳重定向均经过安全 URL 检查。
+/// 校验上游媒体服务器路径段 ID（Emby/Jellyfin/Plex item_id / library_id / parent_id），
+/// 防止未校验的路径段携带 `..`、`/`、`?`、`#` 穿越访问上游特权接口（CQR-012）。
+pub fn validate_upstream_segment_id(raw: &str) -> AppResult<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains('?')
+        || trimmed.contains('#')
+        || trimmed.contains("..")
+        || trimmed.chars().any(|c| c.is_control())
+    {
+        return Err(AppError::BadRequest(
+            "invalid upstream media identifier".into(),
+        ));
+    }
+    Ok(trimmed)
+}
+
+fn allow_loopback_upstream_runtime() -> bool {
+    if cfg!(test) {
+        return true;
+    }
+    std::env::var("SMP_ALLOW_LOOPBACK_UPSTREAM")
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false)
+}
+
+/// 校验并过滤 DNS 解析地址列表（GFR-011 / ADR-0006 §3 / CQR-004）：
+/// - 对云元数据/未指定地址严格 **fail-all**；
+/// - 生产模式（`!allow_loopback`）同样严格阻断解析出的回环地址（`127.0.0.0/8`、`::1`、`::ffff:127.0.0.1`），防 DNS 重定向回环自 SSRF；
+/// - 兼容家庭双栈/mDNS 局域网 NAS：自动过滤伴随返回的 IPv6 链路本地地址（`fe80::/10`），仅当过滤后无任何可用地址时拒绝。
+pub fn filter_resolved_addrs_with_policy(
+    addrs: Vec<std::net::SocketAddr>,
+    allow_loopback: bool,
+) -> std::io::Result<Vec<std::net::SocketAddr>> {
+    if addrs.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "DNS resolution returned no addresses",
+        ));
+    }
+    if addrs
+        .iter()
+        .any(|a| smp_core::is_cloud_metadata_or_unspecified_ip(a.ip()))
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "DNS resolved to blocked cloud metadata or unspecified IP",
+        ));
+    }
+    if !allow_loopback && addrs.iter().any(|a| smp_core::is_loopback_ip(a.ip())) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "DNS resolved to loopback IP blocked in production mode",
+        ));
+    }
+    let filtered: Vec<std::net::SocketAddr> = addrs
+        .into_iter()
+        .filter(|a| !smp_core::is_ipv6_link_local(a.ip()))
+        .collect();
+    if filtered.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "DNS resolved exclusively to blocked link-local IPv6 addresses",
+        ));
+    }
+    Ok(filtered)
+}
+
+pub fn filter_resolved_addrs(
+    addrs: Vec<std::net::SocketAddr>,
+) -> std::io::Result<Vec<std::net::SocketAddr>> {
+    filter_resolved_addrs_with_policy(addrs, allow_loopback_upstream_runtime())
+}
+
+/// 自定义防 DNS 重绑定解析器（`reqwest::dns::Resolve`，GFR-011 / CQR-004）：
+/// 将解析、安全校验与本次建连绑定在同一次解析结果上，避免 TOCTOU 重绑定与生产回环绕过攻击。
+#[derive(Debug, Default)]
+pub struct SafeDnsResolver;
+
+impl reqwest::dns::Resolve for SafeDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_string();
+        let allow_loopback = allow_loopback_upstream_runtime();
+        Box::pin(async move {
+            let clean = host
+                .trim_end_matches('.')
+                .trim_matches(|c| c == '[' || c == ']')
+                .to_ascii_lowercase();
+            if clean == "metadata"
+                || clean == "metadata.google.internal"
+                || clean == "smart-media-transcoder"
+                || clean == "smart-media-player"
+                || (!allow_loopback && (clean == "localhost" || clean.ends_with(".localhost")))
+            {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "blocked internal, loopback, or cloud metadata hostname",
+                ))
+                    as Box<dyn std::error::Error + Send + Sync>);
+            }
+            if let Ok(ip) = clean.parse::<std::net::IpAddr>() {
+                let checked = filter_resolved_addrs_with_policy(
+                    vec![std::net::SocketAddr::new(ip, 0)],
+                    allow_loopback,
+                )
+                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
+                let addrs: reqwest::dns::Addrs = Box::new(checked.into_iter());
+                return Ok(addrs);
+            }
+            let resolved: Vec<std::net::SocketAddr> = tokio::net::lookup_host((clean.as_str(), 0))
+                .await
+                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?
+                .collect();
+            let checked = filter_resolved_addrs_with_policy(resolved, allow_loopback)
+                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
+            let addrs: reqwest::dns::Addrs = Box::new(checked.into_iter());
+            Ok(addrs)
+        })
+    }
+}
+
+/// 构造带 SSRF 跳转校验与 `SafeDnsResolver` 防 DNS 重绑定的 reqwest 客户端。
 pub fn build_safe_http_client(timeout_secs: u64) -> AppResult<reqwest::Client> {
     let policy = Policy::custom(|attempt| {
         if attempt.previous().len() >= 3 {
             return attempt.error("too many redirects");
         }
         let target = attempt.url().as_str();
-        if validate_server_url(target).is_err() {
+        let allow_loopback = allow_loopback_upstream_runtime();
+        let blocked = ["smart-media-transcoder", "smart-media-player"];
+        if smp_core::validate_upstream_server_url(target, allow_loopback, &blocked).is_err() {
             return attempt.error("redirect target blocked by SSRF policy");
         }
         attempt.follow()
@@ -471,6 +597,7 @@ pub fn build_safe_http_client(timeout_secs: u64) -> AppResult<reqwest::Client> {
     reqwest::Client::builder()
         .timeout(Duration::from_secs(timeout_secs))
         .connect_timeout(Duration::from_secs(10))
+        .dns_resolver(std::sync::Arc::new(SafeDnsResolver))
         .redirect(policy)
         .no_proxy()
         .user_agent("SmartMediaPlayer/0.1.0")
@@ -528,5 +655,35 @@ mod tests {
         let mp4 = infer_codecs_from_filename("Normal.Movie.2025.mp4", "mp4");
         assert_eq!(mp4.video_codec, "h264");
         assert_eq!(mp4.audio_codec, "aac");
+    }
+
+    #[test]
+    fn filter_resolved_addrs_handles_dual_stack_and_blocks_metadata() {
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+
+        let lan = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 9, 100)), 0);
+        let fe80 = SocketAddr::new(IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1)), 0);
+        let imds = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)), 0);
+
+        // 双栈局域网 NAS 返回 192.168.x.x + fe80:: 时过滤 fe80:: 保留合法局域网 IP
+        let kept = filter_resolved_addrs(vec![fe80, lan]).unwrap();
+        assert_eq!(kept, vec![lan]);
+
+        // 混入云元数据 IP 时必须整组 fail-all 拒绝
+        assert!(filter_resolved_addrs(vec![lan, imds]).is_err());
+
+        // 仅有链路本地地址或空结果时拒绝
+        assert!(filter_resolved_addrs(vec![fe80]).is_err());
+        assert!(filter_resolved_addrs(vec![]).is_err());
+
+        // CQR-004: 生产模式（allow_loopback = false）必须拦截 DNS 解析出的回环地址
+        let loopback = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+        assert!(filter_resolved_addrs_with_policy(vec![loopback], false).is_err());
+        assert!(filter_resolved_addrs_with_policy(vec![loopback], true).is_ok());
+
+        // CQR-012: 上游路径段 ID 校验
+        assert_eq!(validate_upstream_segment_id("abc123").unwrap(), "abc123");
+        assert!(validate_upstream_segment_id("../Users/1").is_err());
+        assert!(validate_upstream_segment_id("id?admin=1").is_err());
     }
 }

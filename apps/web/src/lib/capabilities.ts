@@ -4,11 +4,23 @@
  */
 import type { ClientCodecSupport, PlaybackCapabilities } from '../types';
 
-const VIDEO_PROBES: { codec: string; mime: string }[] = [
+const VIDEO_PROBES: { codec: string; mime: string; mseMime?: string }[] = [
   { codec: 'h264', mime: 'video/mp4; codecs="avc1.640028"' },
-  { codec: 'hevc', mime: 'video/mp4; codecs="hvc1.1.6.L120.90"' },
-  { codec: 'vp9', mime: 'video/webm; codecs="vp09.00.41.08"' },
-  { codec: 'av1', mime: 'video/mp4; codecs="av01.0.08M.08"' },
+  {
+    codec: 'hevc',
+    mime: 'video/mp4; codecs="hvc1.1.6.L120.90"',
+    mseMime: 'video/mp4; codecs="hvc1.1.6.L120.90"',
+  },
+  {
+    codec: 'vp9',
+    mime: 'video/webm; codecs="vp09.00.41.08"',
+    mseMime: 'video/mp4; codecs="vp09.00.41.08"',
+  },
+  {
+    codec: 'av1',
+    mime: 'video/mp4; codecs="av01.0.08M.08"',
+    mseMime: 'video/mp4; codecs="av01.0.08M.08"',
+  },
   { codec: 'vp8', mime: 'video/webm; codecs="vp8"' },
 ];
 
@@ -24,12 +36,22 @@ const AUDIO_PROBES: { codec: string; mime: string }[] = [
 
 let cachedCaps: PlaybackCapabilities | null = null;
 
+/** 重置能力探测缓存（主要供单元测试隔离不同浏览器环境使用，GFR-015）。 */
+export function resetCapabilitiesCache(): void {
+  cachedCaps = null;
+}
+
 /**
  * Probes client browser container, codec, MSE, and hardware-accelerated decoding capabilities
- * via navigator.mediaCapabilities.decodingInfo() and HTMLVideoElement.canPlayType().
+ * via navigator.mediaCapabilities.decodingInfo(), MediaSource.isTypeSupported(), and HTMLVideoElement.canPlayType().
  */
 export async function probeClientCapabilities(): Promise<PlaybackCapabilities> {
   if (cachedCaps) return cachedCaps;
+
+  const supports_mse =
+    typeof window !== 'undefined' &&
+    'MediaSource' in window &&
+    typeof MediaSource.isTypeSupported === 'function';
 
   const videoEl = document.createElement('video');
   const containers: string[] = [];
@@ -63,6 +85,20 @@ export async function probeClientCapabilities(): Promise<PlaybackCapabilities> {
       }
     }
 
+    // 针对 fMP4 MSE Remux 编解码（hevc/av1/vp9）执行 MediaSource.isTypeSupported 精确门控（GFR-015 / ADR-0007 §4）：
+    // vp9 同时允许 fMP4 或 WebM MSE，避免误伤原生 WebM Direct Play。
+    if (supports_mse && supported && probe.mseMime) {
+      const mseOk =
+        probe.codec === 'vp9'
+          ? MediaSource.isTypeSupported(probe.mseMime) || MediaSource.isTypeSupported(probe.mime)
+          : MediaSource.isTypeSupported(probe.mseMime);
+      supported = supported && mseOk;
+      if (!supported) {
+        smooth = false;
+        power_efficient = false;
+      }
+    }
+
     video_codecs.push({
       codec: probe.codec,
       supported,
@@ -78,11 +114,6 @@ export async function probeClientCapabilities(): Promise<PlaybackCapabilities> {
     }
   }
   if (!audio_codecs.includes('aac')) audio_codecs.push('aac');
-
-  const supports_mse =
-    typeof window !== 'undefined' &&
-    'MediaSource' in window &&
-    typeof MediaSource.isTypeSupported === 'function';
 
   const supports_hls_native = videoEl.canPlayType('application/vnd.apple.mpegurl') !== '';
   const supports_hdr =
@@ -107,8 +138,13 @@ export async function probeClientCapabilities(): Promise<PlaybackCapabilities> {
     supports_mse,
     supports_hls_native,
     supports_hdr,
-    max_width: Math.max(window.screen?.width || 1920, 1920) * (window.devicePixelRatio || 1),
-    max_height: Math.max(window.screen?.height || 1080, 1080) * (window.devicePixelRatio || 1),
+    // 取整避免 Windows 11 分数缩放（如 110%/133% DPI）产生浮点数触发后端 Option<u32> HTTP 422（CQR-005）
+    max_width: Math.round(
+      Math.max(window.screen?.width || 1920, 1920) * (window.devicePixelRatio || 1),
+    ),
+    max_height: Math.round(
+      Math.max(window.screen?.height || 1080, 1080) * (window.devicePixelRatio || 1),
+    ),
     user_agent_family,
   };
 

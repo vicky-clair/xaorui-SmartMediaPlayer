@@ -206,6 +206,34 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     }
   }, [subCompact]);
 
+  // 打开诊断面板时向后端刷新一次 PlaybackSession，实时同步 decode_mode / fallback_used / acceleration（GFR-007）
+  useEffect(() => {
+    if (!showStats || !session.transcode_job_id) return;
+    let cancelled = false;
+    void api
+      .getPlaybackSession(session.session_id)
+      .then((fresh) => {
+        if (!cancelled) {
+          setSession((prev) =>
+            prev.session_id === fresh.session_id
+              ? {
+                  ...prev,
+                  decision: { ...prev.decision, acceleration: fresh.decision.acceleration },
+                  decode_mode: fresh.decode_mode,
+                  fallback_used: fresh.fallback_used,
+                }
+              : prev,
+          );
+        }
+      })
+      .catch(() => {
+        // ignore transient refresh errors
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [showStats, session.session_id, session.transcode_job_id]);
+
   const qualityOptions: {
     id: string;
     label: string;
@@ -485,26 +513,27 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     const track = session.subtitles.find((s) => s.stream_index === selectedSubIdx);
     if (!track || !track.url) {
       setCues([]);
+      setSubLoading(false);
       return;
     }
-    let cancelled = false;
+    const ctrl = new AbortController();
     setSubLoading(true);
-    fetch(track.url)
+    fetch(track.url, { signal: ctrl.signal })
       .then((res) => {
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         return res.text();
       })
       .then((vttText) => {
-        if (!cancelled) setCues(parseWebVtt(vttText));
+        if (!ctrl.signal.aborted) setCues(parseWebVtt(vttText));
       })
       .catch(() => {
-        if (!cancelled) setCues([]);
+        if (!ctrl.signal.aborted) setCues([]);
       })
       .finally(() => {
-        if (!cancelled) setSubLoading(false);
+        if (!ctrl.signal.aborted) setSubLoading(false);
       });
     return () => {
-      cancelled = true;
+      ctrl.abort();
     };
   }, [selectedSubIdx, session.session_id, session.subtitles, session.decision.subtitle_mode]);
 
@@ -556,6 +585,8 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     window.addEventListener('beforeunload', cleanup);
     return () => {
       window.removeEventListener('beforeunload', cleanup);
+      if (hideTimerRef.current) window.clearTimeout(hideTimerRef.current);
+      if (osdTimerRef.current) window.clearTimeout(osdTimerRef.current);
       cleanup();
     };
   }, []);
@@ -580,7 +611,11 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       if (opts.forceMethod !== 'transcode') {
         mseFallbackTriedRef.current = false;
       }
-      const resumePos = opts.startPositionSecs != null ? opts.startPositionSecs : effectiveTime;
+      const liveEffectiveTime =
+        curSession.stream_type === 'hls'
+          ? (curSession.start_position_secs || 0) + currentTimeRef.current
+          : currentTimeRef.current;
+      const resumePos = opts.startPositionSecs != null ? opts.startPositionSecs : liveEffectiveTime;
       const prevSessionId = curSession.session_id;
       const hadTranscode = Boolean(curSession.transcode_job_id);
       try {
@@ -638,7 +673,6 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     },
     [
       capabilities,
-      effectiveTime,
       item.external_id,
       item.server_id,
       selectedSubIdx,
@@ -1395,8 +1429,17 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                 </div>
                 <div className="flex justify-between gap-2">
                   <dt className="text-slate-400">{t.player.serverHwAccel}</dt>
-                  <dd className="font-mono text-slate-100">{session.decision.acceleration}</dd>
+                  <dd className="font-mono text-slate-100">
+                    {session.decision.acceleration}
+                    {session.fallback_used ? ' (SW Fallback)' : ''}
+                  </dd>
                 </div>
+                {session.decode_mode && (
+                  <div className="flex justify-between gap-2">
+                    <dt className="text-slate-400">Decode Mode</dt>
+                    <dd className="font-mono text-amber-300">{session.decode_mode}</dd>
+                  </div>
+                )}
                 <div className="flex justify-between gap-2">
                   <dt className="text-slate-400">{t.player.browserHwDecode}</dt>
                   <dd className="font-mono text-emerald-300">{clientHwCodecs || 'Software'}</dd>

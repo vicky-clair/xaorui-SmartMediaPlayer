@@ -20,7 +20,7 @@
   - `split_search_tokens` 支持中英文空格多词拆分（如 `"1982 招新"` → `["1982", "招新"]`），执行标题、原名、剧集名与文件路径的联合 AND 匹配。
   - 针对仅支持单关键词查询的上游接口（Emby/Jellyfin/Plex），`primary_search_term` 按区分度权重（非 ASCII 中文/日文字符权重 3 > 字母 2 > 数字 1）选取主词拉取候选，再在本地做多词精准过滤与分页。
 - **多服务器并发与独立超时**（`crates/server/src/routes.rs`）：
-  - `/api/v1/libraries` 与 `/api/v1/media` 使用 `tokio::task::JoinSet` 并发请求多台服务器，并设置单源超时（媒体库 7s、列表 8s、搜索 15s），防止单台离线或慢源阻塞全局页面。
+  - `/api/v1/libraries` 与 `/api/v1/media` 使用 `tokio::task::JoinSet` 并发请求多台服务器，并设置单源独立超时（媒体库 15s、列表 20s、搜索 30s），Emby/Jellyfin 适配器 HTTP 超时放宽至 45s；列表查询仅拉取轻量字段（移除 `MediaSources`/`Overview`/`Genres` 大表关联），并在超时/断连时通过 `format_upstream_http_error` 返回脱敏中文友好提示。
   - 条目详情（120s TTL）与硬件报告（30s TTL）采用内存缓存，变更/刷新时即时失效。
 
 ---
@@ -43,7 +43,7 @@
 ### WebDAV 适配器（`crates/webdav`，ADR-0003）
 - 纯 Rust `reqwest` 实现（`PROPFIND` Depth:1、`MOVE`、`DELETE`、`GET`），支持 Basic Auth 与匿名访问。
 - 60 秒目录列表缓存（刷新/改名/删除立即失效）；搜索时采用 **BFS 边扫边搜**（深度 4、8 并发目录、同时命中文件夹与视频文件，取消过滤前 500 条硬截断）。
-- 自动发现同目录外挂字幕（`.vtt`/`.srt`/`.ass`/`.ssa`/`.sub`），支持 HTTP 206 Byte-Range 直通与带鉴权头的转码。
+- 自动发现同目录外挂字幕（`.vtt`/`.srt`/`.ass`/`.ssa`/`.sub`），支持 HTTP 206 Byte-Range 直通，主视频流转码统一经内网 `X-Bridge-Token` 桥接拉流。
 
 ### Samba (SMB2/SMB3) 适配器（`crates/samba`，ADR-0003）
 - 在非 root 容器内通过 Debian `smbclient` 实现无特权访问（无需 `CAP_SYS_ADMIN` 挂载）。
@@ -51,4 +51,12 @@
 - **防分号目录注入与精确解析**：
   - `list_dir` 与 `open_file_stream` 统一使用原生 `-D <目录>` 参数定位工作目录，彻底避免目录名含 `;`（如 `&amp;`）时被 `-c "cd ...; ls"` 截断造成误列根目录与无限递归。
   - `parse_smb_ls_output` 从行尾精确剥离 7 个空白分隔字段（属性、大小与 5 段 ctime 日期），避免目录大小为 `0` 时误匹配时间戳中的 `0` 导致目录名粘连。
-- 180 秒目录缓存 + BFS 边扫边搜（同时命中文件夹与视频）；通过 `X-Internal-Token` 保护的内网桥接 `/api/v1/internal/sessions/{id}/raw` 向转码器提供无凭据流。
+- 180 秒目录缓存 + BFS 边扫边搜（同时命中文件夹与视频）；与 Emby/Jellyfin/Plex/WebDAV 一样，所有主视频流转码与内封字幕提取均通过单会话随机 `X-Bridge-Token` 保护的内网桥接 `/api/v1/internal/sessions/{id}/raw` 向转码器提供无凭据流（其中 Samba 非 MP4 容器对内网桥接声明 `Accept-Ranges: none` 以避免 FFmpeg 尾部空读）。注：外挂非 VTT 字幕经 `extract_subtitle_vtt` 转换的残余凭据透传缺口（`GFR-002`）已归入 `ADR-0006` 待 Phase 8 `M0` 彻底关闭。
+
+---
+
+## 4. 目标架构演进（`Accepted` — `ADR-0006`，待 Phase 8 实现）
+
+- **外挂字幕本地化转换与转码器网络隔离（`M0`）**：`serve_session_subtitle` 已拉取的外挂非 VTT 字幕改由共享临时文件转换，不再透传上游 URL/请求头至 FFmpeg。
+- **双栈安全 DNS 重绑定防护与 Samba 预解析（`M1`）**：`build_safe_http_client` 注入自定义 `SafeDnsResolver`（云元数据严格 fail-all，双栈/mDNS 过滤 `fe80::` 避免误杀局域网 NAS）；`crates/samba` 在拉起 `smbclient` 前执行同规则 DNS 预解析并固定 `-I <ip>`。
+- **Plex PIN 安全托管（`M1`）**：`POST/GET /api/v1/servers/plex/pin*` 统一返回脱敏 DTO，绝不向浏览器下发 `auth_token`；`AppState::pending_plex_pins` 绑定 `(pin_id, client_id)`，`POST /servers/test` 非破坏性 peek，`POST /servers` 认证落库成功后 consume。

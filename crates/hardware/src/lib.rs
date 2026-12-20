@@ -289,21 +289,51 @@ async fn verify_nvenc_encoder() -> (bool, Option<String>) {
     run_probe_check("NVIDIA h264_nvenc", &args).await
 }
 
+const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 async fn run_probe_check(label: &str, args: &[&str]) -> (bool, Option<String>) {
-    match Command::new("ffmpeg").args(args).output().await {
-        Ok(out) if out.status.success() => (true, Some(format!("{label} runtime probe succeeded"))),
-        Ok(out) => {
+    let child = match Command::new("ffmpeg")
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => return (false, Some(format!("failed to invoke ffmpeg: {e}"))),
+    };
+    match tokio::time::timeout(PROBE_TIMEOUT, child.wait_with_output()).await {
+        Ok(Ok(out)) if out.status.success() => {
+            (true, Some(format!("{label} runtime probe succeeded")))
+        }
+        Ok(Ok(out)) => {
             let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
             let short = err.lines().last().unwrap_or("probe failed").to_string();
             warn!(probe = label, error = %short, "Hardware encoder probe failed");
             (false, Some(format!("{label} probe failed: {short}")))
         }
-        Err(e) => (false, Some(format!("failed to invoke ffmpeg: {e}"))),
+        Ok(Err(e)) => (false, Some(format!("failed waiting on ffmpeg probe: {e}"))),
+        Err(_) => {
+            warn!(probe = label, "Hardware encoder probe timed out after 10s");
+            (false, Some(format!("{label} probe timed out after 10s")))
+        }
     }
 }
 
 async fn run_capture(bin: &str, args: &[&str]) -> Option<String> {
-    let out = Command::new(bin).args(args).output().await.ok()?;
+    let child = Command::new(bin)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .ok()?;
+    let out = tokio::time::timeout(PROBE_TIMEOUT, child.wait_with_output())
+        .await
+        .ok()?
+        .ok()?;
     if !out.status.success() {
         return None;
     }

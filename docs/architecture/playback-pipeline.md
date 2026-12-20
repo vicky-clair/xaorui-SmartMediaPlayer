@@ -3,7 +3,7 @@
 ## 1. 三级播放决策引擎（`smp-playback`）
 
 每次播放请求均经由独立决策模块综合评估以下维度：
-- 源容器格式、视频编码、音频编码、分辨率、码率、HDR 特性
+- 源容器格式、视频编码、音频编码、分辨率、码率（HDR 片源默认采用客户端直通/无损封装优先策略，由客户端浏览器与 OS GPU 负责色调映射，见 `ADR-0007`）
 - 字幕类型（文本字幕 vs 图形字幕）与渲染需求
 - 浏览器客户端上报的能力画像（`MediaCapabilities` / `MSE` / `canPlayType`）
 - 服务端实时单帧验证通过的硬件加速能力（30 秒内存缓存）
@@ -42,7 +42,7 @@
 ### 进度条拖拽与 HLS 跳转管线
 - **FFmpeg 侧**（`crates/transcoder/src/ffmpeg_args.rs`）：
   - 统一使用 `-fflags +genpts+discardcorrupt`、`-probesize 5M`、`-analyzeduration 2000000`、`-max_muxing_queue_size 4096`、`-avoid_negative_ts make_zero`、2 秒切片与 `-hls_flags independent_segments`（去除会导致首片前插入 `#EXT-X-DISCONTINUITY` 的 `+append_list`），兼顾带大体积内嵌字体的动漫 MKV、老旧 RMVB/AVI/WMV 容错与超大 FLV 起播稳定。
-  - 取消任务后 400ms 自动异步删除临时切片目录，且转码服务启动时自动清理残留孤儿 UUID 缓存目录（保留 `fframes/` 与 `subtitles/`）。
+  - 取消任务后通过 `watch` 通道等待 FFmpeg 子进程确认退出（上限 5 秒）后再删除对应临时切片目录，且转码服务启动时自动清理残留孤儿 UUID 缓存目录（保留 `fframes/` 与 `subtitles/`）。
 - **前端播放器侧**（`apps/web/src/components/VideoPlayer.tsx`）：
   - 进度条支持鼠标按住拖拽、触屏滑动与点击定位，拖动过程实时预览目标时间。
   - **串行化 Shaka 生命周期**：通过 `playerLifecycleRef` + `attachEpochRef` 严格串行 `destroy() → 清空 <video> → attach() → load()`，切流前先卸载旧 Shaka 再停止旧转码任务，通过 `seekOpIdRef` 丢弃连续快速拖动时的过期请求，彻底杜绝 `Shaka 3015 (MEDIA_SOURCE_OPERATION_THREW)`。
@@ -52,9 +52,12 @@
 
 ## 3. 字幕同步与完整显示管线
 
-- **后端规范化**：
+- **后端规范化与双轨硬烧录**：
   - 代理上游 WebVTT 时自动剥离 UTF-8 BOM（`\u{feff}`），防止 Jellyfin/Emby 返回带 BOM 的 `WEBVTT` 被误判为空字幕。
-  - SRT/ASS/SSA 自动转换并缓存于 `cache/transcode/subtitles/`；图形字幕自动烧录。
+  - SRT/ASS/SSA 自动转换并缓存于 `cache/transcode/subtitles/`。
+  - 硬烧录按类型严格分流：文本字幕（外挂或内封）自动提取缓存并走 `libass subtitles=` 滤镜，内封图形字幕（PGS/VobSub/DVB）走 `[0:v:0][0:s:N]overlay`；无法满足烧录条件时显式返回错误，杜绝静默丢字幕。
+
+> **目标演进（`Accepted` — `ADR-0007`，待 Phase 8 实现）**：裁剪未接入滤镜的死枚举 `DecisionReason::HdrRequiresToneMappingOrTranscode` 并明确 HDR 直通策略；精简未使用的 `TranscodeStatus::Queued` 枚举；修复 `TranscoderClient` 状态码透传（`400/403/404/409`）；打通 `PlaybackSession` 的 `decode_mode` / `fallback_used` 供播放器 HUD 实时展示；在前端补齐 React `ErrorBoundary` 与单一 `AbortController` 请求取消守卫。
 - **前端渲染**（`apps/web/src/lib/vtt.ts`、`VideoPlayer.tsx`）：
   - 自动还原 ASS 转换残留的 `\N`、`\n`（换行）与 `\h`（空格）。
   - 默认采用 **全部显示** 模式（不截断同屏条数，超过 4 条自动缩小字号，最高 `45vh` 可滚动不遮挡控制栏），并在字幕菜单提供 **全部显示 / 精简（≤4行）** 持久化切换。

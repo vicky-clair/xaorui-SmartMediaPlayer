@@ -2,7 +2,9 @@
 
 ## 定位与目标
 
-SmartMediaPlayer 是一款独立自托管的局域网 Web 媒体播放器，用于统一连接并播放现有 **Emby、Jellyfin、Plex、WebDAV、Samba (SMB2/SMB3)** 媒体源的内容，并按 [ADR-0002](../adr/0002-jellyfin-and-file-management.md)、[ADR-0003](../adr/0003-webdav-samba-and-library-views.md) 与 [ADR-0004](../adr/0004-search-seek-stability-and-studio-upload.md) 提供受限沙箱文件夹管理、范围联动多词搜索、多维排序/详细列表视图以及可选短视频渲染导出工坊。
+SmartMediaPlayer 是一款独立自托管的局域网 Web 媒体播放器，用于统一连接并播放现有 **Emby、Jellyfin、Plex、WebDAV、Samba (SMB2/SMB3)** 媒体源的内容，并按 [ADR-0002](../adr/0002-jellyfin-and-file-management.md)、[ADR-0003](../adr/0003-webdav-samba-and-library-views.md)、[ADR-0004](../adr/0004-search-seek-stability-and-studio-upload.md) 与 [ADR-0005](../adr/0005-lan-security-and-cors-policy.md) 提供受限沙箱文件夹管理、范围联动多词搜索、多维排序/详细列表视图、可选短视频渲染导出工坊与局域网安全边界隔离。
+
+> **EGM Phase 5 演进说明**：已实施基线见 `ADR-0001`–`0005`（运行于 `main@a572e7d`）；下一阶段基线安全止血、纵深加固、进程可靠性与质量门禁设计已于 Phase 5 经独立审查收敛并正式锁定于 **`Accepted (Pending Phase 8 Implementation)`** 的 [ADR-0006](../adr/0006-security-hardening-and-env-config.md) 与 [ADR-0007](../adr/0007-observability-hdr-policy-and-quality-gates.md)（尚未进入源码修改阶段）。
 
 ---
 
@@ -65,6 +67,14 @@ SmartMediaPlayer 是一款独立自托管的局域网 Web 媒体播放器，用�
 | `crates/hardware` | Linux `/dev/dri` 与 NVIDIA 节点扫描及单帧 FFmpeg 硬件编码实测验证 |
 | `crates/storage` | SQLite + SQLx 持久化与版本化迁移（`0001`、`0002`、`0003`） |
 | `crates/transcoder` | 受控 FFmpeg 参数构造器、全链路 VAAPI 与两级回退、取消自动清理与启动孤儿清扫、字幕提取、工坊短视频渲染 |
-| `crates/server` | Axum `/api/v1/*` 网关、并发多源聚合（`JoinSet` + 独立超时）、无凭据代理、本地沙箱文件管理与递归搜索、SPA 托管 |
+| `crates/server` | Axum `/api/v1/*` 网关（36 路由）、严格 CORS 白名单、可选 `SMP_ADMIN_TOKEN`、全媒体源单会话 `X-Bridge-Token` 桥接、并发多源聚合（`JoinSet` + 独立超时）、无凭据代理、本地沙箱文件管理与递归搜索、SPA 托管 |
 | `apps/web` | React 19 + TypeScript + Tailwind CSS + Shaka Player 全响应式三语前端 |
 | `extensions/fframes-studio` | 完全隔离的可选 `fframes` 影院片头与音画同步校准工具 |
+
+---
+
+## 目标架构增量（`Accepted` — `ADR-0006` / `ADR-0007`，代码待 Phase 8 实现）
+
+- **P0 基线安全止血 + 纵深防护与进程可靠性（`ADR-0006`，`M0`/`M1`）**：外挂字幕脱离 FFmpeg `argv` 凭据透传并移除转码器 `smp-lan`、`SMP_ADMIN_TOKEN` `HttpOnly; SameSite=Strict` 会话 Cookie + 前端 401 解锁弹窗并撤除 `/files/stream` 等越权免鉴权、`FileManager` 软链逃逸/删根保护修复、`proxy_media_image` XSS/OOM 与 `redact_text_secrets` 多头脱敏修复、按 IP 滑动窗口限流（`with_connect_info` + XFF 最右 + `429/Retry-After`，不限流 `/playback/sessions`）、双栈安全 `SafeDnsResolver` + Samba 预解析、`SMP_INTERNAL_TOKEN` 单点 fail-closed、1 行 AES-256-GCM 启动验密 + 原子 `0600`（`secret.key` & Samba `TempAuthFile`）、Plex PIN `(pin_id, client_id)` 后端托管、全量子进程 `.kill_on_drop(true)`/超时/并发信号量、移除 `config/default.toml` 并补齐 `.env.example` / `docker-compose.yml`。
+- **可观测性、状态码透传与质量门禁（`ADR-0007`，`M2`/`M3`/`M4`）**：`DecodeMode` + SQLite `0004_transcode_decode_mode.sql` + `PlaybackSession` HUD 同步、裁剪空 HDR 开关与死枚举 `HdrRequiresToneMappingOrTranscode`、修复 `TranscoderClient` 状态码透传（`400/403/404/409`）、精简未使用的 `Queued` 状态、前端 `Vitest` + `ErrorBoundary` + 单 `AbortController` + fMP4 `MediaSource.isTypeSupported`、`docker/app.Dockerfile` 与 CI 统一 Node 22 + `npm ci`、`rust-toolchain.toml` 与 Mock Transcoder 集成测试。
+- **不适用项（N/A）说明**：本项目不引入微服务注册中心、独立 Redis/PostgreSQL 外部数据库或公网多租户 OAuth 体系（遵循 `AGENTS.md §2, §3.1` 局域网模块化单体与 SQLite 边界）。

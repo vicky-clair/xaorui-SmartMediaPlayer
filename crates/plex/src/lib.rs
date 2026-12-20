@@ -7,8 +7,8 @@ use reqwest::header::{HeaderMap, HeaderValue, ACCEPT};
 use serde::{Deserialize, Serialize};
 use smp_adapters::{
     build_safe_http_client, media_item_matches_tokens, primary_search_term, split_search_tokens,
-    AuthCredentials, AuthResult, ImageKind, MediaListPage, MediaQuery, MediaServerAdapter,
-    PlaybackReport, ResolvedUpstreamStream,
+    validate_upstream_segment_id, AuthCredentials, AuthResult, ImageKind, MediaListPage,
+    MediaQuery, MediaServerAdapter, PlaybackReport, ResolvedUpstreamStream,
 };
 use smp_core::{
     validate_server_url, AdapterCapabilities, AppError, AppResult, AudioStream, Library, MediaItem,
@@ -991,6 +991,7 @@ impl MediaServerAdapter for PlexAdapter {
         external_item_id: &str,
         update: &UpdateMediaItemMetadata,
     ) -> AppResult<MediaItem> {
+        let external_item_id = validate_upstream_segment_id(external_item_id)?;
         let base = Self::endpoint(
             &conn.server.base_url,
             &format!("/library/metadata/{external_item_id}"),
@@ -1043,6 +1044,7 @@ impl MediaServerAdapter for PlexAdapter {
         conn: &ServerConnection,
         external_item_id: &str,
     ) -> AppResult<()> {
+        let external_item_id = validate_upstream_segment_id(external_item_id)?;
         let url = Self::endpoint(
             &conn.server.base_url,
             &format!("/library/metadata/{external_item_id}"),
@@ -1076,7 +1078,10 @@ impl MediaServerAdapter for PlexAdapter {
         library_id: Option<&str>,
     ) -> AppResult<()> {
         let path = match library_id {
-            Some(id) if !id.is_empty() => format!("/library/sections/{id}/refresh"),
+            Some(id) if !id.is_empty() => {
+                let id = validate_upstream_segment_id(id)?;
+                format!("/library/sections/{id}/refresh")
+            }
             _ => "/library/sections/all/refresh".to_string(),
         };
         let url = Self::endpoint(&conn.server.base_url, &path)?;

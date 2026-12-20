@@ -19,10 +19,17 @@ async fn main() -> anyhow::Result<()> {
     let transcode_dir = PathBuf::from(
         std::env::var("SMP_TRANSCODE_DIR").unwrap_or_else(|_| "/app/cache/transcode".to_string()),
     );
-    let internal_token = std::env::var("SMP_INTERNAL_TOKEN").unwrap_or_else(|_| {
-        tracing::warn!("SMP_INTERNAL_TOKEN not set; using default internal dev token");
-        "smp-dev-internal-token".to_string()
-    });
+    let allow_dev_token = std::env::var("SMP_ALLOW_DEV_TOKEN")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"));
+    let raw_internal_token = std::env::var("SMP_INTERNAL_TOKEN").ok();
+    let internal_token =
+        smp_core::validate_internal_token(raw_internal_token.as_deref(), allow_dev_token)?;
+    if allow_dev_token {
+        tracing::warn!(
+            "SMP_ALLOW_DEV_TOKEN is enabled; skipping strict SMP_INTERNAL_TOKEN validation (development only)"
+        );
+    }
     let max_concurrent_jobs = std::env::var("SMP_MAX_CONCURRENT_JOBS")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -45,6 +52,7 @@ async fn main() -> anyhow::Result<()> {
     };
 
     let manager = TranscodeManager::new(config).await?;
+    let shutdown_manager = manager.clone();
     let router = build_router(TranscoderApiState {
         manager,
         internal_token,
@@ -52,6 +60,42 @@ async fn main() -> anyhow::Result<()> {
 
     let listener = tokio::net::TcpListener::bind(&bind_addr).await?;
     info!(bind = %bind_addr, "smart-media-transcoder listening on internal network");
-    axum::serve(listener, router).await?;
+    axum::serve(listener, router)
+        .with_graceful_shutdown(shutdown_signal())
+        .await?;
+
+    // 优雅退出时主动取消所有活跃转码任务，触发 FFmpeg 进程终止与临时分片回收（CQR-022）
+    for job in shutdown_manager.list_jobs().await {
+        if matches!(
+            job.status,
+            smp_core::TranscodeStatus::Preparing | smp_core::TranscodeStatus::Running
+        ) {
+            let _ = shutdown_manager
+                .cancel_job(job.job_id, Some(job.session_id))
+                .await;
+        }
+    }
     Ok(())
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
+    info!("smart-media-transcoder received shutdown signal, cancelling active jobs...");
 }

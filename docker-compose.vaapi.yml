@@ -1,0 +1,10 @@
+# Optional Intel / AMD VAAPI hardware acceleration override (ADR-0008 / CQR-011)
+# Usage on Linux hosts with /dev/dri:
+#   docker compose -f docker-compose.yml -f docker-compose.vaapi.yml up -d
+services:
+  smart-media-transcoder:
+    devices:
+      - /dev/dri:/dev/dri
+    group_add:
+      - "${VIDEO_GID:-44}"
+      - "${RENDER_GID:-992}"

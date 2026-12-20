@@ -5,8 +5,12 @@ use serde::{Deserialize, Serialize};
 use smp_core::{AppError, AppResult};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
+use std::time::Duration;
 use tokio::process::Command;
+use tokio::sync::Semaphore;
 use tracing::{info, warn};
+use uuid::Uuid;
 
 /// Optional fframes video-generation extension (AGENTS.md Section 15).
 /// Never required for Direct Play, Remux, standard FFmpeg transcoding, Emby, or Plex.
@@ -15,6 +19,8 @@ pub struct FframesExtension {
     binary_path: Option<PathBuf>,
     media_dir: Option<PathBuf>,
     clips_dir: PathBuf,
+    /// 限制 fframes-studio 渲染并发为 1，防止并发进程打满主机 CPU（GFR-009）
+    render_semaphore: Arc<Semaphore>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -75,6 +81,28 @@ impl FframesExtension {
             binary_path: resolved_bin,
             media_dir: resolved_media,
             clips_dir,
+            render_semaphore: Arc::new(Semaphore::new(1)),
+        }
+    }
+
+    /// 启动期清扫 `_uploads/` 下因上次断连/异常退出遗留的临时上传残片（GFR-009）。
+    pub async fn sweep_stale_uploads(&self) {
+        let uploads_dir = self.clips_dir.join("_uploads");
+        let Ok(mut rd) = tokio::fs::read_dir(&uploads_dir).await else {
+            return;
+        };
+        let mut removed = 0usize;
+        while let Ok(Some(ent)) = rd.next_entry().await {
+            let p = ent.path();
+            if p.is_file() && tokio::fs::remove_file(&p).await.is_ok() {
+                removed += 1;
+            }
+        }
+        if removed > 0 {
+            info!(
+                removed_files = removed,
+                "Swept stale studio upload files on startup"
+            );
         }
     }
 
@@ -195,15 +223,27 @@ impl FframesExtension {
             req.subtitle.trim().chars().take(80).collect()
         };
 
+        // 限制工坊模板渲染并发为 1，并使用 UUID 防同秒文件名碰撞（GFR-009）
+        let _render_permit = self
+            .render_semaphore
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| {
+                AppError::Conflict("another fframes studio render is already running".into())
+            })?;
+
         tokio::fs::create_dir_all(&self.clips_dir)
             .await
             .map_err(|e| AppError::Internal(format!("failed creating fframes clips dir: {e}")))?;
 
         let ts = chrono::Utc::now().timestamp();
-        let stem = format!("{preset}-{ts}");
+        let short_id = &Uuid::new_v4().simple().to_string()[..6];
+        let stem = format!("{preset}-{ts}-{short_id}");
         let filename = format!("{stem}.mp4");
         let out_path = self.clips_dir.join(&filename);
-        let poster_dir = self.clips_dir.join(format!("tmp-poster-{ts}"));
+        let poster_dir = self
+            .clips_dir
+            .join(format!("tmp-poster-{}", Uuid::new_v4().simple()));
 
         let mut base_flags: Vec<String> = vec![
             "--preset".into(),
@@ -218,7 +258,7 @@ impl FframesExtension {
             base_flags.push(mdir.to_string_lossy().into_owned());
         }
 
-        // 1. Render MP4 video with fframes-studio
+        // 1. Render MP4 video with fframes-studio (with kill_on_drop + explicit 180s timeout)
         let mut render_args = base_flags.clone();
         render_args.extend([
             "render".into(),
@@ -230,12 +270,18 @@ impl FframesExtension {
         }
 
         info!(preset = preset, output = %filename, "Rendering fframes studio clip");
-        let output = Command::new(bin)
+        let child = Command::new(bin)
             .args(&render_args)
             .stdin(Stdio::null())
-            .output()
-            .await
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
             .map_err(|e| AppError::Internal(format!("failed running fframes-studio: {e}")))?;
+        let output = tokio::time::timeout(Duration::from_secs(180), child.wait_with_output())
+            .await
+            .map_err(|_| AppError::Internal("fframes render timed out".into()))?
+            .map_err(|e| AppError::Internal(format!("fframes render wait failed: {e}")))?;
 
         if !output.status.success() {
             let err = String::from_utf8_lossy(&output.stderr);
@@ -257,27 +303,34 @@ impl FframesExtension {
             poster_dir.to_string_lossy().into_owned(),
         ]);
         let mut poster_url = None;
-        if let Ok(fr_out) = Command::new(bin)
+        if let Ok(fr_child) = Command::new(bin)
             .args(&frame_args)
             .stdin(Stdio::null())
-            .output()
-            .await
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
         {
-            if fr_out.status.success() {
-                if let Ok(mut rd) = tokio::fs::read_dir(&poster_dir).await {
-                    while let Ok(Some(ent)) = rd.next_entry().await {
-                        if ent.path().extension().and_then(|e| e.to_str()) == Some("png") {
-                            let dest = self.clips_dir.join(format!("{stem}.png"));
-                            if tokio::fs::rename(ent.path(), &dest).await.is_ok() {
-                                poster_url =
-                                    Some(format!("/api/v1/extensions/fframes/assets/{stem}.png"));
+            if let Ok(Ok(fr_out)) =
+                tokio::time::timeout(Duration::from_secs(45), fr_child.wait_with_output()).await
+            {
+                if fr_out.status.success() {
+                    if let Ok(mut rd) = tokio::fs::read_dir(&poster_dir).await {
+                        while let Ok(Some(ent)) = rd.next_entry().await {
+                            if ent.path().extension().and_then(|e| e.to_str()) == Some("png") {
+                                let dest = self.clips_dir.join(format!("{stem}.png"));
+                                if tokio::fs::rename(ent.path(), &dest).await.is_ok() {
+                                    poster_url = Some(format!(
+                                        "/api/v1/extensions/fframes/assets/{stem}.png"
+                                    ));
+                                }
+                                break;
                             }
-                            break;
                         }
                     }
+                } else {
+                    warn!("fframes poster frame generation skipped");
                 }
-            } else {
-                warn!("fframes poster frame generation skipped");
             }
         }
         let _ = tokio::fs::remove_dir_all(&poster_dir).await;
@@ -348,13 +401,22 @@ impl FframesExtension {
                     .into(),
             ));
         };
+        // 与 render_clip 共享单并发信号量，防止并发片头渲染耗尽 CPU（CQR-010）
+        let _permit = self
+            .render_semaphore
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| {
+                AppError::Conflict(
+                    "another fframes render job is already in progress; please wait".into(),
+                )
+            })?;
+        let clean_title: String = title.chars().take(60).collect();
+        let clean_subtitle: String = subtitle.chars().take(80).collect();
         let mut args: Vec<String> = vec![
-            "--preset".into(),
-            "cinema-intro".into(),
-            "--title".into(),
-            title.chars().take(60).collect(),
-            "--subtitle".into(),
-            subtitle.chars().take(80).collect(),
+            "--preset=cinema-intro".into(),
+            format!("--title={clean_title}"),
+            format!("--subtitle={clean_subtitle}"),
         ];
         if let Some(ref mdir) = self.media_dir {
             args.push("--media-dir".into());
@@ -366,12 +428,18 @@ impl FframesExtension {
             out_path.to_string_lossy().into_owned(),
         ]);
 
-        let output = Command::new(bin)
+        let child = Command::new(bin)
             .args(&args)
             .stdin(Stdio::null())
-            .output()
-            .await
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
             .map_err(|e| AppError::Internal(format!("failed running fframes-studio: {e}")))?;
+        let output = tokio::time::timeout(Duration::from_secs(120), child.wait_with_output())
+            .await
+            .map_err(|_| AppError::Internal("fframes intro render timed out".into()))?
+            .map_err(|e| AppError::Internal(format!("fframes intro render wait failed: {e}")))?;
 
         if !output.status.success() {
             let err = String::from_utf8_lossy(&output.stderr);

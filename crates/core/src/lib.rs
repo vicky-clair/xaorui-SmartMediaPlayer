@@ -8,6 +8,8 @@ pub mod security;
 pub use error::{AppError, AppResult, ErrorResponse};
 pub use models::*;
 pub use security::{
-    redact_text_secrets, redact_url, validate_server_url, validate_smb_url, ParsedSmbTarget,
-    SecretVault,
+    constant_time_eq, hmac_sha256_hex, is_blocked_metadata_ip, is_cloud_metadata_or_unspecified_ip,
+    is_ipv6_link_local, is_loopback_ip, is_safe_single_filename, redact_text_secrets, redact_url,
+    validate_internal_token, validate_server_url, validate_smb_url, validate_upstream_server_url,
+    ParsedSmbTarget, SecretVault,
 };

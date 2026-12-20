@@ -24,8 +24,22 @@ import type {
   TranscodeJob,
 } from '../types';
 
+let unauthorizedHandler: (() => void) | null = null;
+
+/** 注册 401 未认证回调，供根组件在开启 SMP_ADMIN_TOKEN 时弹出管理口令解锁框。 */
+export function setUnauthorizedHandler(handler: (() => void) | null): void {
+  unauthorizedHandler = handler;
+}
+
+/** 判断异常是否由 AbortController 主动取消触发（用于静默丢弃过期请求错误，GFR-018）。 */
+export function isAbortError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  return (err as { name?: string }).name === 'AbortError';
+}
+
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
+    credentials: 'same-origin',
     ...init,
     headers: {
       'Content-Type': 'application/json',
@@ -37,6 +51,9 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
   }
   const text = await res.text();
   if (!res.ok) {
+    if (res.status === 401 && !url.startsWith('/api/v1/auth/login')) {
+      unauthorizedHandler?.();
+    }
     let msg = `请求失败 (${res.status})`;
     try {
       const parsed = JSON.parse(text);
@@ -55,6 +72,20 @@ export const api = {
       '/api/v1/health',
     ),
 
+  getAuthStatus: () =>
+    request<{ auth_required: boolean; authenticated: boolean }>('/api/v1/auth/status'),
+
+  loginAdmin: (token: string) =>
+    request<{ auth_required: boolean; authenticated: boolean }>('/api/v1/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ token }),
+    }),
+
+  logoutAdmin: () =>
+    request<void>('/api/v1/auth/logout', {
+      method: 'POST',
+    }),
+
   listServers: () => request<MediaServer[]>('/api/v1/servers'),
 
   testServer: (payload: {
@@ -64,6 +95,8 @@ export const api = {
     password?: string;
     api_key?: string;
     access_token?: string;
+    plex_pin_id?: number;
+    client_id?: string;
     domain?: string;
   }) =>
     request<{
@@ -84,6 +117,7 @@ export const api = {
     password?: string;
     api_key?: string;
     access_token?: string;
+    plex_pin_id?: number;
     client_id?: string;
     domain?: string;
   }) =>
@@ -96,19 +130,19 @@ export const api = {
     request<void>(`/api/v1/servers/${serverId}`, { method: 'DELETE' }),
 
   createPlexPin: () =>
-    request<{ id: number; code: string; auth_url: string; client_id: string; auth_token?: string }>(
+    request<{ id: number; code: string; auth_url: string; client_id: string; authorized: boolean }>(
       '/api/v1/servers/plex/pin',
       { method: 'POST' },
     ),
 
   checkPlexPin: (pinId: number, clientId: string) =>
-    request<{ id: number; code: string; auth_url: string; client_id: string; auth_token?: string }>(
+    request<{ id: number; code: string; auth_url: string; client_id: string; authorized: boolean }>(
       `/api/v1/servers/plex/pin/${pinId}?client_id=${encodeURIComponent(clientId)}`,
     ),
 
-  listLibraries: (serverId?: string) => {
+  listLibraries: (serverId?: string, signal?: AbortSignal) => {
     const qs = serverId ? `?server_id=${encodeURIComponent(serverId)}` : '';
-    return request<Library[]>(`/api/v1/libraries${qs}`);
+    return request<Library[]>(`/api/v1/libraries${qs}`, { signal });
   },
 
   refreshLibrary: (serverId: string, libraryId?: string) =>
@@ -129,6 +163,7 @@ export const api = {
     sort_order?: SortOrder;
     start_index?: number;
     limit?: number;
+    signal?: AbortSignal;
   }) => {
     const sp = new URLSearchParams();
     if (params.server_id) sp.set('server_id', params.server_id);
@@ -142,12 +177,13 @@ export const api = {
     if (params.sort_order) sp.set('sort_order', params.sort_order);
     if (params.start_index) sp.set('start_index', String(params.start_index));
     if (params.limit) sp.set('limit', String(params.limit));
-    return request<MediaListPage>(`/api/v1/media?${sp.toString()}`);
+    return request<MediaListPage>(`/api/v1/media?${sp.toString()}`, { signal: params.signal });
   },
 
-  getMediaDetail: (serverId: string, externalId: string) =>
+  getMediaDetail: (serverId: string, externalId: string, signal?: AbortSignal) =>
     request<MediaItem>(
       `/api/v1/media/${encodeURIComponent(serverId)}/${encodeURIComponent(externalId)}`,
+      { signal },
     ),
 
   updateMediaItem: (
@@ -174,12 +210,14 @@ export const api = {
   listFiles: (
     rootId: string,
     path = '',
-    opts?: { search?: string; recursive?: boolean },
+    opts?: { search?: string; recursive?: boolean; signal?: AbortSignal },
   ) => {
     const sp = new URLSearchParams({ root_id: rootId, path });
     if (opts?.search?.trim()) sp.set('search', opts.search.trim());
     if (opts?.recursive) sp.set('recursive', 'true');
-    return request<FileListResponse>(`/api/v1/files/list?${sp.toString()}`);
+    return request<FileListResponse>(`/api/v1/files/list?${sp.toString()}`, {
+      signal: opts?.signal,
+    });
   },
 
   mkdirFile: (rootId: string, parentPath: string, name: string) =>
@@ -227,9 +265,12 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
+  getPlaybackSession: (sessionId: string) =>
+    request<PlaybackSession>(`/api/v1/playback/sessions/${encodeURIComponent(sessionId)}`),
+
   reportProgress: (sessionId: string, position_secs: number, is_paused: boolean) =>
     request<{ ok: boolean; job_alive?: boolean }>(
-      `/api/v1/playback/sessions/${sessionId}/progress`,
+      `/api/v1/playback/sessions/${encodeURIComponent(sessionId)}/progress`,
       {
         method: 'POST',
         body: JSON.stringify({ position_secs, is_paused }),
@@ -238,8 +279,9 @@ export const api = {
 
   stopPlayback: (sessionId: string, positionSecs?: number) => {
     const qs = positionSecs != null ? `?position_secs=${positionSecs.toFixed(2)}` : '';
-    return fetch(`/api/v1/playback/sessions/${sessionId}${qs}`, {
+    return fetch(`/api/v1/playback/sessions/${encodeURIComponent(sessionId)}${qs}`, {
       method: 'DELETE',
+      credentials: 'same-origin',
       keepalive: true,
     }).then(() => undefined);
   },
@@ -248,7 +290,7 @@ export const api = {
   listTranscodes: () => request<TranscodeJob[]>('/api/v1/transcodes'),
   cancelTranscode: (jobId: string, sessionId: string) =>
     request<TranscodeJob>(
-      `/api/v1/transcodes/${jobId}/cancel?session_id=${encodeURIComponent(sessionId)}`,
+      `/api/v1/transcodes/${encodeURIComponent(jobId)}/cancel?session_id=${encodeURIComponent(sessionId)}`,
       { method: 'POST' },
     ),
 
@@ -297,6 +339,7 @@ export const api = {
 
       const xhr = new XMLHttpRequest();
       xhr.open('POST', '/api/v1/extensions/fframes/render-upload');
+      xhr.withCredentials = true;
       xhr.upload.onprogress = (evt) => {
         if (evt.lengthComputable && onUploadProgress) {
           onUploadProgress(Math.min(100, Math.round((evt.loaded / evt.total) * 100)));
@@ -311,6 +354,9 @@ export const api = {
             reject(new Error('无法解析渲染结果'));
           }
           return;
+        }
+        if (xhr.status === 401) {
+          unauthorizedHandler?.();
         }
         let msg = `上传渲染失败 (${xhr.status})`;
         try {

@@ -245,8 +245,76 @@ impl FileManager {
         Ok((canon_target, normalized_str))
     }
 
+    /// 面向写/改/删操作的安全路径解析（GFR-004 / ADR-0006 §1）：
+    /// 仅规范化父目录并校验 `canon_parent.starts_with(&canon_root)`，末段文件名不跟随符号链接，
+    /// 强制拦截目标路径或其规范化目标等于 `canon_root`，以及非软链越狱路径。
+    fn resolve_mutable_entry(
+        &self,
+        root_id: &str,
+        rel_path: &str,
+        action_verb: &str,
+    ) -> AppResult<(PathBuf, PathBuf, String, std::fs::Metadata)> {
+        let root = self.find_root(root_id)?;
+        let canon_root = Self::canonical_root(root)?;
+        let rel = Self::normalize_rel_path(rel_path)?;
+        if rel.as_os_str().is_empty() {
+            return Err(AppError::BadRequest(format!(
+                "cannot {action_verb} configured media root"
+            )));
+        }
+
+        let raw_leaf = rel
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| AppError::BadRequest("invalid target path".into()))?;
+        let leaf = Self::validate_single_name(raw_leaf)?;
+
+        let parent_rel = rel.parent().unwrap_or_else(|| Path::new(""));
+        let parent_joined = if parent_rel.as_os_str().is_empty() {
+            canon_root.clone()
+        } else {
+            canon_root.join(parent_rel)
+        };
+        let canon_parent = std::fs::canonicalize(&parent_joined)
+            .map_err(|_| AppError::NotFound("requested parent directory does not exist".into()))?;
+        if !canon_parent.starts_with(&canon_root) {
+            return Err(AppError::BadRequest(
+                "access denied: parent escapes configured media root".into(),
+            ));
+        }
+
+        let target_abs = canon_parent.join(&leaf);
+        if target_abs == canon_root {
+            return Err(AppError::BadRequest(format!(
+                "cannot {action_verb} configured media root"
+            )));
+        }
+
+        let symlink_meta = std::fs::symlink_metadata(&target_abs)
+            .map_err(|_| AppError::NotFound("requested path does not exist".into()))?;
+
+        // 若目标（或软链解析后的真实路径）指向根目录本身，一律拒绝修改/删除；
+        // 若非软链或软链指向根目录之外，也阻止 rename/move 越狱操作。
+        if let Ok(canon_target) = std::fs::canonicalize(&target_abs) {
+            if canon_target == canon_root {
+                return Err(AppError::BadRequest(format!(
+                    "cannot {action_verb} entry pointing to configured media root"
+                )));
+            }
+            if !symlink_meta.file_type().is_symlink() && !canon_target.starts_with(&canon_root) {
+                return Err(AppError::BadRequest(
+                    "access denied: target escapes configured media root".into(),
+                ));
+            }
+        }
+
+        let normalized_str = rel.to_string_lossy().replace('\\', "/");
+        Ok((canon_root, target_abs, normalized_str, symlink_meta))
+    }
+
     pub async fn list_dir(&self, root_id: &str, rel_path: &str) -> AppResult<FileListResponse> {
         let root = self.find_root(root_id)?;
+        let canon_root = Self::canonical_root(root)?;
         let (target_dir, current_path) = self.resolve_existing(root_id, rel_path)?;
         if !target_dir.is_dir() {
             return Err(AppError::BadRequest(
@@ -278,8 +346,24 @@ impl FileManager {
             if name.starts_with('.') {
                 continue;
             }
-            let Ok(meta) = ent.metadata().await else {
+            let ent_path = ent.path();
+            let Ok(lmeta) = tokio::fs::symlink_metadata(&ent_path).await else {
                 continue;
+            };
+            let meta = if lmeta.file_type().is_symlink() {
+                // 仅允许仍在沙箱根目录内的符号链接；越界或悬空软链直接跳过
+                let Ok(canon) = std::fs::canonicalize(&ent_path) else {
+                    continue;
+                };
+                if !canon.starts_with(&canon_root) {
+                    continue;
+                }
+                let Ok(target_meta) = tokio::fs::metadata(&canon).await else {
+                    continue;
+                };
+                target_meta
+            } else {
+                lmeta
             };
             let is_dir = meta.is_dir();
             let entry_rel = if current_path.is_empty() {
@@ -342,6 +426,7 @@ impl FileManager {
         search: &str,
     ) -> AppResult<FileListResponse> {
         let root = self.find_root(root_id)?;
+        let canon_root = Self::canonical_root(root)?;
         let (target_dir, current_path) = self.resolve_existing(root_id, rel_path)?;
         if !target_dir.is_dir() {
             return Err(AppError::BadRequest(
@@ -368,6 +453,8 @@ impl FileManager {
         };
 
         let mut entries = Vec::new();
+        let mut visited_dirs: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+        visited_dirs.insert(target_dir.clone());
         let mut queue: Vec<(PathBuf, String, usize)> = vec![(target_dir, current_path.clone(), 0)];
         let max_depth = 5usize;
         let max_results = 400usize;
@@ -386,8 +473,24 @@ impl FileManager {
                 if name.starts_with('.') {
                     continue;
                 }
-                let Ok(meta) = ent.metadata().await else {
+                let ent_path = ent.path();
+                let Ok(lmeta) = tokio::fs::symlink_metadata(&ent_path).await else {
                     continue;
+                };
+                // 严禁递归搜索跟随指向沙箱根目录之外的符号链接（GFR-004）
+                let (meta, next_dir_path) = if lmeta.file_type().is_symlink() {
+                    let Ok(canon) = std::fs::canonicalize(&ent_path) else {
+                        continue;
+                    };
+                    if !canon.starts_with(&canon_root) {
+                        continue;
+                    }
+                    let Ok(target_meta) = tokio::fs::metadata(&canon).await else {
+                        continue;
+                    };
+                    (target_meta, canon)
+                } else {
+                    (lmeta, ent_path)
                 };
                 let is_dir = meta.is_dir();
                 let entry_rel = if dir_rel.is_empty() {
@@ -437,8 +540,8 @@ impl FileManager {
                     }
                 }
 
-                if is_dir && depth < max_depth {
-                    queue.push((ent.path(), entry_rel, depth + 1));
+                if is_dir && depth < max_depth && visited_dirs.insert(next_dir_path.clone()) {
+                    queue.push((next_dir_path, entry_rel, depth + 1));
                 }
             }
         }
@@ -496,17 +599,13 @@ impl FileManager {
 
     pub async fn rename(&self, req: &RenameRequest) -> AppResult<FileEntryInfo> {
         let new_name = Self::validate_single_name(&req.new_name)?;
-        let (src_abs, src_rel) = self.resolve_existing(&req.root_id, &req.path)?;
-        if src_rel.is_empty() {
-            return Err(AppError::BadRequest(
-                "cannot rename configured media root".into(),
-            ));
-        }
+        let (_canon_root, src_abs, src_rel, _symlink_meta) =
+            self.resolve_mutable_entry(&req.root_id, &req.path, "rename")?;
         let parent_abs = src_abs
             .parent()
             .ok_or_else(|| AppError::BadRequest("invalid source path".into()))?;
         let dst_abs = parent_abs.join(&new_name);
-        if dst_abs.exists() {
+        if tokio::fs::symlink_metadata(&dst_abs).await.is_ok() {
             return Err(AppError::BadRequest(format!(
                 "destination '{new_name}' already exists"
             )));
@@ -515,7 +614,7 @@ impl FileManager {
             .await
             .map_err(|e| AppError::Storage(format!("failed to rename entry: {e}")))?;
 
-        let meta = tokio::fs::metadata(&dst_abs)
+        let meta = tokio::fs::symlink_metadata(&dst_abs)
             .await
             .map_err(|e| AppError::Storage(e.to_string()))?;
         let is_dir = meta.is_dir();
@@ -560,12 +659,8 @@ impl FileManager {
     }
 
     pub async fn move_entry(&self, req: &MoveRequest) -> AppResult<FileEntryInfo> {
-        let (src_abs, src_rel) = self.resolve_existing(&req.root_id, &req.path)?;
-        if src_rel.is_empty() {
-            return Err(AppError::BadRequest(
-                "cannot move configured media root".into(),
-            ));
-        }
+        let (_canon_root, src_abs, src_rel, _symlink_meta) =
+            self.resolve_mutable_entry(&req.root_id, &req.path, "move")?;
         let (dst_dir_abs, dst_dir_rel) = self.resolve_existing(&req.root_id, &req.target_dir)?;
         if !dst_dir_abs.is_dir() {
             return Err(AppError::BadRequest("target_dir is not a directory".into()));
@@ -582,7 +677,7 @@ impl FileManager {
             .ok_or_else(|| AppError::BadRequest("invalid source file name".into()))?
             .to_string();
         let dst_abs = dst_dir_abs.join(&name);
-        if dst_abs.exists() {
+        if tokio::fs::symlink_metadata(&dst_abs).await.is_ok() {
             return Err(AppError::BadRequest(format!(
                 "an item named '{name}' already exists in target folder"
             )));
@@ -592,7 +687,7 @@ impl FileManager {
             .await
             .map_err(|e| AppError::Storage(format!("failed to move entry: {e}")))?;
 
-        let meta = tokio::fs::metadata(&dst_abs)
+        let meta = tokio::fs::symlink_metadata(&dst_abs)
             .await
             .map_err(|e| AppError::Storage(e.to_string()))?;
         let is_dir = meta.is_dir();
@@ -638,17 +733,24 @@ impl FileManager {
                 "permanent deletion requires confirm=true".into(),
             ));
         }
-        let (target_abs, target_rel) = self.resolve_existing(&req.root_id, &req.path)?;
-        if target_rel.is_empty() {
-            return Err(AppError::BadRequest(
-                "cannot delete configured media root directory".into(),
-            ));
-        }
+        let (_canon_root, target_abs, target_rel, meta) =
+            self.resolve_mutable_entry(&req.root_id, &req.path, "delete")?;
 
-        let meta = tokio::fs::symlink_metadata(&target_abs)
-            .await
-            .map_err(|e| AppError::Storage(format!("failed to inspect entry: {e}")))?;
-        if meta.is_dir() {
+        if meta.file_type().is_symlink() {
+            // 删除符号链接时仅解除链接本身，绝不调用 remove_dir_all 穿透删除目标目录（GFR-004）
+            if let Err(e) = tokio::fs::remove_file(&target_abs).await {
+                #[cfg(windows)]
+                {
+                    tokio::fs::remove_dir(&target_abs).await.map_err(|e2| {
+                        AppError::Storage(format!("failed to unlink symlink: {e} / {e2}"))
+                    })?;
+                }
+                #[cfg(not(windows))]
+                {
+                    return Err(AppError::Storage(format!("failed to unlink symlink: {e}")));
+                }
+            }
+        } else if meta.is_dir() {
             tokio::fs::remove_dir_all(&target_abs)
                 .await
                 .map_err(|e| AppError::Storage(format!("failed to delete folder: {e}")))?;
@@ -828,5 +930,85 @@ mod tests {
         assert_eq!(res.entries[0].rel_path, "1982直播/sub/团队招新.mp4");
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn symlink_escape_and_root_wipe_protection() {
+        let base = std::env::temp_dir().join(format!("smp-fm-sym-{}", uuid::Uuid::new_v4()));
+        let root_dir = base.join("media");
+        let outside_dir = base.join("outside_secret");
+        let inner_dir = root_dir.join("KeepMe");
+        std::fs::create_dir_all(&inner_dir).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        std::fs::write(outside_dir.join("top_secret.mp4"), b"secret").unwrap();
+        std::fs::write(inner_dir.join("movie.mp4"), b"safe").unwrap();
+
+        let link_outside = root_dir.join("escape_link");
+        let link_root = root_dir.join("loop_to_root");
+        let link_inner = root_dir.join("alias_keep");
+
+        #[cfg(unix)]
+        let sym_ok = std::os::unix::fs::symlink(&outside_dir, &link_outside).is_ok()
+            && std::os::unix::fs::symlink(&root_dir, &link_root).is_ok()
+            && std::os::unix::fs::symlink(&inner_dir, &link_inner).is_ok();
+        #[cfg(windows)]
+        let sym_ok = std::os::windows::fs::symlink_dir(&outside_dir, &link_outside).is_ok()
+            && std::os::windows::fs::symlink_dir(&root_dir, &link_root).is_ok()
+            && std::os::windows::fs::symlink_dir(&inner_dir, &link_inner).is_ok();
+
+        let fm = FileManager::from_paths(vec![root_dir.clone()]);
+        let root_id = fm.list_roots()[0].id.clone();
+
+        // 即使 Windows 无管理员/开发者模式权限无法创建符号链接，也验证目录根保护不退化
+        if sym_ok {
+            // 1. 递归搜索与列目录不得跟随越界符号链接暴露根目录外文件
+            let search = fm.search_dir(&root_id, "", "top_secret").await.unwrap();
+            assert!(
+                search.entries.is_empty(),
+                "search_dir must not follow symlinks escaping media root"
+            );
+            let listed = fm.list_dir(&root_id, "").await.unwrap();
+            assert!(!listed.entries.iter().any(|e| e.name == "escape_link"));
+
+            // 2. 指向根目录的软链必须被拒绝删除/重命名/移动，且根目录内容完好
+            assert!(fm
+                .delete_entry(&DeleteEntryRequest {
+                    root_id: root_id.clone(),
+                    path: "loop_to_root".into(),
+                    confirm: true,
+                })
+                .await
+                .is_err());
+            assert!(fm
+                .rename(&RenameRequest {
+                    root_id: root_id.clone(),
+                    path: "loop_to_root".into(),
+                    new_name: "renamed_loop".into(),
+                })
+                .await
+                .is_err());
+            assert!(fm
+                .move_entry(&MoveRequest {
+                    root_id: root_id.clone(),
+                    path: "loop_to_root".into(),
+                    target_dir: "KeepMe".into(),
+                })
+                .await
+                .is_err());
+            assert!(inner_dir.join("movie.mp4").exists());
+
+            // 3. 删除普通内部软链仅解除链接本身，不得穿透删除 KeepMe 目标目录
+            fm.delete_entry(&DeleteEntryRequest {
+                root_id: root_id.clone(),
+                path: "alias_keep".into(),
+                confirm: true,
+            })
+            .await
+            .unwrap();
+            assert!(std::fs::symlink_metadata(&link_inner).is_err());
+            assert!(inner_dir.join("movie.mp4").exists());
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

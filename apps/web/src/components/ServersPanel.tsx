@@ -38,6 +38,7 @@ export const ServersPanel: React.FC<ServersPanelProps> = ({ servers, t, onRefres
     code: string;
     auth_url: string;
     client_id: string;
+    authorized: boolean;
   } | null>(null);
 
   const [testing, setTesting] = useState(false);
@@ -62,7 +63,9 @@ export const ServersPanel: React.FC<ServersPanelProps> = ({ servers, t, onRefres
             ? password
             : undefined,
         api_key: isEmbyLike && authMode === 'apikey' ? apiKey : undefined,
-        access_token: serverType === 'plex' ? plexToken : undefined,
+        access_token: serverType === 'plex' && plexToken.trim() ? plexToken.trim() : undefined,
+        plex_pin_id: serverType === 'plex' && plexPin?.authorized ? plexPin.id : undefined,
+        client_id: serverType === 'plex' ? plexPin?.client_id : undefined,
         domain: serverType === 'samba' && domain.trim() ? domain.trim() : undefined,
       });
       setStatusMsg({
@@ -96,8 +99,9 @@ export const ServersPanel: React.FC<ServersPanelProps> = ({ servers, t, onRefres
             ? password
             : undefined,
         api_key: isEmbyLike && authMode === 'apikey' ? apiKey : undefined,
-        access_token: serverType === 'plex' ? plexToken : undefined,
-        client_id: plexPin?.client_id,
+        access_token: serverType === 'plex' && plexToken.trim() ? plexToken.trim() : undefined,
+        plex_pin_id: serverType === 'plex' && plexPin?.authorized ? plexPin.id : undefined,
+        client_id: serverType === 'plex' ? plexPin?.client_id : undefined,
         domain: serverType === 'samba' && domain.trim() ? domain.trim() : undefined,
       });
       setName('');
@@ -131,8 +135,8 @@ export const ServersPanel: React.FC<ServersPanelProps> = ({ servers, t, onRefres
     if (!plexPin) return;
     try {
       const res = await api.checkPlexPin(plexPin.id, plexPin.client_id);
-      if (res.auth_token) {
-        setPlexToken(res.auth_token);
+      if (res.authorized) {
+        setPlexPin(res);
         setStatusMsg({ ok: true, text: t.servers.pinSuccess });
       } else {
         setStatusMsg({ ok: false, text: t.servers.pinPending });
@@ -143,8 +147,15 @@ export const ServersPanel: React.FC<ServersPanelProps> = ({ servers, t, onRefres
   };
 
   const handleDelete = async (id: string) => {
-    await api.deleteServer(id);
-    onRefresh();
+    try {
+      await api.deleteServer(id);
+      onRefresh();
+    } catch (err) {
+      setStatusMsg({
+        ok: false,
+        text: err instanceof Error ? err.message : t.servers.saveFailed,
+      });
+    }
   };
 
   return (
@@ -231,11 +242,11 @@ export const ServersPanel: React.FC<ServersPanelProps> = ({ servers, t, onRefres
                 onChange={(e) => setBaseUrl(e.target.value)}
                 placeholder={
                   serverType === 'emby'
-                    ? 'http://192.168.9.165:8077'
+                    ? 'http://192.168.1.100:8096'
                     : serverType === 'jellyfin'
-                      ? 'http://192.168.9.165:8096'
+                      ? 'http://192.168.1.100:8096'
                       : serverType === 'plex'
-                        ? 'http://192.168.9.165:32400'
+                        ? 'http://192.168.1.100:32400'
                         : serverType === 'webdav'
                           ? t.servers.webdavUrlPlaceholder
                           : t.servers.smbUrlPlaceholder
@@ -395,7 +406,7 @@ export const ServersPanel: React.FC<ServersPanelProps> = ({ servers, t, onRefres
               <div>
                 <label className="mb-1.5 block text-xs smp-muted">X-Plex-Token</label>
                 <input
-                  required
+                  required={!plexPin?.authorized}
                   type="password"
                   value={plexToken}
                   onChange={(e) => setPlexToken(e.target.value)}
@@ -416,49 +427,7 @@ export const ServersPanel: React.FC<ServersPanelProps> = ({ servers, t, onRefres
             >
               {statusMsg.ok ? (
                 <CheckCircle2 className="h-4 w-4 shrink-0" />
-              ) : serverType === 'webdav' || serverType === 'samba' ? (
-            <div className="space-y-3">
-              <div className="smp-surface-2 rounded-xl border px-3.5 py-2.5 text-xs smp-muted">
-                {serverType === 'webdav' ? t.servers.webdavHint : t.servers.smbHint}
-              </div>
-              <div
-                className={`grid gap-4 ${serverType === 'samba' ? 'sm:grid-cols-3' : 'sm:grid-cols-2'}`}
-              >
-                <div>
-                  <label className="mb-1.5 block text-xs smp-muted">
-                    {t.servers.username} <span className="smp-subtle">{t.servers.optionalAuthHint}</span>
-                  </label>
-                  <input
-                    value={username}
-                    onChange={(e) => setUsername(e.target.value)}
-                    className="smp-input w-full rounded-lg border px-3 py-2 text-sm focus:outline-none"
-                  />
-                </div>
-                <div>
-                  <label className="mb-1.5 block text-xs smp-muted">
-                    {t.servers.password} <span className="smp-subtle">{t.servers.optionalAuthHint}</span>
-                  </label>
-                  <input
-                    type="password"
-                    value={password}
-                    onChange={(e) => setPassword(e.target.value)}
-                    className="smp-input w-full rounded-lg border px-3 py-2 text-sm focus:outline-none"
-                  />
-                </div>
-                {serverType === 'samba' && (
-                  <div>
-                    <label className="mb-1.5 block text-xs smp-muted">{t.servers.domainLabel}</label>
-                    <input
-                      value={domain}
-                      onChange={(e) => setDomain(e.target.value)}
-                      placeholder={t.servers.domainPlaceholder}
-                      className="smp-input w-full rounded-lg border px-3 py-2 text-sm focus:outline-none"
-                    />
-                  </div>
-                )}
-              </div>
-            </div>
-          ) : (
+              ) : (
                 <AlertCircle className="h-4 w-4 shrink-0" />
               )}
               <span>{statusMsg.text}</span>

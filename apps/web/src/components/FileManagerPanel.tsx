@@ -137,11 +137,18 @@ export const FileManagerPanel: React.FC<FileManagerPanelProps> = ({
     [libraries, selectedServerId],
   );
 
+  const serverAbortRef = React.useRef<AbortController | null>(null);
+  const localAbortRef = React.useRef<AbortController | null>(null);
+
   const loadServerFolder = useCallback(
     async (serverId: string, trail: ServerBreadcrumb[], recursiveSearch = '') => {
+      serverAbortRef.current?.abort();
+      const ctrl = new AbortController();
+      serverAbortRef.current = ctrl;
       const kw = recursiveSearch.trim();
       if (!serverId || (trail.length === 0 && !kw)) {
         setServerItems([]);
+        setServerLoading(false);
         return;
       }
       setServerLoading(true);
@@ -155,15 +162,22 @@ export const FileManagerPanel: React.FC<FileManagerPanelProps> = ({
           search: kw || undefined,
           folder_mode: !kw,
           limit: 200,
+          signal: ctrl.signal,
         });
+        if (ctrl.signal.aborted) return;
         setServerItems(page.items);
       } catch (err) {
+        if (ctrl.signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+          return;
+        }
         setStatusNotice({
           ok: false,
           text: err instanceof Error ? err.message : t.files.opFailed,
         });
       } finally {
-        setServerLoading(false);
+        if (!ctrl.signal.aborted) {
+          setServerLoading(false);
+        }
       }
     },
     [t.files.opFailed],
@@ -185,6 +199,9 @@ export const FileManagerPanel: React.FC<FileManagerPanelProps> = ({
   const loadLocalDir = useCallback(
     async (rootId: string, path: string, recursiveSearch = '') => {
       if (!rootId) return;
+      localAbortRef.current?.abort();
+      const ctrl = new AbortController();
+      localAbortRef.current = ctrl;
       setLocalLoading(true);
       setStatusNotice(null);
       try {
@@ -192,18 +209,24 @@ export const FileManagerPanel: React.FC<FileManagerPanelProps> = ({
         const resp = await api.listFiles(
           rootId,
           path,
-          kw ? { search: kw, recursive: true } : undefined,
+          kw ? { search: kw, recursive: true, signal: ctrl.signal } : { signal: ctrl.signal },
         );
+        if (ctrl.signal.aborted) return;
         setLocalPath(resp.current_path);
         setLocalEntries(resp.entries);
       } catch (err) {
+        if (ctrl.signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+          return;
+        }
         setStatusNotice({
           ok: false,
           text: err instanceof Error ? err.message : t.files.opFailed,
         });
         setLocalEntries([]);
       } finally {
-        setLocalLoading(false);
+        if (!ctrl.signal.aborted) {
+          setLocalLoading(false);
+        }
       }
     },
     [t.files.opFailed],

@@ -4,10 +4,15 @@ apps/web/dist/
 data/
 cache/
 logs/
+media/
 extensions/
+extensions-runtime/
+backups/
 .git/
 *.db
 *.db-shm
 *.db-wal
 *.key
 .env
+.env.*
+!.env.example

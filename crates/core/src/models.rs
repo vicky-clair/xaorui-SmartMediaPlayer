@@ -362,7 +362,6 @@ pub enum DecisionReason {
     VideoCodecUnsupported,
     ResolutionExceedsLimit,
     BitrateExceedsLimit,
-    HdrRequiresToneMappingOrTranscode,
     ImageSubtitleRequiresBurnIn,
     UserForcedTranscode,
     UserForcedRemux,
@@ -405,6 +404,21 @@ pub struct SubtitleTrackInfo {
     pub url: Option<String>,
 }
 
+/// 转码/封装流水线解码模式（可观测枚举，ADR-0007 §1）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DecodeMode {
+    /// 无损重封装（`-c:v copy`，无视频解码/编码）
+    RemuxCopy,
+    /// 全链路硬件加速（核显硬解 + 显存内缩放 + 硬件编码）
+    FullHw,
+    /// 混合硬件加速（CPU 软解 + `hwupload` + GPU 硬件编码）
+    HybridCpuDecode,
+    /// 纯软件解码与编码（如 `libx264` 回退）
+    #[default]
+    Software,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlaybackSession {
     pub session_id: Uuid,
@@ -416,6 +430,12 @@ pub struct PlaybackSession {
     pub stream_type: StreamDeliveryType,
     pub playback_url: String,
     pub transcode_job_id: Option<Uuid>,
+    /// 实时同步自关联转码任务的解码模式（Direct Play 时为 `None`，GFR-007）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decode_mode: Option<DecodeMode>,
+    /// 实时同步自关联转码任务的是否触发软编回退标志（GFR-007）
+    #[serde(default)]
+    pub fallback_used: bool,
     pub subtitles: Vec<SubtitleTrackInfo>,
     pub audio_tracks: Vec<AudioStream>,
     pub duration_secs: Option<f64>,
@@ -423,10 +443,10 @@ pub struct PlaybackSession {
     pub created_at: DateTime<Utc>,
 }
 
+/// 转码作业生命周期状态（按 ADR-0007 修订 AGENTS.md §11：移除未使用的 `Queued`，并发满载直接返回 `409 Conflict`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TranscodeStatus {
-    Queued,
     Preparing,
     Running,
     Completed,
@@ -459,6 +479,8 @@ pub struct TranscodeJob {
     pub target: TranscodeTargetConfig,
     pub status: TranscodeStatus,
     pub active_acceleration: AccelerationMethod,
+    #[serde(default)]
+    pub decode_mode: DecodeMode,
     pub fallback_used: bool,
     pub progress_percent: Option<f32>,
     pub pid: Option<u32>,
@@ -517,4 +539,63 @@ impl Default for AppSettings {
             subtitle_font_size: 22,
         }
     }
+}
+
+/// 主服务与转码服务之间的内部 HTTP 控制 DTO（ADR-0008 / CQR-024，置于 smp-core 解耦编译依赖）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StartJobRequest {
+    pub session_id: Uuid,
+    pub source_url: String,
+    #[serde(default)]
+    pub source_headers: Vec<(String, String)>,
+    pub source_video_codec: Option<String>,
+    #[serde(default)]
+    pub source_video_profile: Option<String>,
+    #[serde(default)]
+    pub source_video_bit_depth: Option<u8>,
+    /// 文本字幕烧录时传入 `cache/transcode/subtitles/` 下的缓存文件名（仅允许单级文件名）
+    #[serde(default)]
+    pub burn_in_subtitle_file: Option<String>,
+    pub duration_secs: Option<f64>,
+    pub target: TranscodeTargetConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExtractSubtitleRequest {
+    #[serde(default)]
+    pub source_url: String,
+    #[serde(default)]
+    pub source_headers: Vec<(String, String)>,
+    pub stream_index: Option<i32>,
+    /// 受控本地外挂字幕文件名（位于 `cache/transcode/subtitles/` 下的单级文件名，杜绝上游凭据进入 FFmpeg argv）
+    #[serde(default)]
+    pub local_subtitle_file: Option<String>,
+}
+
+/// 工坊上传短视频渲染请求（由主服务经内网调用，所有路径严格限定在 `transcode_dir/fframes` 沙箱内）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RenderStudioClipRequest {
+    pub input_rel_path: String,
+    #[serde(default)]
+    pub intro_rel_path: Option<String>,
+    pub output_filename: String,
+    pub poster_filename: String,
+    #[serde(default = "default_render_height")]
+    pub max_height: u32,
+    #[serde(default)]
+    pub start_secs: Option<f64>,
+    #[serde(default)]
+    pub duration_secs: Option<f64>,
+}
+
+fn default_render_height() -> u32 {
+    1080
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RenderStudioClipResponse {
+    pub duration_secs: f64,
+    pub size_bytes: u64,
+    pub acceleration: AccelerationMethod,
+    pub poster_generated: bool,
 }

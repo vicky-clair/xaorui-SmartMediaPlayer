@@ -72,15 +72,24 @@ impl TempAuthFile {
                 creds.domain.replace(['\r', '\n'], "")
             ));
         }
-        tokio::fs::write(&path, content.as_bytes())
-            .await
-            .map_err(|e| AppError::Internal(format!("failed creating temp SMB authfile: {e}")))?;
+        use tokio::io::AsyncWriteExt;
 
+        let mut opts = tokio::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+            opts.mode(0o600);
         }
+        let mut file = opts
+            .open(&path)
+            .await
+            .map_err(|e| AppError::Internal(format!("failed creating temp SMB authfile: {e}")))?;
+        file.write_all(content.as_bytes())
+            .await
+            .map_err(|e| AppError::Internal(format!("failed writing temp SMB authfile: {e}")))?;
+        file.flush()
+            .await
+            .map_err(|e| AppError::Internal(format!("failed flushing temp SMB authfile: {e}")))?;
         Ok(Self { path })
     }
 
@@ -154,12 +163,46 @@ impl SambaAdapter {
         }
     }
 
+    /// 在拉起 `smbclient` 前在 Rust 侧执行与 `SafeDnsResolver` 同规则的 DNS 预解析，
+    /// 并通过 `-I <ip>` 固定连接已校验的 IP，阻断 `smbclient` 侧 DNS 重绑定（GFR-011）。
+    async fn resolve_safe_smb_ip(target: &ParsedSmbTarget) -> AppResult<std::net::IpAddr> {
+        let clean = target
+            .host
+            .trim_end_matches('.')
+            .trim_matches(|c| c == '[' || c == ']')
+            .to_ascii_lowercase();
+        if clean == "metadata" || clean == "metadata.google.internal" {
+            return Err(AppError::SecurityViolation(
+                "cloud metadata hostnames are blocked for Samba".into(),
+            ));
+        }
+        if let Ok(ip) = clean.parse::<std::net::IpAddr>() {
+            let checked = smp_adapters::filter_resolved_addrs(vec![std::net::SocketAddr::new(
+                ip,
+                target.port,
+            )])
+            .map_err(|e| AppError::SecurityViolation(e.to_string()))?;
+            return Ok(checked[0].ip());
+        }
+        let resolved: Vec<std::net::SocketAddr> =
+            tokio::net::lookup_host((clean.as_str(), target.port))
+                .await
+                .map_err(|e| AppError::Upstream(format!("Samba DNS lookup failed: {e}")))?
+                .collect();
+        let checked = smp_adapters::filter_resolved_addrs(resolved)
+            .map_err(|e| AppError::SecurityViolation(e.to_string()))?;
+        Ok(checked[0].ip())
+    }
+
     fn build_smbclient_base_args(
         target: &ParsedSmbTarget,
+        resolved_ip: std::net::IpAddr,
         auth_file: Option<&TempAuthFile>,
     ) -> Vec<String> {
         let mut args = vec![
             format!("//{}/{}", target.host, target.share),
+            "-I".into(),
+            resolved_ip.to_string(),
             "-p".into(),
             target.port.to_string(),
             "--option=client min protocol=SMB2".into(),
@@ -186,19 +229,21 @@ impl SambaAdapter {
 
     /// 执行 smbclient 命令；若传入 `dir`，则通过原生 `-D <目录>` 参数直接定位工作目录，
     /// 彻底避免目录名中包含 `;`（如 `&amp;`）时被 `-c "cd ...; ls"` 截断并误列出根目录的递归爆炸。
+    /// 使用 `.kill_on_drop(true)` + `.spawn()` 确保超时或取消时绝不遗留孤儿 `smbclient` 进程（GFR-009）。
     async fn run_smb_cmd_in_dir(
         target: &ParsedSmbTarget,
         creds: &SmbCredsPayload,
         dir: Option<&str>,
         subcmd: &str,
     ) -> AppResult<String> {
+        let resolved_ip = Self::resolve_safe_smb_ip(target).await?;
         let auth_guard = if creds.username.is_empty() && creds.password.is_empty() {
             None
         } else {
             Some(TempAuthFile::create(creds).await?)
         };
 
-        let mut args = Self::build_smbclient_base_args(target, auth_guard.as_ref());
+        let mut args = Self::build_smbclient_base_args(target, resolved_ip, auth_guard.as_ref());
         if let Some(d) = dir.filter(|s| !s.is_empty()) {
             args.push("-D".into());
             args.push(d.to_string());
@@ -206,20 +251,23 @@ impl SambaAdapter {
         args.push("-c".into());
         args.push(subcmd.to_string());
 
-        let output = tokio::time::timeout(
-            Duration::from_secs(20),
-            Command::new("smbclient")
-                .args(&args)
-                .stdin(Stdio::null())
-                .output(),
-        )
-        .await
-        .map_err(|_| AppError::Upstream("Samba command timed out".into()))?
-        .map_err(|e| {
-            AppError::Upstream(format!(
-                "failed to invoke smbclient (is smbclient installed?): {e}"
-            ))
-        })?;
+        let child = Command::new("smbclient")
+            .args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|e| {
+                AppError::Upstream(format!(
+                    "failed to invoke smbclient (is smbclient installed?): {e}"
+                ))
+            })?;
+
+        let output = tokio::time::timeout(Duration::from_secs(20), child.wait_with_output())
+            .await
+            .map_err(|_| AppError::Upstream("Samba command timed out".into()))?
+            .map_err(|e| AppError::Upstream(format!("smbclient wait failed: {e}")))?;
 
         drop(auth_guard);
 
@@ -304,13 +352,14 @@ impl SambaAdapter {
             return Err(AppError::BadRequest("cannot stream SMB share root".into()));
         }
 
+        let resolved_ip = Self::resolve_safe_smb_ip(&target).await?;
         let auth_guard = if creds.username.is_empty() && creds.password.is_empty() {
             None
         } else {
             Some(TempAuthFile::create(&creds).await?)
         };
 
-        let mut args = Self::build_smbclient_base_args(&target, auth_guard.as_ref());
+        let mut args = Self::build_smbclient_base_args(&target, resolved_ip, auth_guard.as_ref());
         let file_arg = match full_sub.rsplit_once('/') {
             Some((dir_part, file_part)) if !dir_part.is_empty() => {
                 args.push("-D".into());
@@ -796,6 +845,10 @@ impl MediaServerAdapter for SambaAdapter {
         if new_title.contains('/')
             || new_title.contains('\\')
             || new_title.contains('"')
+            || new_title.contains(';')
+            || new_title.contains('\0')
+            || new_title.contains('\r')
+            || new_title.contains('\n')
             || new_title.contains("..")
         {
             return Err(AppError::BadRequest("invalid Samba filename".into()));
@@ -834,6 +887,11 @@ impl MediaServerAdapter for SambaAdapter {
         if rel_path.is_empty() {
             return Err(AppError::BadRequest("cannot delete SMB share root".into()));
         }
+        if rel_path.contains('*') || rel_path.contains('?') {
+            return Err(AppError::SecurityViolation(
+                "wildcard characters are forbidden in SMB delete path".into(),
+            ));
+        }
         let full_sub = Self::full_share_subpath(&target, &rel_path)?.replace('/', "\\");
         // 先尝试按文件删除，若目标是目录则执行 deltree
         if Self::run_smb_cmd(&target, &creds, &format!("del \"{full_sub}\""))
@@ -857,7 +915,12 @@ impl MediaServerAdapter for SambaAdapter {
 }
 
 fn sanitize_smb_rel_path(raw: &str) -> AppResult<String> {
-    if raw.contains('\0') || raw.contains('"') || raw.contains('\r') || raw.contains('\n') {
+    if raw.contains('\0')
+        || raw.contains('"')
+        || raw.contains(';')
+        || raw.contains('\r')
+        || raw.contains('\n')
+    {
         return Err(AppError::SecurityViolation(
             "invalid characters in SMB path".into(),
         ));
@@ -1133,5 +1196,9 @@ mod tests {
         );
         let bad = B64_URL.encode(b"../etc/passwd");
         assert!(SambaAdapter::decode_id(&bad).is_err());
+        // CQR-001: 必须阻断 smbclient -c 分号命令注入
+        let cmd_inj = B64_URL.encode(b"x;!id");
+        assert!(SambaAdapter::decode_id(&cmd_inj).is_err());
+        assert!(sanitize_smb_rel_path("dir; !sh").is_err());
     }
 }

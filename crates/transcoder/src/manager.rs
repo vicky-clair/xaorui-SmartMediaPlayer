@@ -2,11 +2,10 @@
 //! 负责并发上限控制、硬件加速失败自动软解回退、超时与取消清理、防孤儿进程以及 WebVTT 字幕提取缓存。
 
 use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use smp_core::{
     redact_text_secrets, redact_url, validate_server_url, AccelerationMethod, AppError, AppResult,
-    HardwareReport, PlaybackMethod, TranscodeJob, TranscodeStatus, TranscodeTargetConfig,
+    HardwareReport, PlaybackMethod, TranscodeJob, TranscodeStatus,
 };
 use smp_hardware::{first_vaapi_device, probe_hardware};
 use std::collections::HashMap;
@@ -47,66 +46,9 @@ impl Default for TranscoderConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct StartJobRequest {
-    pub session_id: Uuid,
-    pub source_url: String,
-    #[serde(default)]
-    pub source_headers: Vec<(String, String)>,
-    pub source_video_codec: Option<String>,
-    #[serde(default)]
-    pub source_video_profile: Option<String>,
-    #[serde(default)]
-    pub source_video_bit_depth: Option<u8>,
-    /// 文本字幕烧录时传入 `cache/transcode/subtitles/` 下的缓存文件名（仅允许单级文件名）
-    #[serde(default)]
-    pub burn_in_subtitle_file: Option<String>,
-    pub duration_secs: Option<f64>,
-    pub target: TranscodeTargetConfig,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ExtractSubtitleRequest {
-    pub source_url: String,
-    #[serde(default)]
-    pub source_headers: Vec<(String, String)>,
-    pub stream_index: Option<i32>,
-}
-
-/// 工坊上传短视频渲染请求（由主服务经内网调用，所有路径严格限定在 `transcode_dir/fframes` 沙箱内）。
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RenderStudioClipRequest {
-    /// 相对于 `transcode_dir/fframes` 的上传临时文件路径（如 `_uploads/<uuid>.mp4`）
-    pub input_rel_path: String,
-    /// 可选前置拼接的 6 秒影院片头相对路径（如 `_uploads/intro-<uuid>.mp4`）
-    #[serde(default)]
-    pub intro_rel_path: Option<String>,
-    /// 输出成片文件名（单级文件名，如 `upload-1796540000.mp4`）
-    pub output_filename: String,
-    /// 输出封面图文件名（单级文件名，如 `upload-1796540000.png`）
-    pub poster_filename: String,
-    /// 目标分辨率高度（480 / 720 / 1080）
-    #[serde(default = "default_render_height")]
-    pub max_height: u32,
-    /// 可选裁剪起始秒数
-    #[serde(default)]
-    pub start_secs: Option<f64>,
-    /// 可选裁剪持续秒数
-    #[serde(default)]
-    pub duration_secs: Option<f64>,
-}
-
-fn default_render_height() -> u32 {
-    1080
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RenderStudioClipResponse {
-    pub duration_secs: f64,
-    pub size_bytes: u64,
-    pub acceleration: AccelerationMethod,
-    pub poster_generated: bool,
-}
+pub use smp_core::{
+    ExtractSubtitleRequest, RenderStudioClipRequest, RenderStudioClipResponse, StartJobRequest,
+};
 
 struct ActiveJobRecord {
     job: TranscodeJob,
@@ -121,6 +63,10 @@ pub struct TranscodeManager {
     config: TranscoderConfig,
     hardware: Arc<RwLock<HardwareReport>>,
     jobs: Arc<RwLock<HashMap<Uuid, ActiveJobRecord>>>,
+    /// 限制工坊上传重编码并发为 1（防止多路重编码打满 CPU/GPU，GFR-009）
+    studio_semaphore: Arc<tokio::sync::Semaphore>,
+    /// 限制外挂/内封字幕 FFmpeg 提取并发为 2（GFR-009）
+    subtitle_semaphore: Arc<tokio::sync::Semaphore>,
 }
 
 impl TranscodeManager {
@@ -148,6 +94,8 @@ impl TranscodeManager {
             config,
             hardware: Arc::new(RwLock::new(report)),
             jobs: Arc::new(RwLock::new(HashMap::new())),
+            studio_semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
+            subtitle_semaphore: Arc::new(tokio::sync::Semaphore::new(2)),
         };
 
         // Spawn periodic cleanup task for expired transcode artifacts
@@ -190,8 +138,8 @@ impl TranscodeManager {
     }
 
     pub async fn start_job(&self, mut req: StartJobRequest) -> AppResult<TranscodeJob> {
-        // Validate upstream URL against SSRF
-        validate_server_url(&req.source_url)?;
+        // 强制校验转码输入仅允许指向内部桥接端点且不得携带上游媒体服务器认证头（GFR-002 / ADR-0006 §1）
+        validate_transcoder_bridge_source(&req.source_url, &req.source_headers)?;
 
         // 校验文本字幕烧录文件名（若提供，严格限制在 subtitles/ 缓存目录内，杜绝路径穿越）
         let burn_in_sub_path = match req
@@ -245,6 +193,18 @@ impl TranscodeManager {
             req.target.preferred_acceleration
         };
 
+        let try_full_vaapi_init = initial_accel == AccelerationMethod::Vaapi
+            && req.target.mode == PlaybackMethod::Transcode
+            && !req.target.burn_in_subtitle
+            && burn_in_sub_path.is_none()
+            && codec_supports_vaapi_hwdecode(
+                req.source_video_codec.as_deref(),
+                req.source_video_profile.as_deref(),
+                req.source_video_bit_depth,
+            );
+        let initial_decode_mode =
+            compute_decode_mode(req.target.mode, initial_accel, try_full_vaapi_init);
+
         let now = Utc::now();
         let job = TranscodeJob {
             job_id,
@@ -253,6 +213,7 @@ impl TranscodeManager {
             target: req.target.clone(),
             status: TranscodeStatus::Preparing,
             active_acceleration: initial_accel,
+            decode_mode: initial_decode_mode,
             fallback_used: false,
             progress_percent: Some(0.0),
             pid: None,
@@ -274,9 +235,7 @@ impl TranscodeManager {
                 .filter(|r| {
                     matches!(
                         r.job.status,
-                        TranscodeStatus::Queued
-                            | TranscodeStatus::Preparing
-                            | TranscodeStatus::Running
+                        TranscodeStatus::Preparing | TranscodeStatus::Running
                     )
                 })
                 .count();
@@ -397,6 +356,10 @@ impl TranscodeManager {
                     "Full VAAPI hwdecode pipeline failed; retrying with hybrid VAAPI (CPU decode + GPU encode)"
                 );
                 let _ = clean_directory_contents(&output_dir).await;
+                self.update_job(job_id, |j| {
+                    j.decode_mode = smp_core::DecodeMode::HybridCpuDecode;
+                })
+                .await;
                 attempt = self
                     .spawn_ffmpeg_once(
                         job_id,
@@ -451,6 +414,7 @@ impl TranscodeManager {
                     self.update_job(job_id, |j| {
                         j.status = TranscodeStatus::Preparing;
                         j.active_acceleration = AccelerationMethod::Software;
+                        j.decode_mode = smp_core::DecodeMode::Software;
                         j.fallback_used = true;
                         j.error_details = Some(format!(
                             "HW accel ({initial_accel:?}) failed: {err_msg}; retrying with software libx264"
@@ -672,7 +636,7 @@ impl TranscodeManager {
             }
             if matches!(
                 rec.job.status,
-                TranscodeStatus::Queued | TranscodeStatus::Preparing | TranscodeStatus::Running
+                TranscodeStatus::Preparing | TranscodeStatus::Running
             ) {
                 rec.job.status = TranscodeStatus::Cancelled;
                 rec.job.updated_at = Utc::now();
@@ -754,9 +718,7 @@ impl TranscodeManager {
                 guard.get(&job_id).map(|rec| {
                     matches!(
                         rec.job.status,
-                        TranscodeStatus::Queued
-                            | TranscodeStatus::Preparing
-                            | TranscodeStatus::Running
+                        TranscodeStatus::Preparing | TranscodeStatus::Running
                     )
                 })
             };
@@ -776,14 +738,42 @@ impl TranscodeManager {
 
     /// Extracts or converts a subtitle track to WebVTT with caching in `cache/transcode/subtitles`.
     pub async fn extract_subtitle_vtt(&self, req: ExtractSubtitleRequest) -> AppResult<String> {
-        validate_server_url(&req.source_url)?;
-
-        let mut hasher = Sha256::new();
-        hasher.update(req.source_url.as_bytes());
-        hasher.update(format!("::{:?}", req.stream_index).as_bytes());
-        let cache_key = hex::encode(hasher.finalize());
         let sub_dir = self.config.transcode_dir.join("subtitles");
         let _ = tokio::fs::create_dir_all(&sub_dir).await;
+
+        let (ffmpeg_input, ffmpeg_headers, stream_index, cache_key) = if let Some(local_name) =
+            req.local_subtitle_file.as_deref().filter(|s| !s.is_empty())
+        {
+            let safe = sanitize_single_subtitle_filename(local_name)?;
+            let local_path = sub_dir.join(&safe);
+            let raw_bytes = tokio::fs::read(&local_path).await.map_err(|_| {
+                AppError::BadRequest("requested local subtitle file not found in cache".into())
+            })?;
+            let mut hasher = Sha256::new();
+            hasher.update(b"local-sub-v1:");
+            hasher.update(&raw_bytes);
+            let key = hex::encode(hasher.finalize());
+            (
+                local_path.to_string_lossy().into_owned(),
+                Vec::<(String, String)>::new(),
+                None,
+                key,
+            )
+        } else {
+            // 仅允许通过内部桥接端点提取内封字幕，拒绝原始上游 URL 与上游凭据进入 FFmpeg argv
+            validate_transcoder_bridge_source(&req.source_url, &req.source_headers)?;
+            let mut hasher = Sha256::new();
+            hasher.update(req.source_url.as_bytes());
+            hasher.update(format!("::{:?}", req.stream_index).as_bytes());
+            let key = hex::encode(hasher.finalize());
+            (
+                req.source_url.clone(),
+                req.source_headers.clone(),
+                req.stream_index,
+                key,
+            )
+        };
+
         let out_path = sub_dir.join(format!("{cache_key}.vtt"));
 
         if let Ok(cached) = tokio::fs::read_to_string(&out_path).await {
@@ -792,29 +782,70 @@ impl TranscodeManager {
             }
         }
 
-        let args = build_subtitle_vtt_args(
-            &req.source_url,
-            &req.source_headers,
-            req.stream_index,
-            &out_path,
-        );
-
-        let output = tokio::time::timeout(
-            Duration::from_secs(60),
-            Command::new("ffmpeg")
-                .args(&args)
-                .stdin(Stdio::null())
-                .output(),
+        // 字幕 FFmpeg 提取并发限流（上限 2，等待 15 秒）+ 临时文件原子 rename 防并发写损坏（GFR-009）
+        let _sub_permit = tokio::time::timeout(
+            Duration::from_secs(15),
+            self.subtitle_semaphore.clone().acquire_owned(),
         )
         .await
-        .map_err(|_| AppError::Transcoder("subtitle extraction timed out".into()))?
-        .map_err(|e| AppError::Transcoder(format!("failed to invoke ffmpeg for subtitles: {e}")))?;
+        .map_err(|_| AppError::Conflict("subtitle extraction queue is busy; please retry".into()))?
+        .map_err(|_| AppError::Transcoder("subtitle semaphore closed".into()))?;
+
+        // 二次检查缓存（若前序并发请求已完成写入，直接命中缓存）
+        if let Ok(cached) = tokio::fs::read_to_string(&out_path).await {
+            if cached.trim_start().starts_with("WEBVTT") {
+                return Ok(cached);
+            }
+        }
+
+        let tmp_out = sub_dir.join(format!("{cache_key}.{}.tmp.vtt", Uuid::new_v4().simple()));
+        let args = build_subtitle_vtt_args(&ffmpeg_input, &ffmpeg_headers, stream_index, &tmp_out);
+
+        let child = Command::new("ffmpeg")
+            .args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|e| {
+                AppError::Transcoder(format!("failed to invoke ffmpeg for subtitles: {e}"))
+            })?;
+
+        let output =
+            match tokio::time::timeout(Duration::from_secs(60), child.wait_with_output()).await {
+                Ok(Ok(o)) => o,
+                Ok(Err(e)) => {
+                    let _ = tokio::fs::remove_file(&tmp_out).await;
+                    return Err(AppError::Transcoder(format!(
+                        "failed waiting ffmpeg subtitle extraction: {e}"
+                    )));
+                }
+                Err(_) => {
+                    let _ = tokio::fs::remove_file(&tmp_out).await;
+                    return Err(AppError::Transcoder("subtitle extraction timed out".into()));
+                }
+            };
 
         if !output.status.success() {
-            let err = String::from_utf8_lossy(&output.stderr);
+            let _ = tokio::fs::remove_file(&tmp_out).await;
+            let err = redact_text_secrets(&String::from_utf8_lossy(&output.stderr));
             return Err(AppError::Transcoder(format!(
                 "subtitle extraction failed: {}",
                 err.lines().last().unwrap_or("unknown error")
+            )));
+        }
+
+        if let Err(e) = tokio::fs::rename(&tmp_out, &out_path).await {
+            // Windows 上若目标已被并发写入覆盖，先尝试读取结果再清理临时文件
+            let _ = tokio::fs::remove_file(&tmp_out).await;
+            if let Ok(cached) = tokio::fs::read_to_string(&out_path).await {
+                if cached.trim_start().starts_with("WEBVTT") {
+                    return Ok(cached);
+                }
+            }
+            return Err(AppError::Transcoder(format!(
+                "failed committing extracted WebVTT: {e}"
             )));
         }
 
@@ -829,6 +860,19 @@ impl TranscodeManager {
         &self,
         req: RenderStudioClipRequest,
     ) -> AppResult<RenderStudioClipResponse> {
+        // 并发上限 = 1，防止并发工坊渲染打满主机算力（GFR-009）
+        let _studio_permit = self
+            .studio_semaphore
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| {
+                AppError::Conflict(
+                    "another studio upload render is already running; please wait".into(),
+                )
+            })?;
+        // 服务端总超时预算收敛至 275s（严格低于客户端 315s HTTP 超时，防止提前删源临时文件，GFR-009）
+        let studio_deadline = tokio::time::Instant::now() + Duration::from_secs(275);
+
         let fframes_dir = self.config.transcode_dir.join("fframes");
         tokio::fs::create_dir_all(&fframes_dir)
             .await
@@ -1022,13 +1066,26 @@ impl TranscodeManager {
             "Rendering uploaded studio clip via FFmpeg"
         );
 
-        let first_out = run_ffmpeg_with_timeout(&build_args(try_vaapi), 300).await;
+        let rem_first = studio_deadline
+            .saturating_duration_since(tokio::time::Instant::now())
+            .as_secs()
+            .min(if try_vaapi { 120 } else { 230 })
+            .max(1);
+        let first_out = run_ffmpeg_with_timeout(&build_args(try_vaapi), rem_first).await;
         if let Err(hw_err) = first_out {
             if try_vaapi {
+                let rem_sw = studio_deadline
+                    .saturating_duration_since(tokio::time::Instant::now())
+                    .as_secs();
+                if rem_sw < 15 {
+                    return Err(AppError::Transcoder(
+                        "studio render exceeded total time budget before software fallback".into(),
+                    ));
+                }
                 warn!(error = %hw_err, "VAAPI studio render failed; retrying with software libx264");
                 let _ = tokio::fs::remove_file(&out_path).await;
                 active_accel = AccelerationMethod::Software;
-                run_ffmpeg_with_timeout(&build_args(false), 300).await?;
+                run_ffmpeg_with_timeout(&build_args(false), rem_sw.min(130)).await?;
             } else {
                 return Err(hw_err);
             }
@@ -1060,8 +1117,15 @@ impl TranscodeManager {
             "scale=640:-2".to_string(),
             poster_path.to_string_lossy().into_owned(),
         ];
-        let poster_generated =
-            run_ffmpeg_with_timeout(&poster_args, 25).await.is_ok() && poster_path.exists();
+        let rem_poster = studio_deadline
+            .saturating_duration_since(tokio::time::Instant::now())
+            .as_secs()
+            .min(15);
+        let poster_generated = rem_poster >= 5
+            && run_ffmpeg_with_timeout(&poster_args, rem_poster)
+                .await
+                .is_ok()
+            && poster_path.exists();
 
         let meta = tokio::fs::metadata(&out_path)
             .await
@@ -1088,7 +1152,7 @@ impl TranscodeManager {
         let short_ttl = chrono::Duration::seconds(60);
         let now = Utc::now();
         let mut expired_ids = Vec::new();
-        let mut dirs_to_delete = Vec::new();
+        let mut dirs_to_delete: Vec<(PathBuf, watch::Receiver<bool>)> = Vec::new();
 
         {
             let mut guard = self.jobs.write().await;
@@ -1104,7 +1168,7 @@ impl TranscodeManager {
                     }
                     rec.job.status = TranscodeStatus::Expired;
                     expired_ids.push(*id);
-                    dirs_to_delete.push(PathBuf::from(&rec.job.output_dir));
+                    dirs_to_delete.push((PathBuf::from(&rec.job.output_dir), rec.done_rx.clone()));
                 }
             }
             for id in &expired_ids {
@@ -1112,7 +1176,9 @@ impl TranscodeManager {
             }
         }
 
-        for dir in dirs_to_delete {
+        // 先等待 FFmpeg 子进程确认退出（上限 5 秒）再删除目录，防止竞态与残留（GFR-009）
+        for (dir, mut done_rx) in dirs_to_delete {
+            let _ = tokio::time::timeout(Duration::from_secs(5), done_rx.wait_for(|d| *d)).await;
             if !dir.exists() {
                 continue;
             }
@@ -1120,6 +1186,13 @@ impl TranscodeManager {
                 warn!(path = %dir.display(), error = %e, "Failed removing expired transcode dir");
             }
         }
+
+        // 定期清理 subtitles/ 目录中超过 24 小时的过期字幕缓存，避免磁盘无界增长（GFR-009）
+        cleanup_expired_subtitles(
+            &self.config.transcode_dir.join("subtitles"),
+            Duration::from_secs(24 * 3600),
+        )
+        .await;
     }
 }
 
@@ -1166,20 +1239,42 @@ async fn sweep_orphan_job_dirs(transcode_dir: &Path) {
     }
 }
 
+async fn cleanup_expired_subtitles(sub_dir: &Path, max_age: Duration) {
+    let Ok(mut rd) = tokio::fs::read_dir(sub_dir).await else {
+        return;
+    };
+    while let Ok(Some(ent)) = rd.next_entry().await {
+        let path = ent.path();
+        if !path.is_file() {
+            continue;
+        }
+        if let Ok(meta) = ent.metadata().await {
+            if let Ok(modified) = meta.modified() {
+                if modified.elapsed().unwrap_or_default() > max_age {
+                    let _ = tokio::fs::remove_file(&path).await;
+                }
+            }
+        }
+    }
+}
+
 async fn run_ffmpeg_with_timeout(args: &[String], timeout_secs: u64) -> AppResult<()> {
-    let output = tokio::time::timeout(
-        Duration::from_secs(timeout_secs),
-        Command::new("ffmpeg")
-            .args(args)
-            .stdin(Stdio::null())
-            .output(),
-    )
-    .await
-    .map_err(|_| AppError::Transcoder("studio render timed out".into()))?
-    .map_err(|e| AppError::Transcoder(format!("failed spawning ffmpeg: {e}")))?;
+    let child = Command::new("ffmpeg")
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| AppError::Transcoder(format!("failed spawning ffmpeg: {e}")))?;
+
+    let output = tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait_with_output())
+        .await
+        .map_err(|_| AppError::Transcoder("studio render timed out".into()))?
+        .map_err(|e| AppError::Transcoder(format!("failed waiting ffmpeg: {e}")))?;
 
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stderr = redact_text_secrets(&String::from_utf8_lossy(&output.stderr));
         let tail = stderr
             .lines()
             .rev()
@@ -1192,26 +1287,29 @@ async fn run_ffmpeg_with_timeout(args: &[String], timeout_secs: u64) -> AppResul
     Ok(())
 }
 
-/// 使用 ffprobe 检测本地上传短视频的时长与是否包含音轨。
+/// 使用 ffprobe 检测本地上传短视频的时长与是否包含音轨（强制 `.kill_on_drop(true)`，GFR-009）。
 async fn probe_local_video(path: &Path) -> AppResult<(f64, bool)> {
-    let out = tokio::time::timeout(
-        Duration::from_secs(20),
-        Command::new("ffprobe")
-            .args([
-                "-v",
-                "error",
-                "-show_entries",
-                "format=duration:stream=codec_type",
-                "-of",
-                "json",
-                &path.to_string_lossy(),
-            ])
-            .stdin(Stdio::null())
-            .output(),
-    )
-    .await
-    .map_err(|_| AppError::Transcoder("ffprobe timed out on uploaded file".into()))?
-    .map_err(|e| AppError::Transcoder(format!("failed invoking ffprobe: {e}")))?;
+    let child = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration:stream=codec_type",
+            "-of",
+            "json",
+            &path.to_string_lossy(),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| AppError::Transcoder(format!("failed invoking ffprobe: {e}")))?;
+
+    let out = tokio::time::timeout(Duration::from_secs(15), child.wait_with_output())
+        .await
+        .map_err(|_| AppError::Transcoder("ffprobe timed out on uploaded file".into()))?
+        .map_err(|e| AppError::Transcoder(format!("failed waiting ffprobe: {e}")))?;
 
     if !out.status.success() {
         return Err(AppError::BadRequest(
@@ -1247,6 +1345,58 @@ async fn probe_local_video(path: &Path) -> AppResult<(f64, bool)> {
     Ok((duration, has_audio))
 }
 
+/// 根据播放策略、硬件加速方式与是否启用全链路 VAAPI 硬解推导 `DecodeMode`（ADR-0007 §1）。
+fn compute_decode_mode(
+    mode: PlaybackMethod,
+    accel: AccelerationMethod,
+    full_hw: bool,
+) -> smp_core::DecodeMode {
+    if mode == PlaybackMethod::Remux {
+        return smp_core::DecodeMode::RemuxCopy;
+    }
+    match accel {
+        AccelerationMethod::Vaapi if full_hw => smp_core::DecodeMode::FullHw,
+        AccelerationMethod::Vaapi | AccelerationMethod::Qsv | AccelerationMethod::Nvenc => {
+            smp_core::DecodeMode::HybridCpuDecode
+        }
+        AccelerationMethod::Software | AccelerationMethod::None => smp_core::DecodeMode::Software,
+    }
+}
+
+/// 校验转码器接受的 HTTP 源地址与请求头：
+/// 仅允许访问主服务内网桥接路径 `/api/v1/internal/sessions/<uuid>/raw`，
+/// 且仅允许携带 `X-Bridge-Token` 或 `X-Internal-Token`，严禁上游媒体服务器 URL/凭据进入 FFmpeg argv。
+fn validate_transcoder_bridge_source(
+    source_url: &str,
+    source_headers: &[(String, String)],
+) -> AppResult<()> {
+    let url = validate_server_url(source_url)?;
+    let path = url.path();
+    let sid_part = path
+        .strip_prefix("/api/v1/internal/sessions/")
+        .and_then(|s| s.strip_suffix("/raw"))
+        .ok_or_else(|| {
+            AppError::SecurityViolation(
+                "transcoder only accepts internal session bridge URLs (/api/v1/internal/sessions/<uuid>/raw)".into(),
+            )
+        })?;
+    if Uuid::parse_str(sid_part).is_err() {
+        return Err(AppError::SecurityViolation(
+            "internal session bridge URL contains invalid session UUID".into(),
+        ));
+    }
+
+    for (k, _) in source_headers {
+        let lower = k.trim().to_ascii_lowercase();
+        if lower != "x-bridge-token" && lower != "x-internal-token" {
+            return Err(AppError::SecurityViolation(format!(
+                "disallowed header '{k}' in transcoder source request; only X-Bridge-Token / X-Internal-Token are permitted"
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn sanitize_single_subtitle_filename(name: &str) -> AppResult<String> {
     if name.is_empty()
         || name.contains("..")
@@ -1255,7 +1405,10 @@ fn sanitize_single_subtitle_filename(name: &str) -> AppResult<String> {
         || !name
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
-        || !(name.ends_with(".vtt") || name.ends_with(".ass") || name.ends_with(".srt"))
+        || !(name.ends_with(".vtt")
+            || name.ends_with(".ass")
+            || name.ends_with(".ssa")
+            || name.ends_with(".srt"))
     {
         return Err(AppError::SecurityViolation(format!(
             "invalid cached subtitle filename '{name}'"
@@ -1336,5 +1489,64 @@ mod tests {
         assert!(fframes.exists());
         assert!(subtitles.exists());
         let _ = tokio::fs::remove_dir_all(&base).await;
+    }
+
+    #[test]
+    fn transcoder_bridge_validator_blocks_upstream_urls_and_credentials() {
+        let sid = Uuid::new_v4();
+        let valid_url =
+            format!("http://smart-media-player:8080/api/v1/internal/sessions/{sid}/raw");
+        assert!(validate_transcoder_bridge_source(
+            &valid_url,
+            &[("X-Bridge-Token".into(), "abc".into())]
+        )
+        .is_ok());
+
+        // 拒绝直接传上游 Emby/Plex/WebDAV URL
+        assert!(validate_transcoder_bridge_source(
+            "http://192.168.9.100:8096/Videos/1/Subtitles/2/Stream.srt",
+            &[]
+        )
+        .is_err());
+
+        // 拒绝在桥接请求中夹带上游认证头
+        assert!(validate_transcoder_bridge_source(
+            &valid_url,
+            &[("X-Plex-Token".into(), "secret".into())]
+        )
+        .is_err());
+        assert!(validate_transcoder_bridge_source(
+            &valid_url,
+            &[("Authorization".into(), "Basic dXNlcjpwYXNz".into())]
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn compute_decode_mode_covers_all_four_variants() {
+        assert_eq!(
+            compute_decode_mode(PlaybackMethod::Remux, AccelerationMethod::None, false),
+            smp_core::DecodeMode::RemuxCopy
+        );
+        assert_eq!(
+            compute_decode_mode(PlaybackMethod::Transcode, AccelerationMethod::Vaapi, true),
+            smp_core::DecodeMode::FullHw
+        );
+        assert_eq!(
+            compute_decode_mode(PlaybackMethod::Transcode, AccelerationMethod::Vaapi, false),
+            smp_core::DecodeMode::HybridCpuDecode
+        );
+        assert_eq!(
+            compute_decode_mode(PlaybackMethod::Transcode, AccelerationMethod::Qsv, false),
+            smp_core::DecodeMode::HybridCpuDecode
+        );
+        assert_eq!(
+            compute_decode_mode(
+                PlaybackMethod::Transcode,
+                AccelerationMethod::Software,
+                false
+            ),
+            smp_core::DecodeMode::Software
+        );
     }
 }

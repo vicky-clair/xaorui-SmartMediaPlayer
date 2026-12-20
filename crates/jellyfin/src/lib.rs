@@ -8,23 +8,35 @@ use serde::Deserialize;
 use serde_json::json;
 use smp_adapters::{
     build_safe_http_client, format_upstream_http_error, media_item_matches_tokens,
-    primary_search_term, split_search_tokens, AuthCredentials, AuthResult, ImageKind,
-    MediaListPage, MediaQuery, MediaServerAdapter, PlaybackReport, ResolvedUpstreamStream,
+    primary_search_term, split_search_tokens, validate_upstream_segment_id, AuthCredentials,
+    AuthResult, ImageKind, MediaListPage, MediaQuery, MediaServerAdapter, PlaybackReport,
+    ResolvedUpstreamStream,
 };
 use smp_core::{
-    validate_server_url, AdapterCapabilities, AppError, AppResult, AudioStream, Library, MediaItem,
-    MediaItemType, MediaServerType, MediaSortBy, MediaSource, MediaStream, ServerConnection,
-    ServerInfo, ServerUser, SortOrder, StreamKind, SubtitleStream, UpdateMediaItemMetadata,
-    VideoStream,
+    redact_text_secrets, validate_server_url, AdapterCapabilities, AppError, AppResult,
+    AudioStream, Library, MediaItem, MediaItemType, MediaServerType, MediaSortBy, MediaSource,
+    MediaStream, ServerConnection, ServerInfo, ServerUser, SortOrder, StreamKind, SubtitleStream,
+    UpdateMediaItemMetadata, VideoStream,
 };
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::{RwLock, Semaphore};
 use tracing::warn;
 use uuid::Uuid;
 
 const TICKS_PER_SECOND: f64 = 10_000_000.0;
+const LIBRARIES_CACHE_TTL: Duration = Duration::from_secs(60);
+type LibrariesCache = Arc<RwLock<HashMap<Uuid, (Instant, Vec<Library>)>>>;
 
 #[derive(Clone)]
 pub struct JellyfinAdapter {
     http: reqwest::Client,
+    /// 限制对同一 Jellyfin 实例的高开销列表并发查询数（上限 2），
+    /// 避免首页 4 路并发与大库 SQLite 锁竞争叠加导致群晖/NAS 端超时。
+    query_semaphore: Arc<Semaphore>,
+    /// 媒体库列表短时缓存（60s），避免侧边栏与首页高频重复打查询。
+    libraries_cache: LibrariesCache,
 }
 
 impl JellyfinAdapter {
@@ -32,6 +44,8 @@ impl JellyfinAdapter {
         Ok(Self {
             // 超大媒体库（如 8 万+ 条目）在冷启动或按时长排序时可能需要 20s+，放宽至 45s
             http: build_safe_http_client(45)?,
+            query_semaphore: Arc::new(Semaphore::new(2)),
+            libraries_cache: Arc::new(RwLock::new(HashMap::new())),
         })
     }
 
@@ -581,6 +595,14 @@ impl MediaServerAdapter for JellyfinAdapter {
     }
 
     async fn list_libraries(&self, conn: &ServerConnection) -> AppResult<Vec<Library>> {
+        {
+            let guard = self.libraries_cache.read().await;
+            if let Some((ts, cached)) = guard.get(&conn.server.id) {
+                if ts.elapsed() < LIBRARIES_CACHE_TTL {
+                    return Ok(cached.clone());
+                }
+            }
+        }
         let uid = self.resolve_user_id(conn)?;
         let url = Self::endpoint(&conn.server.base_url, &format!("/Users/{uid}/Views"))?;
         let resp = self
@@ -608,7 +630,7 @@ impl MediaServerAdapter for JellyfinAdapter {
             .await
             .map_err(|e| AppError::Upstream(format!("invalid Jellyfin Views payload: {e}")))?;
 
-        Ok(body
+        let libs: Vec<Library> = body
             .items
             .into_iter()
             .map(|dto| Library {
@@ -624,7 +646,13 @@ impl MediaServerAdapter for JellyfinAdapter {
                     .map(|m| m.contains_key("Primary"))
                     .unwrap_or(false),
             })
-            .collect())
+            .collect();
+
+        {
+            let mut guard = self.libraries_cache.write().await;
+            guard.insert(conn.server.id, (Instant::now(), libs.clone()));
+        }
+        Ok(libs)
     }
 
     async fn list_media_items(
@@ -632,6 +660,11 @@ impl MediaServerAdapter for JellyfinAdapter {
         conn: &ServerConnection,
         query: &MediaQuery,
     ) -> AppResult<MediaListPage> {
+        let _permit = self
+            .query_semaphore
+            .acquire()
+            .await
+            .map_err(|_| AppError::Internal("jellyfin query semaphore closed".into()))?;
         let uid = self.resolve_user_id(conn)?;
         let requested_limit = if query.limit == 0 {
             48
@@ -646,7 +679,15 @@ impl MediaServerAdapter for JellyfinAdapter {
         let has_search = !search_tokens.is_empty();
         let is_multi_token = search_tokens.len() > 1;
         let upstream_start = if is_multi_token { 0 } else { query.start_index };
-        let upstream_limit = if is_multi_token { 200 } else { requested_limit };
+        // 非文件夹模式的超大递归平铺列表免全表 COUNT(*)，改用 limit+1 探测是否还有下一页，大幅减轻 NAS SQLite 压力
+        let skip_total_count = !query.folder_mode && !is_multi_token && !query.resume_only;
+        let upstream_limit = if is_multi_token {
+            200
+        } else if skip_total_count {
+            requested_limit.saturating_add(1)
+        } else {
+            requested_limit
+        };
 
         let path = if query.resume_only {
             format!("/Users/{uid}/Items/Resume")
@@ -665,12 +706,15 @@ impl MediaServerAdapter for JellyfinAdapter {
                 "Fields",
                 "PrimaryImageAspectRatio,UserData,Path,DateCreated",
             );
-            pairs.append_pair("EnableTotalRecordCount", "true");
+            pairs.append_pair(
+                "EnableTotalRecordCount",
+                if skip_total_count { "false" } else { "true" },
+            );
             pairs.append_pair("StartIndex", &upstream_start.to_string());
             pairs.append_pair("Limit", &upstream_limit.to_string());
             if !query.resume_only {
                 if let Some(parent) = query.parent_id.as_deref().or(query.library_id.as_deref()) {
-                    pairs.append_pair("ParentId", parent);
+                    pairs.append_pair("ParentId", validate_upstream_segment_id(parent)?);
                 }
                 let sort_field = match query.sort_by {
                     Some(MediaSortBy::DateAdded) => "DateCreated,SortName",
@@ -753,8 +797,16 @@ impl MediaServerAdapter for JellyfinAdapter {
             });
         }
 
+        let has_more = if skip_total_count && items.len() > requested_limit as usize {
+            items.truncate(requested_limit as usize);
+            true
+        } else {
+            false
+        };
+
         let total = match body.total_record_count {
             Some(t) if t > 0 => t.max(query.start_index as u64 + items.len() as u64),
+            _ if has_more => query.start_index as u64 + items.len() as u64 + 1,
             _ if items.is_empty() => 0,
             _ => query.start_index as u64 + items.len() as u64,
         };
@@ -770,6 +822,7 @@ impl MediaServerAdapter for JellyfinAdapter {
         conn: &ServerConnection,
         external_item_id: &str,
     ) -> AppResult<MediaItem> {
+        let external_item_id = validate_upstream_segment_id(external_item_id)?;
         let uid = self.resolve_user_id(conn)?;
         let url = Self::endpoint(
             &conn.server.base_url,
@@ -781,7 +834,7 @@ impl MediaServerAdapter for JellyfinAdapter {
             .headers(self.headers_for(conn)?)
             .send()
             .await
-            .map_err(|e| AppError::Upstream(format!("failed to fetch Jellyfin item: {e}")))?;
+            .map_err(|e| format_upstream_http_error("Jellyfin", "获取媒体详情", &e))?;
 
         if resp.status().as_u16() == 404 {
             return Err(AppError::NotFound(format!(
@@ -808,6 +861,7 @@ impl MediaServerAdapter for JellyfinAdapter {
         external_item_id: &str,
         source: &MediaSource,
     ) -> AppResult<ResolvedUpstreamStream> {
+        let external_item_id = validate_upstream_segment_id(external_item_id)?;
         let base = Self::endpoint(
             &conn.server.base_url,
             &format!("/Videos/{external_item_id}/stream"),
@@ -876,6 +930,7 @@ impl MediaServerAdapter for JellyfinAdapter {
         external_item_id: &str,
         kind: ImageKind,
     ) -> AppResult<ResolvedUpstreamStream> {
+        let external_item_id = validate_upstream_segment_id(external_item_id)?;
         let path = match kind {
             ImageKind::Poster => {
                 format!("/Items/{external_item_id}/Images/Primary?maxWidth=480&quality=88")
@@ -913,7 +968,7 @@ impl MediaServerAdapter for JellyfinAdapter {
             .send()
             .await;
         if let Err(e) = res {
-            warn!(error = %e, "Jellyfin playback start reporting failed");
+            warn!(error = %redact_text_secrets(&e.to_string()), "Jellyfin playback start reporting failed");
         }
         Ok(())
     }
@@ -940,7 +995,7 @@ impl MediaServerAdapter for JellyfinAdapter {
             .send()
             .await;
         if let Err(e) = res {
-            warn!(error = %e, "Jellyfin playback progress reporting failed");
+            warn!(error = %redact_text_secrets(&e.to_string()), "Jellyfin playback progress reporting failed");
         }
         Ok(())
     }
@@ -965,7 +1020,7 @@ impl MediaServerAdapter for JellyfinAdapter {
             .send()
             .await;
         if let Err(e) = res {
-            warn!(error = %e, "Jellyfin playback stopped reporting failed");
+            warn!(error = %redact_text_secrets(&e.to_string()), "Jellyfin playback stopped reporting failed");
         }
         Ok(())
     }
@@ -976,6 +1031,7 @@ impl MediaServerAdapter for JellyfinAdapter {
         external_item_id: &str,
         update: &UpdateMediaItemMetadata,
     ) -> AppResult<MediaItem> {
+        let external_item_id = validate_upstream_segment_id(external_item_id)?;
         let uid = self.resolve_user_id(conn)?;
         let get_url = Self::endpoint(
             &conn.server.base_url,
@@ -1063,6 +1119,7 @@ impl MediaServerAdapter for JellyfinAdapter {
         conn: &ServerConnection,
         external_item_id: &str,
     ) -> AppResult<()> {
+        let external_item_id = validate_upstream_segment_id(external_item_id)?;
         let url = Self::endpoint(&conn.server.base_url, &format!("/Items/{external_item_id}"))?;
         let resp = self
             .http
@@ -1070,7 +1127,7 @@ impl MediaServerAdapter for JellyfinAdapter {
             .headers(self.headers_for(conn)?)
             .send()
             .await
-            .map_err(|e| AppError::Upstream(format!("Jellyfin item delete failed: {e}")))?;
+            .map_err(|e| format_upstream_http_error("Jellyfin", "删除媒体条目", &e))?;
 
         if resp.status().as_u16() == 401 || resp.status().as_u16() == 403 {
             return Err(AppError::Unauthorized(
@@ -1096,8 +1153,12 @@ impl MediaServerAdapter for JellyfinAdapter {
         conn: &ServerConnection,
         library_id: Option<&str>,
     ) -> AppResult<()> {
+        self.libraries_cache.write().await.remove(&conn.server.id);
         let path = match library_id {
-            Some(id) if !id.is_empty() => format!("/Items/{id}/Refresh?Recursive=true"),
+            Some(id) if !id.is_empty() => {
+                let id = validate_upstream_segment_id(id)?;
+                format!("/Items/{id}/Refresh?Recursive=true")
+            }
             _ => "/Library/Refresh".to_string(),
         };
         let url = Self::endpoint(&conn.server.base_url, &path)?;

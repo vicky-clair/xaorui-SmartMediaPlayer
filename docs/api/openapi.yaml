@@ -14,6 +14,38 @@ paths:
       responses:
         '200':
           description: 服务健康状态
+  /auth/status:
+    get:
+      summary: 查询是否启用可选管理令牌（SMP_ADMIN_TOKEN）及当前会话认证状态
+      responses:
+        '200':
+          description: 返回 `{ auth_required, authenticated }`
+  /auth/login:
+    post:
+      summary: 使用 SMP_ADMIN_TOKEN 登录并签发 HttpOnly SameSite=Strict 会话 Cookie
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [token]
+              properties:
+                token:
+                  type: string
+      responses:
+        '200':
+          description: 登录成功并下发 `smp_admin_session` 会话 Cookie
+        '401':
+          description: 管理口令无效
+        '429':
+          description: 登录尝试过于频繁
+  /auth/logout:
+    post:
+      summary: 清除管理会话 Cookie
+      responses:
+        '204':
+          description: 已退出管理会话
   /servers:
     get:
       summary: 获取已配置的全部媒体源列表（不含任何凭据）
@@ -33,13 +65,15 @@ paths:
           description: 测试结果与服务器信息
   /servers/plex/pin:
     post:
-      summary: 创建 Plex OAuth PIN 授权码
+      summary: 创建 Plex OAuth PIN 授权码（后端短时托管令牌，绝不下发 auth_token）
       responses:
         '200':
-          description: PIN 码与授权跳转 URL
+          description: 脱敏 PIN 状态（id, code, auth_url, client_id, authorized）
+        '429':
+          description: 请求过于频繁（返回 Retry-After）
   /servers/plex/pin/{pin_id}:
     get:
-      summary: 轮询 Plex PIN 授权状态
+      summary: 轮询 Plex PIN 授权状态（令牌仅在后端托管，绝不回传浏览器）
       parameters:
         - name: pin_id
           in: path
@@ -53,7 +87,11 @@ paths:
             type: string
       responses:
         '200':
-          description: PIN 授权状态与令牌
+          description: 脱敏 PIN 授权状态（authorized: true/false）
+        '403':
+          description: client_id 与 PIN 不匹配
+        '404':
+          description: PIN 不存在或已过期
   /servers/{server_id}:
     delete:
       summary: 移除已配置的媒体源
@@ -332,12 +370,12 @@ paths:
           description: 播放历史列表
   /internal/sessions/{session_id}/raw:
     get:
-      summary: 仅限内部网络调用的原始流桥接接口（供转码器读取 Samba/受限流，必须携带 X-Internal-Token）
+      summary: 仅限内部网络调用的全媒体源原始流桥接接口（供转码器无凭据拉流，支持单会话 X-Bridge-Token 或 X-Internal-Token）
       responses:
         '200':
           description: 原始字节流
         '401':
-          description: 缺少或无效的 X-Internal-Token
+          description: 缺少或无效的 X-Bridge-Token / X-Internal-Token
   /transcodes:
     get:
       summary: 查询当前活跃与近期转码/封装任务列表
@@ -460,6 +498,10 @@ paths:
 
 components:
   securitySchemes:
+    AdminSessionCookie:
+      type: apiKey
+      in: cookie
+      name: smp_admin_session
     AdminTokenHeader:
       type: apiKey
       in: header
@@ -524,6 +566,10 @@ components:
         subtitle_mode:
           type: string
           enum: [none, sidecar_vtt, burn_in]
+        selected_audio_stream_index:
+          type: [integer, 'null']
+        selected_subtitle_stream_index:
+          type: [integer, 'null']
         acceleration:
           type: string
           enum: [none, vaapi, qsv, nvenc, software]
@@ -533,7 +579,7 @@ components:
           type: string
     PlaybackSession:
       type: object
-      required: [session_id, server_id, server_type, external_item_id, media_source_id, decision, stream_type, playback_url, created_at]
+      required: [session_id, server_id, server_type, external_item_id, media_source_id, decision, stream_type, playback_url, subtitles, audio_tracks, created_at]
       properties:
         session_id:
           type: string
@@ -558,6 +604,19 @@ components:
         transcode_job_id:
           type: [string, 'null']
           format: uuid
+        decode_mode:
+          type: [string, 'null']
+          enum: [remux_copy, full_hw, hybrid_cpu_decode, software, null]
+        fallback_used:
+          type: boolean
+        subtitles:
+          type: array
+          items:
+            type: object
+        audio_tracks:
+          type: array
+          items:
+            type: object
         duration_secs:
           type: [number, 'null']
         start_position_secs:
@@ -567,7 +626,7 @@ components:
           format: date-time
     TranscodeJob:
       type: object
-      required: [job_id, session_id, source_ref, status, active_acceleration, fallback_used, output_dir, started_at, updated_at]
+      required: [job_id, session_id, source_ref, target, status, active_acceleration, decode_mode, fallback_used, output_dir, started_at, updated_at]
       properties:
         job_id:
           type: string
@@ -577,16 +636,24 @@ components:
           format: uuid
         source_ref:
           type: string
+        target:
+          type: object
+          description: 目标转码/封装配置（TranscodeTargetConfig）
         status:
           type: string
-          enum: [queued, preparing, running, completed, failed, cancelled, expired]
+          enum: [preparing, running, completed, failed, cancelled, expired]
         active_acceleration:
           type: string
           enum: [none, vaapi, qsv, nvenc, software]
+        decode_mode:
+          type: string
+          enum: [remux_copy, full_hw, hybrid_cpu_decode, software]
         fallback_used:
           type: boolean
         progress_percent:
           type: [number, 'null']
+        pid:
+          type: [integer, 'null']
         exit_code:
           type: [integer, 'null']
         error_details:

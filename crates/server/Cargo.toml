@@ -28,7 +28,6 @@ smp-playback.workspace = true
 smp-plex.workspace = true
 smp-samba.workspace = true
 smp-storage.workspace = true
-smp-transcoder.workspace = true
 smp-webdav.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true

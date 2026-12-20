@@ -3,8 +3,10 @@
 
 use axum::{
     body::Body,
-    extract::{DefaultBodyLimit, Multipart, Path, Query, Request, State},
-    http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode},
+    extract::{
+        ConnectInfo, DefaultBodyLimit, FromRequestParts, Multipart, Path, Query, Request, State,
+    },
+    http::{header, request::Parts, HeaderMap, HeaderName, HeaderValue, Method, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{delete, get, post},
@@ -15,14 +17,16 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use smp_adapters::{sort_media_items, AuthCredentials, ImageKind, MediaQuery, PlaybackReport};
 use smp_core::{
-    redact_url, validate_server_url, validate_smb_url, AppError, AppSettings, ErrorResponse,
-    MediaServer, MediaServerType, MediaSortBy, PlaybackCapabilities, PlaybackMethod,
-    PlaybackSession, ServerConnection, SortOrder, StreamDeliveryType, SubtitleMode,
-    SubtitleTrackInfo, TranscodeTargetConfig, UpdateMediaItemMetadata,
+    constant_time_eq, is_loopback_ip, is_safe_single_filename, redact_text_secrets, redact_url,
+    validate_smb_url, validate_upstream_server_url, AppError, AppSettings, ErrorResponse,
+    ExtractSubtitleRequest, MediaServer, MediaServerType, MediaSortBy, PlaybackCapabilities,
+    PlaybackMethod, PlaybackSession, RenderStudioClipRequest, ServerConnection, SortOrder,
+    StartJobRequest, StreamDeliveryType, SubtitleMode, SubtitleTrackInfo, TranscodeTargetConfig,
+    UpdateMediaItemMetadata,
 };
 use smp_playback::{decide_playback, DecisionRequest};
 use smp_storage::PlaybackHistoryEntry;
-use smp_transcoder::manager::{ExtractSubtitleRequest, RenderStudioClipRequest, StartJobRequest};
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use tokio::task::JoinSet;
@@ -39,11 +43,14 @@ use crate::fframes_ext::FframesRenderRequest;
 use crate::file_manager::{
     content_type_for_path, DeleteEntryRequest, MkdirRequest, MoveRequest, RenameRequest,
 };
-use crate::state::{ActivePlaybackSession, AppState};
+use crate::state::{extract_client_ip, ActivePlaybackSession, AppState, PendingPlexPin};
 
 pub fn build_app_router(state: AppState, static_dir: Option<PathBuf>) -> Router {
     let api = Router::new()
         .route("/health", get(health))
+        .route("/auth/status", get(auth_status))
+        .route("/auth/login", post(auth_login))
+        .route("/auth/logout", post(auth_logout))
         .route("/servers", get(list_servers).post(create_server))
         .route("/servers/test", post(test_server))
         .route("/servers/plex/pin", post(create_plex_pin))
@@ -163,45 +170,190 @@ pub fn build_app_router(state: AppState, static_dir: Option<PathBuf>) -> Router 
     router
 }
 
-/// 可选管理令牌鉴权中间件（当环境变量 `SMP_ADMIN_TOKEN` 非空时启用）。
-/// 放行健康检查与拥有独立内网/会话鉴权的桥接与媒体流端点，对其余 `/api/v1/*` 校验 Bearer / `X-Admin-Token`。
+/// 可选管理令牌鉴权中间件（当环境变量 `SMP_ADMIN_TOKEN` 非空时启用，GFR-003 / ADR-0006 §1）。
+/// 仅放行 `/health`、`/auth/*`、拥有独立令牌的 `/internal/*` 及不可预测 UUIDv4 的 `/playback/sessions/{uuid}/*` 流端点；
+/// 撤除 `/files/stream`、`/media/.../image`、`/extensions/fframes/{clips,assets}/*` 的无条件免鉴权豁免；
+/// 支持 `HttpOnly; SameSite=Strict` 会话 Cookie、`X-Admin-Token` 或 `Authorization: Bearer`。
 async fn optional_admin_auth(State(state): State<AppState>, req: Request, next: Next) -> Response {
     let Some(ref expected) = state.admin_token else {
         return next.run(req).await;
     };
     let path = req.uri().path();
     let is_exempt = path == "/health"
+        || path == "/auth/status"
+        || path == "/auth/login"
+        || path == "/auth/logout"
         || path.starts_with("/internal/")
         || (req.method() == Method::GET
+            && path.starts_with("/playback/sessions/")
             && (path.ends_with("/stream")
-                || path.ends_with("/image")
                 || path.contains("/hls/")
-                || path.contains("/subtitles/")
-                || path.starts_with("/files/stream")
-                || path.starts_with("/extensions/fframes/clips/")
-                || path.starts_with("/extensions/fframes/assets/")));
+                || path.contains("/subtitles/")));
     if is_exempt || req.method() == Method::OPTIONS {
         return next.run(req).await;
     }
 
-    let provided = req
-        .headers()
+    if is_request_admin_authenticated(&state, expected, req.headers()) {
+        return next.run(req).await;
+    }
+
+    // 对携带无效 X-Admin-Token / Bearer 头的猜测请求施加按 IP 认证限流，阻断无限爆破（CQR-003）
+    let presented_header_token = req.headers().contains_key("x-admin-token")
+        || req
+            .headers()
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .map(|v| v.starts_with("Bearer "))
+            .unwrap_or(false);
+    if presented_header_token {
+        let peer = req
+            .extensions()
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|c| c.0);
+        let client_ip = extract_client_ip(req.headers(), peer, state.trust_proxy);
+        if let Err(retry_after) = state.auth_rate_limiter.check(client_ip).await {
+            return rate_limited_resp(retry_after, "too many failed admin token attempts");
+        }
+    }
+
+    err_resp(AppError::Unauthorized(
+        "admin authentication required (login via /api/v1/auth/login or provide X-Admin-Token / Authorization: Bearer)".into(),
+    ))
+}
+
+fn is_request_cookie_authenticated(state: &AppState, headers: &HeaderMap) -> bool {
+    for val in headers.get_all(header::COOKIE) {
+        if let Ok(cookie_hdr) = val.to_str() {
+            if state.verify_admin_session_cookie(cookie_hdr) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_request_admin_authenticated(state: &AppState, expected: &str, headers: &HeaderMap) -> bool {
+    let header_token = headers
         .get("x-admin-token")
         .and_then(|v| v.to_str().ok())
         .or_else(|| {
-            req.headers()
+            headers
                 .get(header::AUTHORIZATION)
                 .and_then(|v| v.to_str().ok())
                 .and_then(|v| v.strip_prefix("Bearer "))
-        })
-        .unwrap_or("");
-
-    if !constant_time_eq(provided, expected) {
-        return err_resp(AppError::Unauthorized(
-            "admin authentication required (provide X-Admin-Token or Authorization: Bearer)".into(),
-        ));
+        });
+    if let Some(tok) = header_token {
+        if constant_time_eq(tok, expected) {
+            return true;
+        }
     }
-    next.run(req).await
+    is_request_cookie_authenticated(state, headers)
+}
+
+#[derive(Deserialize)]
+struct AdminLoginPayload {
+    token: String,
+}
+
+async fn auth_status(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let auth_required = state.admin_token.is_some();
+    // 仅检测浏览器会话 Cookie（不在此匿名端点充当 X-Admin-Token 无限爆破预言机，CQR-003）
+    let authenticated = match state.admin_token.as_deref() {
+        None => true,
+        Some(_) => is_request_cookie_authenticated(&state, &headers),
+    };
+    Json(json!({
+        "auth_required": auth_required,
+        "authenticated": authenticated,
+    }))
+    .into_response()
+}
+
+/// Axum 0.8 兼容的可选 `ConnectInfo<SocketAddr>` 提取器：
+/// 生产通过 `into_make_service_with_connect_info` 提取真实对端 IP，`oneshot` 单元测试安全返回 `None`。
+struct MaybeConnectInfo(Option<SocketAddr>);
+
+impl<S: Send + Sync> FromRequestParts<S> for MaybeConnectInfo {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        Ok(Self(
+            parts
+                .extensions
+                .get::<ConnectInfo<SocketAddr>>()
+                .map(|c| c.0),
+        ))
+    }
+}
+
+/// 统一 429 限流响应，附带 `Retry-After` 头与标准 `RATE_LIMITED` 错误码（GFR-005）。
+fn rate_limited_resp(retry_after_secs: u64, msg: &str) -> Response {
+    Response::builder()
+        .status(StatusCode::TOO_MANY_REQUESTS)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::RETRY_AFTER, retry_after_secs.to_string())
+        .body(Body::from(
+            serde_json::to_string(&ErrorResponse {
+                code: "RATE_LIMITED".into(),
+                message: msg.into(),
+            })
+            .unwrap_or_else(|_| {
+                "{\"code\":\"RATE_LIMITED\",\"message\":\"too many requests\"}".into()
+            }),
+        ))
+        .unwrap_or_else(|_| StatusCode::TOO_MANY_REQUESTS.into_response())
+}
+
+async fn auth_login(
+    State(state): State<AppState>,
+    connect_info: MaybeConnectInfo,
+    headers: HeaderMap,
+    Json(payload): Json<AdminLoginPayload>,
+) -> Response {
+    let client_ip = extract_client_ip(&headers, connect_info.0, state.trust_proxy);
+    if let Err(retry_after) = state.auth_rate_limiter.check(client_ip).await {
+        return rate_limited_resp(retry_after, "too many login attempts; please wait a moment");
+    }
+
+    let Some(ref expected) = state.admin_token else {
+        return Json(json!({
+            "auth_required": false,
+            "authenticated": true,
+        }))
+        .into_response();
+    };
+
+    if !constant_time_eq(payload.token.trim(), expected) {
+        return err_resp(AppError::Unauthorized("invalid admin token".into()));
+    }
+
+    let Some(cookie_val) = state.issue_admin_session_cookie() else {
+        return err_resp(AppError::Internal(
+            "failed to issue admin session cookie".into(),
+        ));
+    };
+    let set_cookie = format!(
+        "smp_admin_session={cookie_val}; HttpOnly; SameSite=Strict; Path=/api/v1; Max-Age=604800"
+    );
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::SET_COOKIE, set_cookie)
+        .body(Body::from(
+            json!({ "auth_required": true, "authenticated": true }).to_string(),
+        ))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+async fn auth_logout() -> Response {
+    Response::builder()
+        .status(StatusCode::NO_CONTENT)
+        .header(
+            header::SET_COOKIE,
+            "smp_admin_session=; HttpOnly; SameSite=Strict; Path=/api/v1; Max-Age=0",
+        )
+        .body(Body::empty())
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 fn err_resp(err: AppError) -> Response {
@@ -239,19 +391,105 @@ struct CreateServerPayload {
     password: Option<String>,
     api_key: Option<String>,
     access_token: Option<String>,
+    /// 后端短时托管的 Plex PIN ID（优先于手工 `access_token`，需配合 `client_id` 校验，GFR-012）
+    plex_pin_id: Option<u64>,
     client_id: Option<String>,
     domain: Option<String>,
 }
 
+/// 面向浏览器的脱敏 Plex PIN DTO：绝不包含 `auth_token`（GFR-012 / ADR-0006 §5）。
+#[derive(Serialize)]
+struct PlexPinPublicResponse {
+    id: u64,
+    code: String,
+    auth_url: String,
+    client_id: String,
+    authorized: bool,
+}
+
+const PLEX_PIN_TTL: Duration = Duration::from_secs(15 * 60);
+const PLEX_PIN_MAX_ENTRIES: usize = 64;
+const PLEX_PIN_MAX_ATTEMPTS: u8 = 5;
+
+/// 从 `pending_plex_pins` 非破坏性查询（peek）已授权的 Plex 令牌；
+/// 校验 TTL、`client_id` 绑定与重试上限，绝不提前消费（避免 URL 输错导致授权作废）。
+async fn peek_plex_pin_token(
+    state: &AppState,
+    pin_id: u64,
+    client_id: Option<&str>,
+    count_attempt: bool,
+) -> Result<(String, String), AppError> {
+    let mut guard = state.pending_plex_pins.write().await;
+    guard.retain(|_, p| p.created_at.elapsed() < PLEX_PIN_TTL);
+    let Some(entry) = guard.get_mut(&pin_id) else {
+        return Err(AppError::NotFound(
+            "Plex PIN not found, expired, or already consumed".into(),
+        ));
+    };
+    let req_cid = client_id.map(str::trim).unwrap_or("");
+    if req_cid.is_empty() || !constant_time_eq(req_cid, &entry.client_id) {
+        return Err(AppError::Forbidden(
+            "Plex PIN client_id does not match".into(),
+        ));
+    }
+    if count_attempt {
+        if entry.attempts >= PLEX_PIN_MAX_ATTEMPTS {
+            guard.remove(&pin_id);
+            return Err(AppError::Forbidden(
+                "Plex PIN exceeded maximum verification attempts; please request a new PIN".into(),
+            ));
+        }
+        entry.attempts += 1;
+    }
+    let Some(ref token) = entry.auth_token else {
+        return Err(AppError::BadRequest(
+            "Plex PIN has not been authorized yet; complete sign-in at plex.tv first".into(),
+        ));
+    };
+    Ok((token.clone(), entry.client_id.clone()))
+}
+
 fn validate_endpoint_for_type(
+    state: &AppState,
     server_type: MediaServerType,
     raw_url: &str,
 ) -> Result<String, AppError> {
+    let mut blocked: Vec<&str> = vec!["smart-media-transcoder", "smart-media-player"];
+    if let Some(ref h) = state.transcoder_host {
+        blocked.push(h.as_str());
+    }
+    if let Some(ref h) = state.self_host {
+        blocked.push(h.as_str());
+    }
     if server_type == MediaServerType::Samba {
-        let _ = validate_smb_url(raw_url)?;
+        let parsed = validate_smb_url(raw_url)?;
+        let host_clean = parsed
+            .host
+            .trim_end_matches('.')
+            .trim_matches(|c| c == '[' || c == ']')
+            .to_ascii_lowercase();
+        if blocked.iter().any(|b| b.eq_ignore_ascii_case(&host_clean)) {
+            return Err(AppError::SecurityViolation(
+                "internal service hostnames cannot be configured as upstream media servers".into(),
+            ));
+        }
+        if !state.allow_loopback_upstream {
+            if host_clean == "localhost" || host_clean.ends_with(".localhost") {
+                return Err(AppError::SecurityViolation(
+                    "loopback SMB hostnames are blocked in production (set SMP_ALLOW_LOOPBACK_UPSTREAM=1 to allow)".into(),
+                ));
+            }
+            if let Ok(ip) = host_clean.parse::<std::net::IpAddr>() {
+                if is_loopback_ip(ip) {
+                    return Err(AppError::SecurityViolation(
+                        "loopback SMB IPs are blocked in production (set SMP_ALLOW_LOOPBACK_UPSTREAM=1 to allow)".into(),
+                    ));
+                }
+            }
+        }
         Ok(raw_url.trim().trim_end_matches('/').to_string())
     } else {
-        let u = validate_server_url(raw_url)?;
+        let u = validate_upstream_server_url(raw_url, state.allow_loopback_upstream, &blocked)?;
         Ok(u.as_str().trim_end_matches('/').to_string())
     }
 }
@@ -265,26 +503,40 @@ async fn list_servers(State(state): State<AppState>) -> Response {
 
 async fn test_server(
     State(state): State<AppState>,
+    connect_info: MaybeConnectInfo,
+    headers: HeaderMap,
     Json(payload): Json<CreateServerPayload>,
 ) -> Response {
-    if !state.auth_rate_limiter.allow().await {
-        return (
-            StatusCode::TOO_MANY_REQUESTS,
-            Json(ErrorResponse {
-                code: "RATE_LIMITED".into(),
-                message: "too many server test requests; please wait a moment".into(),
-            }),
-        )
-            .into_response();
+    let client_ip = extract_client_ip(&headers, connect_info.0, state.trust_proxy);
+    if let Err(retry_after) = state.auth_rate_limiter.check(client_ip).await {
+        return rate_limited_resp(
+            retry_after,
+            "too many server test requests; please wait a moment",
+        );
     }
 
-    let validated = match validate_endpoint_for_type(payload.server_type, &payload.base_url) {
+    let validated = match validate_endpoint_for_type(&state, payload.server_type, &payload.base_url)
+    {
         Ok(u) => u,
         Err(e) => return err_resp(e),
     };
 
-    let client_id = payload
-        .client_id
+    // 支持 Plex PIN 托管非破坏性 peek，保证前端"先测试连接、再保存"流程不中断（GFR-012）
+    let mut effective_token = payload.access_token;
+    let mut effective_client_id = payload.client_id;
+    if payload.server_type == MediaServerType::Plex {
+        if let Some(pin_id) = payload.plex_pin_id {
+            match peek_plex_pin_token(&state, pin_id, effective_client_id.as_deref(), true).await {
+                Ok((tok, cid)) => {
+                    effective_token = Some(tok);
+                    effective_client_id = Some(cid);
+                }
+                Err(e) => return err_resp(e),
+            }
+        }
+    }
+
+    let client_id = effective_client_id
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| format!("smp-{}", Uuid::new_v4()));
 
@@ -299,8 +551,7 @@ async fn test_server(
             .as_deref()
             .map(|s| !s.is_empty())
             .unwrap_or(false)
-        || payload
-            .access_token
+        || effective_token
             .as_deref()
             .map(|s| !s.is_empty())
             .unwrap_or(false);
@@ -315,7 +566,7 @@ async fn test_server(
             username: payload.username,
             password: payload.password,
             api_key: payload.api_key,
-            access_token: payload.access_token,
+            access_token: effective_token,
             domain: payload.domain,
         };
         match adapter.authenticate(&validated, &client_id, &creds).await {
@@ -343,26 +594,38 @@ async fn test_server(
 
 async fn create_server(
     State(state): State<AppState>,
+    connect_info: MaybeConnectInfo,
+    headers: HeaderMap,
     Json(payload): Json<CreateServerPayload>,
 ) -> Response {
-    if !state.auth_rate_limiter.allow().await {
-        return (
-            StatusCode::TOO_MANY_REQUESTS,
-            Json(ErrorResponse {
-                code: "RATE_LIMITED".into(),
-                message: "too many authentication attempts; please wait".into(),
-            }),
-        )
-            .into_response();
+    let client_ip = extract_client_ip(&headers, connect_info.0, state.trust_proxy);
+    if let Err(retry_after) = state.auth_rate_limiter.check(client_ip).await {
+        return rate_limited_resp(retry_after, "too many authentication attempts; please wait");
     }
 
-    let validated = match validate_endpoint_for_type(payload.server_type, &payload.base_url) {
+    let validated = match validate_endpoint_for_type(&state, payload.server_type, &payload.base_url)
+    {
         Ok(u) => u,
         Err(e) => return err_resp(e),
     };
 
-    let client_id = payload
-        .client_id
+    let mut effective_token = payload.access_token;
+    let mut effective_client_id = payload.client_id;
+    let mut consumed_pin_id: Option<u64> = None;
+    if payload.server_type == MediaServerType::Plex {
+        if let Some(pin_id) = payload.plex_pin_id {
+            match peek_plex_pin_token(&state, pin_id, effective_client_id.as_deref(), true).await {
+                Ok((tok, cid)) => {
+                    effective_token = Some(tok);
+                    effective_client_id = Some(cid);
+                    consumed_pin_id = Some(pin_id);
+                }
+                Err(e) => return err_resp(e),
+            }
+        }
+    }
+
+    let client_id = effective_client_id
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| format!("smp-{}", Uuid::new_v4()));
 
@@ -370,7 +633,7 @@ async fn create_server(
         username: payload.username,
         password: payload.password,
         api_key: payload.api_key,
-        access_token: payload.access_token,
+        access_token: effective_token,
         domain: payload.domain,
     };
 
@@ -405,6 +668,10 @@ async fn create_server(
 
     match state.storage.upsert_server(&conn).await {
         Ok(saved) => {
+            // 仅在 authenticate 与 upsert_server 全部成功后一次性消费移除 PIN（GFR-012）
+            if let Some(pin_id) = consumed_pin_id {
+                state.pending_plex_pins.write().await.remove(&pin_id);
+            }
             info!(
                 server_id = %saved.id,
                 server_type = saved.server_type.as_str(),
@@ -417,10 +684,51 @@ async fn create_server(
     }
 }
 
-async fn create_plex_pin(State(state): State<AppState>) -> Response {
+async fn create_plex_pin(
+    State(state): State<AppState>,
+    connect_info: MaybeConnectInfo,
+    headers: HeaderMap,
+) -> Response {
+    let client_ip = extract_client_ip(&headers, connect_info.0, state.trust_proxy);
+    if let Err(retry_after) = state.auth_rate_limiter.check(client_ip).await {
+        return rate_limited_resp(retry_after, "too many Plex PIN requests; please wait");
+    }
+
     let client_id = format!("smp-{}", Uuid::new_v4());
     match state.plex.create_pin(&client_id).await {
-        Ok(pin) => Json(pin).into_response(),
+        Ok(pin) => {
+            let mut guard = state.pending_plex_pins.write().await;
+            guard.retain(|_, p| p.created_at.elapsed() < PLEX_PIN_TTL);
+            if guard.len() >= PLEX_PIN_MAX_ENTRIES {
+                if let Some(oldest_id) = guard
+                    .iter()
+                    .min_by_key(|(_, p)| p.created_at)
+                    .map(|(k, _)| *k)
+                {
+                    guard.remove(&oldest_id);
+                }
+            }
+            guard.insert(
+                pin.id,
+                PendingPlexPin {
+                    pin_id: pin.id,
+                    code: pin.code.clone(),
+                    auth_url: pin.auth_url.clone(),
+                    client_id: pin.client_id.clone(),
+                    auth_token: None,
+                    created_at: Instant::now(),
+                    attempts: 0,
+                },
+            );
+            Json(PlexPinPublicResponse {
+                id: pin.id,
+                code: pin.code,
+                auth_url: pin.auth_url,
+                client_id: pin.client_id,
+                authorized: false,
+            })
+            .into_response()
+        }
         Err(e) => err_resp(e),
     }
 }
@@ -435,13 +743,69 @@ async fn check_plex_pin(
     Path(pin_id): Path<u64>,
     Query(q): Query<CheckPinQuery>,
 ) -> Response {
-    match state.plex.check_pin(pin_id, &q.client_id).await {
-        Ok(pin) => Json(pin).into_response(),
+    let cached = {
+        let mut guard = state.pending_plex_pins.write().await;
+        guard.retain(|_, p| p.created_at.elapsed() < PLEX_PIN_TTL);
+        guard.get(&pin_id).cloned()
+    };
+    let Some(entry) = cached else {
+        return err_resp(AppError::NotFound("Plex PIN not found or expired".into()));
+    };
+    if !constant_time_eq(q.client_id.trim(), &entry.client_id) {
+        return err_resp(AppError::Forbidden(
+            "Plex PIN client_id does not match".into(),
+        ));
+    }
+    if entry.auth_token.is_some() {
+        return Json(PlexPinPublicResponse {
+            id: entry.pin_id,
+            code: entry.code,
+            auth_url: entry.auth_url,
+            client_id: entry.client_id,
+            authorized: true,
+        })
+        .into_response();
+    }
+
+    match state.plex.check_pin(pin_id, &entry.client_id).await {
+        Ok(pin) => {
+            let authorized = pin
+                .auth_token
+                .as_deref()
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false);
+            if authorized {
+                let mut guard = state.pending_plex_pins.write().await;
+                if let Some(rec) = guard.get_mut(&pin_id) {
+                    rec.auth_token = pin.auth_token;
+                }
+            }
+            Json(PlexPinPublicResponse {
+                id: pin.id,
+                code: pin.code,
+                auth_url: pin.auth_url,
+                client_id: pin.client_id,
+                authorized,
+            })
+            .into_response()
+        }
         Err(e) => err_resp(e),
     }
 }
 
-async fn delete_server(State(state): State<AppState>, Path(server_id): Path<Uuid>) -> Response {
+async fn delete_server(
+    State(state): State<AppState>,
+    connect_info: MaybeConnectInfo,
+    headers: HeaderMap,
+    Path(server_id): Path<Uuid>,
+) -> Response {
+    let client_ip = extract_client_ip(&headers, connect_info.0, state.trust_proxy);
+    if let Err(retry_after) = state.auth_rate_limiter.check(client_ip).await {
+        return rate_limited_resp(
+            retry_after,
+            "too many server management requests; please wait",
+        );
+    }
     match state.storage.delete_server(server_id).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => err_resp(e),
@@ -602,7 +966,7 @@ async fn list_media(State(state): State<AppState>, Query(q): Query<MediaListQuer
         parent_id: q.parent_id,
         search: q.search,
         start_index: q.start_index,
-        limit: q.limit,
+        limit: q.limit.clamp(1, 200),
         resume_only: q.resume,
         latest_only: q.latest,
         folder_mode: q.folder_mode,
@@ -708,9 +1072,15 @@ async fn get_media_detail(
 
 async fn update_media_detail(
     State(state): State<AppState>,
+    connect_info: MaybeConnectInfo,
+    headers: HeaderMap,
     Path((server_id, external_id)): Path<(Uuid, String)>,
     Json(payload): Json<UpdateMediaItemMetadata>,
 ) -> Response {
+    let client_ip = extract_client_ip(&headers, connect_info.0, state.trust_proxy);
+    if let Err(retry_after) = state.file_write_rate_limiter.check(client_ip).await {
+        return rate_limited_resp(retry_after, "too many write operations; please wait");
+    }
     let conn = match state.storage.get_server_connection(server_id).await {
         Ok(c) => c,
         Err(e) => return err_resp(e),
@@ -743,8 +1113,14 @@ async fn update_media_detail(
 
 async fn delete_media_item(
     State(state): State<AppState>,
+    connect_info: MaybeConnectInfo,
+    headers: HeaderMap,
     Path((server_id, external_id)): Path<(Uuid, String)>,
 ) -> Response {
+    let client_ip = extract_client_ip(&headers, connect_info.0, state.trust_proxy);
+    if let Err(retry_after) = state.file_write_rate_limiter.check(client_ip).await {
+        return rate_limited_resp(retry_after, "too many delete operations; please wait");
+    }
     let conn = match state.storage.get_server_connection(server_id).await {
         Ok(c) => c,
         Err(e) => return err_resp(e),
@@ -827,21 +1203,48 @@ async fn files_list_dir(State(state): State<AppState>, Query(q): Query<FileListQ
     }
 }
 
-async fn files_mkdir(State(state): State<AppState>, Json(req): Json<MkdirRequest>) -> Response {
+async fn files_mkdir(
+    State(state): State<AppState>,
+    connect_info: MaybeConnectInfo,
+    headers: HeaderMap,
+    Json(req): Json<MkdirRequest>,
+) -> Response {
+    let client_ip = extract_client_ip(&headers, connect_info.0, state.trust_proxy);
+    if let Err(retry_after) = state.file_write_rate_limiter.check(client_ip).await {
+        return rate_limited_resp(retry_after, "too many file write operations; please wait");
+    }
     match state.file_manager.mkdir(&req).await {
         Ok(entry) => (StatusCode::CREATED, Json(entry)).into_response(),
         Err(e) => err_resp(e),
     }
 }
 
-async fn files_rename(State(state): State<AppState>, Json(req): Json<RenameRequest>) -> Response {
+async fn files_rename(
+    State(state): State<AppState>,
+    connect_info: MaybeConnectInfo,
+    headers: HeaderMap,
+    Json(req): Json<RenameRequest>,
+) -> Response {
+    let client_ip = extract_client_ip(&headers, connect_info.0, state.trust_proxy);
+    if let Err(retry_after) = state.file_write_rate_limiter.check(client_ip).await {
+        return rate_limited_resp(retry_after, "too many file write operations; please wait");
+    }
     match state.file_manager.rename(&req).await {
         Ok(entry) => Json(entry).into_response(),
         Err(e) => err_resp(e),
     }
 }
 
-async fn files_move(State(state): State<AppState>, Json(req): Json<MoveRequest>) -> Response {
+async fn files_move(
+    State(state): State<AppState>,
+    connect_info: MaybeConnectInfo,
+    headers: HeaderMap,
+    Json(req): Json<MoveRequest>,
+) -> Response {
+    let client_ip = extract_client_ip(&headers, connect_info.0, state.trust_proxy);
+    if let Err(retry_after) = state.file_write_rate_limiter.check(client_ip).await {
+        return rate_limited_resp(retry_after, "too many file write operations; please wait");
+    }
     match state.file_manager.move_entry(&req).await {
         Ok(entry) => Json(entry).into_response(),
         Err(e) => err_resp(e),
@@ -850,8 +1253,14 @@ async fn files_move(State(state): State<AppState>, Json(req): Json<MoveRequest>)
 
 async fn files_delete_entry(
     State(state): State<AppState>,
+    connect_info: MaybeConnectInfo,
+    headers: HeaderMap,
     Json(req): Json<DeleteEntryRequest>,
 ) -> Response {
+    let client_ip = extract_client_ip(&headers, connect_info.0, state.trust_proxy);
+    if let Err(retry_after) = state.file_write_rate_limiter.check(client_ip).await {
+        return rate_limited_resp(retry_after, "too many file delete operations; please wait");
+    }
     match state.file_manager.delete_entry(&req).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => err_resp(e),
@@ -883,33 +1292,29 @@ async fn files_stream_entry(
     let ct = content_type_for_path(&abs_path);
 
     if let Some(range_hdr) = req_headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
-        if let Some(spec) = range_hdr.strip_prefix("bytes=") {
-            let first = spec.split(',').next().unwrap_or("");
-            if let Some((start_s, end_s)) = first.split_once('-') {
-                let start: u64 = start_s.parse().unwrap_or(0);
-                let end: u64 = end_s
-                    .parse::<u64>()
-                    .unwrap_or_else(|_| total_size.saturating_sub(1))
-                    .min(total_size.saturating_sub(1));
-                if start <= end && start < total_size {
-                    let len = end - start + 1;
-                    if file.seek(std::io::SeekFrom::Start(start)).await.is_ok() {
-                        let limited = file.take(len);
-                        let stream = ReaderStream::new(limited);
-                        return Response::builder()
-                            .status(StatusCode::PARTIAL_CONTENT)
-                            .header(header::CONTENT_TYPE, ct)
-                            .header(header::ACCEPT_RANGES, "bytes")
-                            .header(
-                                header::CONTENT_RANGE,
-                                format!("bytes {start}-{end}/{total_size}"),
-                            )
-                            .header(header::CONTENT_LENGTH, len.to_string())
-                            .body(Body::from_stream(stream))
-                            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
-                    }
-                }
-            }
+        let Some((start, end)) = parse_byte_range(range_hdr, total_size) else {
+            return Response::builder()
+                .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                .header(header::CONTENT_RANGE, format!("bytes */{total_size}"))
+                .body(Body::empty())
+                .unwrap_or_else(|_| StatusCode::RANGE_NOT_SATISFIABLE.into_response());
+        };
+        let len = end - start + 1;
+        if file.seek(std::io::SeekFrom::Start(start)).await.is_ok() {
+            let limited = file.take(len);
+            let stream = ReaderStream::new(limited);
+            return Response::builder()
+                .status(StatusCode::PARTIAL_CONTENT)
+                .header(header::CONTENT_TYPE, ct)
+                .header(header::ACCEPT_RANGES, "bytes")
+                .header(
+                    header::CONTENT_RANGE,
+                    format!("bytes {start}-{end}/{total_size}"),
+                )
+                .header(header::CONTENT_LENGTH, len.to_string())
+                .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+                .body(Body::from_stream(stream))
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
         }
     }
 
@@ -951,30 +1356,69 @@ async fn proxy_media_image(
 
     let resp = match req.send().await {
         Ok(r) => r,
-        Err(e) => return err_resp(AppError::Upstream(format!("image proxy failed: {e}"))),
+        Err(e) => {
+            warn!(error = %redact_text_secrets(&e.to_string()), "Upstream media image proxy failed");
+            return err_resp(AppError::Upstream(
+                "failed to fetch media image from upstream server".into(),
+            ));
+        }
     };
 
     if !resp.status().is_success() {
         return StatusCode::NOT_FOUND.into_response();
     }
 
-    let ct = resp
+    let raw_ct = resp
         .headers()
         .get(reqwest::header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
-        .unwrap_or("image/jpeg")
-        .to_string();
-
-    let bytes = match resp.bytes().await {
-        Ok(b) => b,
-        Err(_) => return StatusCode::BAD_GATEWAY.into_response(),
+        .unwrap_or("image/jpeg");
+    let media_type = raw_ct
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    // 严格图片 Content-Type 白名单（明确拒绝 image/svg+xml、text/html 等可触发同源 XSS 的类型，GFR-010）
+    let safe_ct = match media_type.as_str() {
+        "image/jpeg" | "image/jpg" => "image/jpeg",
+        "image/png" => "image/png",
+        "image/webp" => "image/webp",
+        "image/gif" => "image/gif",
+        "image/avif" => "image/avif",
+        _ => {
+            return err_resp(AppError::SecurityViolation(format!(
+                "upstream image proxy returned disallowed content-type '{media_type}'"
+            )));
+        }
     };
+
+    const MAX_IMAGE_PROXY_BYTES: usize = 10 * 1024 * 1024; // 10 MB 上限防 OOM
+    if let Some(cl) = resp.content_length() {
+        if cl as usize > MAX_IMAGE_PROXY_BYTES {
+            return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+        }
+    }
+
+    let mut buf = Vec::new();
+    let mut resp = resp;
+    while let Ok(Some(chunk)) = resp.chunk().await {
+        if buf.len().saturating_add(chunk.len()) > MAX_IMAGE_PROXY_BYTES {
+            return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+        }
+        buf.extend_from_slice(&chunk);
+    }
 
     Response::builder()
         .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, ct)
+        .header(header::CONTENT_TYPE, safe_ct)
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .header(
+            header::CONTENT_SECURITY_POLICY,
+            "default-src 'none'; sandbox",
+        )
         .header(header::CACHE_CONTROL, "public, max-age=86400")
-        .body(Body::from(bytes))
+        .body(Body::from(buf))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
@@ -1046,21 +1490,50 @@ async fn create_playback_session(
     let session_id = Uuid::new_v4();
     let bridge_token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
     let mut transcode_job_id = None;
+    let mut session_decode_mode = None;
+    let mut session_fallback_used = false;
 
-    // 清理超时闲置会话（>4h）并限制最大会话数，防止浏览器异常关闭导致内存无限增长
-    {
+    // 清理超时闲置会话（>4h）并限制最大会话数，同时异步取消被淘汰会话的转码任务并删除 burn-*.vtt（GFR-009）
+    let evicted_sessions: Vec<(Uuid, Option<Uuid>)> = {
         let mut guard = state.sessions.write().await;
         let max_idle = Duration::from_secs(4 * 3600);
-        guard.retain(|_, v| v.last_accessed.elapsed() < max_idle);
-        if guard.len() >= 256 {
+        let mut evicted = Vec::new();
+        let expired_ids: Vec<Uuid> = guard
+            .iter()
+            .filter(|(_, v)| v.last_accessed.elapsed() >= max_idle)
+            .map(|(k, _)| *k)
+            .collect();
+        for sid in expired_ids {
+            if let Some(rec) = guard.remove(&sid) {
+                evicted.push((sid, rec.session.transcode_job_id));
+            }
+        }
+        while guard.len() >= 256 {
             if let Some(oldest_key) = guard
                 .iter()
                 .min_by_key(|(_, v)| v.last_accessed)
                 .map(|(k, _)| *k)
             {
-                guard.remove(&oldest_key);
+                if let Some(rec) = guard.remove(&oldest_key) {
+                    evicted.push((oldest_key, rec.session.transcode_job_id));
+                }
+            } else {
+                break;
             }
         }
+        evicted
+    };
+    if !evicted_sessions.is_empty() {
+        let tc = state.transcoder.clone();
+        let sub_dir = state.transcode_dir.join("subtitles");
+        tokio::spawn(async move {
+            for (sid, job_opt) in evicted_sessions {
+                if let Some(jid) = job_opt {
+                    let _ = tc.cancel_job(jid, Some(sid)).await;
+                }
+                let _ = tokio::fs::remove_file(sub_dir.join(format!("burn-{sid}.vtt"))).await;
+            }
+        });
     }
 
     let subtitles: Vec<SubtitleTrackInfo> = source
@@ -1112,6 +1585,8 @@ async fn create_playback_session(
                 stream_type: StreamDeliveryType::Hls,
                 playback_url: format!("/api/v1/playback/sessions/{session_id}/hls/index.m3u8"),
                 transcode_job_id: None,
+                decode_mode: None,
+                fallback_used: false,
                 subtitles: subtitles.clone(),
                 audio_tracks: source.audio_streams.clone(),
                 duration_secs: source.duration_secs.or(item.runtime_secs),
@@ -1225,9 +1700,42 @@ async fn create_playback_session(
                 },
             };
 
+            // 客户端中途断连时兜底清理临时会话与 burn-*.vtt，防止并发槽与临时文件泄漏（CQR-018）
+            struct ProvisionalSessionGuard {
+                state: AppState,
+                session_id: Uuid,
+                armed: bool,
+            }
+            impl Drop for ProvisionalSessionGuard {
+                fn drop(&mut self) {
+                    if !self.armed {
+                        return;
+                    }
+                    let st = self.state.clone();
+                    let sid = self.session_id;
+                    tokio::spawn(async move {
+                        st.sessions.write().await.remove(&sid);
+                        let _ = tokio::fs::remove_file(
+                            st.transcode_dir
+                                .join("subtitles")
+                                .join(format!("burn-{sid}.vtt")),
+                        )
+                        .await;
+                    });
+                }
+            }
+            let mut provisional_guard = ProvisionalSessionGuard {
+                state: state.clone(),
+                session_id,
+                armed: true,
+            };
+
             match state.transcoder.start_job(&job_req).await {
                 Ok(job) => {
+                    provisional_guard.armed = false;
                     decision.acceleration = job.active_acceleration;
+                    session_decode_mode = Some(job.decode_mode);
+                    session_fallback_used = job.fallback_used;
                     let _ = state.storage.upsert_transcode_job(&job).await;
                     transcode_job_id = Some(job.job_id);
                     (
@@ -1236,6 +1744,14 @@ async fn create_playback_session(
                     )
                 }
                 Err(e) => {
+                    provisional_guard.armed = false;
+                    warn!(
+                        session_id = %session_id,
+                        server_type = conn.server.server_type.as_str(),
+                        item_id = %item.external_id,
+                        error = %redact_text_secrets(&e.to_string()),
+                        "Failed to start transcode job for playback session"
+                    );
                     state.sessions.write().await.remove(&session_id);
                     let _ = tokio::fs::remove_file(
                         state
@@ -1260,6 +1776,8 @@ async fn create_playback_session(
         stream_type,
         playback_url,
         transcode_job_id,
+        decode_mode: session_decode_mode,
+        fallback_used: session_fallback_used,
         subtitles,
         audio_tracks: source.audio_streams.clone(),
         duration_secs: source.duration_secs.or(item.runtime_secs),
@@ -1271,9 +1789,14 @@ async fn create_playback_session(
         session_id = %session.session_id,
         server_type = session.server_type.as_str(),
         item_id = %session.external_item_id,
+        client_mse = payload.capabilities.supports_mse,
+        client_hdr = payload.capabilities.supports_hdr,
+        client_max_height = ?payload.capabilities.max_height,
         method = ?session.decision.method,
         reason = ?session.decision.reason,
         accel = ?session.decision.acceleration,
+        decode_mode = ?session.decode_mode,
+        fallback_used = session.fallback_used,
         transcode_job_id = ?session.transcode_job_id,
         "Created playback session"
     );
@@ -1334,21 +1857,26 @@ async fn get_playback_session(
     State(state): State<AppState>,
     Path(session_id): Path<Uuid>,
 ) -> Response {
-    let guard = state.sessions.read().await;
-    match guard.get(&session_id) {
-        Some(active) => {
-            let mut session = active.session.clone();
-            if let Some(job_id) = session.transcode_job_id {
-                if let Ok(job) = state.transcoder.get_job(job_id).await {
-                    session.decision.acceleration = job.active_acceleration;
-                }
+    // 窄作用域释放 sessions 读锁后再发起跨网络 get_job，避免慢转码器阻塞全局写锁（CQR-009）
+    let mut session = {
+        let guard = state.sessions.read().await;
+        match guard.get(&session_id) {
+            Some(active) => active.session.clone(),
+            None => {
+                return err_resp(AppError::NotFound(format!(
+                    "playback session {session_id} not found"
+                )));
             }
-            Json(session).into_response()
         }
-        None => err_resp(AppError::NotFound(format!(
-            "playback session {session_id} not found"
-        ))),
+    };
+    if let Some(job_id) = session.transcode_job_id {
+        if let Ok(job) = state.transcoder.get_job(job_id).await {
+            session.decision.acceleration = job.active_acceleration;
+            session.decode_mode = Some(job.decode_mode);
+            session.fallback_used = job.fallback_used;
+        }
     }
+    Json(session).into_response()
 }
 
 #[derive(Deserialize)]
@@ -1497,18 +2025,6 @@ impl tokio::io::AsyncRead for SmbChildReader {
     ) -> std::task::Poll<std::io::Result<()>> {
         std::pin::Pin::new(&mut self.stdout).poll_read(cx, buf)
     }
-}
-
-fn constant_time_eq(a: &str, b: &str) -> bool {
-    let ab = a.as_bytes();
-    let bb = b.as_bytes();
-    if ab.len() != bb.len() {
-        return false;
-    }
-    ab.iter()
-        .zip(bb.iter())
-        .fold(0u8, |acc, (x, y)| acc | (x ^ y))
-        == 0
 }
 
 fn parse_byte_range(header_val: &str, total_size: u64) -> Option<(u64, u64)> {
@@ -1711,17 +2227,31 @@ async fn proxy_http_upstream_stream(
     let upstream = match req.send().await {
         Ok(r) => r,
         Err(e) => {
-            return err_resp(AppError::Upstream(format!(
-                "direct stream proxy error: {e}"
-            )))
+            warn!(error = %redact_text_secrets(&e.to_string()), "Direct stream proxy request failed");
+            return err_resp(AppError::Upstream(
+                "direct stream proxy request to upstream server failed".into(),
+            ));
         }
     };
 
     let status = StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::OK);
     let mut builder = Response::builder().status(status);
 
+    // 防止上游返回 text/html 或 image/svg+xml 在同源流路径触发 XSS（CQR-013）
+    if let Some(ct_val) = upstream.headers().get(header::CONTENT_TYPE) {
+        let ct_lower = ct_val.to_str().unwrap_or("").to_ascii_lowercase();
+        let safe_ct = if ct_lower.starts_with("text/html")
+            || ct_lower.starts_with("application/xhtml")
+            || ct_lower.starts_with("image/svg")
+        {
+            HeaderValue::from_static("application/octet-stream")
+        } else {
+            ct_val.clone()
+        };
+        builder = builder.header(header::CONTENT_TYPE, safe_ct);
+    }
+
     for hdr in [
-        header::CONTENT_TYPE,
         header::CONTENT_LENGTH,
         header::CONTENT_RANGE,
         header::ACCEPT_RANGES,
@@ -1735,6 +2265,12 @@ async fn proxy_http_upstream_stream(
     if upstream.headers().get(header::ACCEPT_RANGES).is_none() {
         builder = builder.header(header::ACCEPT_RANGES, "bytes");
     }
+    builder = builder
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .header(
+            header::CONTENT_SECURITY_POLICY,
+            "default-src 'none'; media-src 'self'; sandbox",
+        );
 
     let stream = upstream.bytes_stream();
     builder
@@ -1767,6 +2303,9 @@ async fn proxy_hls_file(
     State(state): State<AppState>,
     Path((session_id, filename)): Path<(Uuid, String)>,
 ) -> Response {
+    if !is_safe_single_filename(&filename) {
+        return err_resp(AppError::BadRequest("invalid HLS segment filename".into()));
+    }
     let job_id = {
         let guard = state.sessions.read().await;
         guard
@@ -1866,15 +2405,10 @@ async fn serve_session_subtitle(
                                 )
                                     .into_response();
                             }
-                            // If upstream returned SRT/ASS (e.g., Plex/WebDAV external SRT), convert via transcoder or local SRT converter
-                            if let Ok(vtt) = state
-                                .transcoder
-                                .extract_subtitle_vtt(&ExtractSubtitleRequest {
-                                    source_url: sub_res.url.clone(),
-                                    source_headers: sub_res.headers.clone(),
-                                    stream_index: None,
-                                })
-                                .await
+                            // 将已拉取的外挂 SRT/ASS 正文写入共享缓存临时文件后交由转码器本地转换，
+                            // 严禁把原始上游 sub_res.url 或上游认证头传入 FFmpeg argv（GFR-002 / ADR-0006 §1）。
+                            if let Ok(vtt) =
+                                convert_external_subtitle_locally(&state, stripped).await
                             {
                                 if vtt.contains("-->") {
                                     return (
@@ -1921,6 +2455,7 @@ async fn serve_session_subtitle(
             source_url: extract_url,
             source_headers: extract_headers,
             stream_index: embedded_sub_ordinal,
+            local_subtitle_file: None,
         })
         .await
     {
@@ -2015,6 +2550,12 @@ async fn prepare_text_subtitle_for_burn_in(
                         let stripped = text.trim_start_matches('\u{feff}');
                         if stripped.trim_start().starts_with("WEBVTT") {
                             vtt_content = Some(stripped.to_string());
+                        } else if let Ok(vtt) =
+                            convert_external_subtitle_locally(state, stripped).await
+                        {
+                            if vtt.contains("-->") {
+                                vtt_content = Some(vtt);
+                            }
                         } else if stripped.contains("-->") {
                             vtt_content = Some(srt_to_webvtt(stripped));
                         }
@@ -2038,6 +2579,7 @@ async fn prepare_text_subtitle_for_burn_in(
                     source_url: bridge_url.to_string(),
                     source_headers: bridge_headers.to_vec(),
                     stream_index: embedded_sub_ordinal,
+                    local_subtitle_file: None,
                 })
                 .await?;
             if extracted.contains("-->") {
@@ -2061,6 +2603,40 @@ async fn prepare_text_subtitle_for_burn_in(
         .await
         .map_err(|e| AppError::Transcoder(format!("failed writing burn-in subtitle: {e}")))?;
     Ok(fname)
+}
+
+/// 将主服务已拉取的外挂 SRT/ASS/SSA 字幕正文写入共享 `subtitles/` 临时文件并通知转码器本地转 VTT，
+/// 转换结束后立刻清理临时源文件，彻底杜绝上游 URL/凭据进入转码器 FFmpeg argv。
+async fn convert_external_subtitle_locally(
+    state: &AppState,
+    raw_text: &str,
+) -> Result<String, AppError> {
+    let sub_dir = state.transcode_dir.join("subtitles");
+    tokio::fs::create_dir_all(&sub_dir)
+        .await
+        .map_err(|e| AppError::Transcoder(format!("failed creating subtitle dir: {e}")))?;
+    let ext = if raw_text.contains("[Script Info]") || raw_text.contains("[Events]") {
+        "ass"
+    } else {
+        "srt"
+    };
+    let tmp_name = format!("src-{}.{ext}", Uuid::new_v4());
+    let tmp_path = sub_dir.join(&tmp_name);
+    tokio::fs::write(&tmp_path, raw_text.as_bytes())
+        .await
+        .map_err(|e| AppError::Transcoder(format!("failed writing temp subtitle file: {e}")))?;
+
+    let res = state
+        .transcoder
+        .extract_subtitle_vtt(&ExtractSubtitleRequest {
+            source_url: String::new(),
+            source_headers: Vec::new(),
+            stream_index: None,
+            local_subtitle_file: Some(tmp_name),
+        })
+        .await;
+    let _ = tokio::fs::remove_file(&tmp_path).await;
+    res
 }
 
 #[derive(Deserialize)]
@@ -2095,7 +2671,15 @@ async fn get_hardware(State(state): State<AppState>) -> Response {
     }
 }
 
-async fn refresh_hardware(State(state): State<AppState>) -> Response {
+async fn refresh_hardware(
+    State(state): State<AppState>,
+    connect_info: MaybeConnectInfo,
+    headers: HeaderMap,
+) -> Response {
+    let client_ip = extract_client_ip(&headers, connect_info.0, state.trust_proxy);
+    if let Err(retry_after) = state.studio_render_rate_limiter.check(client_ip).await {
+        return rate_limited_resp(retry_after, "hardware refresh rate limited; please wait");
+    }
     match state.transcoder.refresh_hardware().await {
         Ok(report) => {
             let mut guard = state.hardware_cache.write().await;
@@ -2129,8 +2713,14 @@ async fn fframes_status(State(state): State<AppState>) -> Response {
 
 async fn fframes_render(
     State(state): State<AppState>,
+    connect_info: MaybeConnectInfo,
+    headers: HeaderMap,
     Json(req): Json<FframesRenderRequest>,
 ) -> Response {
+    let client_ip = extract_client_ip(&headers, connect_info.0, state.trust_proxy);
+    if let Err(retry_after) = state.studio_render_rate_limiter.check(client_ip).await {
+        return rate_limited_resp(retry_after, "too many studio render requests; please wait");
+    }
     match state.fframes.render_clip(req).await {
         Ok(clip) => (StatusCode::CREATED, Json(clip)).into_response(),
         Err(e) => err_resp(e),
@@ -2139,11 +2729,40 @@ async fn fframes_render(
 
 async fn fframes_delete_clip(
     State(state): State<AppState>,
+    connect_info: MaybeConnectInfo,
+    headers: HeaderMap,
     Path(filename): Path<String>,
 ) -> Response {
+    let client_ip = extract_client_ip(&headers, connect_info.0, state.trust_proxy);
+    if let Err(retry_after) = state.file_write_rate_limiter.check(client_ip).await {
+        return rate_limited_resp(retry_after, "too many clip delete requests; please wait");
+    }
     match state.fframes.delete_clip(&filename).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => err_resp(e),
+    }
+}
+
+/// RAII 临时文件清理守卫：即使客户端上传中途断开导致 Future 被 Drop，也保证立刻清理 `_uploads/` 临时文件（GFR-009）。
+struct TempFileDropGuard {
+    paths: Vec<PathBuf>,
+}
+
+impl TempFileDropGuard {
+    fn new() -> Self {
+        Self { paths: Vec::new() }
+    }
+
+    fn track(&mut self, path: PathBuf) {
+        self.paths.push(path);
+    }
+}
+
+impl Drop for TempFileDropGuard {
+    fn drop(&mut self) {
+        for p in &self.paths {
+            let _ = std::fs::remove_file(p);
+        }
     }
 }
 
@@ -2153,9 +2772,16 @@ const MAX_STUDIO_UPLOAD_BYTES: u64 = 200 * 1024 * 1024;
 /// 落盘至隔离临时目录后交由内部转码容器渲染为快启 MP4 与封面图，返回可直接播放与下载的成片信息。
 async fn fframes_render_upload(
     State(state): State<AppState>,
+    connect_info: MaybeConnectInfo,
+    headers: HeaderMap,
     mut multipart: Multipart,
 ) -> Response {
     use tokio::io::AsyncWriteExt;
+
+    let client_ip = extract_client_ip(&headers, connect_info.0, state.trust_proxy);
+    if let Err(retry_after) = state.studio_render_rate_limiter.check(client_ip).await {
+        return rate_limited_resp(retry_after, "too many studio render uploads; please wait");
+    }
 
     let uploads_dir = state.fframes.clips_dir().join("_uploads");
     if let Err(e) = tokio::fs::create_dir_all(&uploads_dir).await {
@@ -2165,8 +2791,8 @@ async fn fframes_render_upload(
     }
 
     let upload_id = Uuid::new_v4();
+    let mut temp_guard = TempFileDropGuard::new();
     let mut uploaded_rel: Option<String> = None;
-    let mut uploaded_abs: Option<PathBuf> = None;
     let mut orig_filename: Option<String> = None;
     let mut title = String::new();
     let mut subtitle = String::new();
@@ -2189,9 +2815,6 @@ async fn fframes_render_upload(
                     ext.as_str(),
                     "mp4" | "mov" | "mkv" | "webm" | "m4v" | "flv" | "ts" | "avi"
                 ) {
-                    if let Some(p) = uploaded_abs.take() {
-                        let _ = tokio::fs::remove_file(p).await;
-                    }
                     return err_resp(AppError::BadRequest(format!(
                         "unsupported video extension '.{ext}'; allowed: mp4, mov, mkv, webm, m4v, flv, ts, avi"
                     )));
@@ -2199,6 +2822,7 @@ async fn fframes_render_upload(
                 orig_filename = Some(fname);
                 let tmp_name = format!("src-{upload_id}.{ext}");
                 let tmp_abs = uploads_dir.join(&tmp_name);
+                temp_guard.track(tmp_abs.clone());
                 let mut file = match tokio::fs::File::create(&tmp_abs).await {
                     Ok(f) => f,
                     Err(e) => {
@@ -2213,15 +2837,11 @@ async fn fframes_render_upload(
                         Ok(Some(chunk)) => {
                             written += chunk.len() as u64;
                             if written > MAX_STUDIO_UPLOAD_BYTES {
-                                drop(file);
-                                let _ = tokio::fs::remove_file(&tmp_abs).await;
                                 return err_resp(AppError::BadRequest(
                                     "uploaded video exceeds 200 MB limit".into(),
                                 ));
                             }
                             if let Err(e) = file.write_all(&chunk).await {
-                                drop(file);
-                                let _ = tokio::fs::remove_file(&tmp_abs).await;
                                 return err_resp(AppError::Internal(format!(
                                     "failed saving uploaded video: {e}"
                                 )));
@@ -2229,8 +2849,6 @@ async fn fframes_render_upload(
                         }
                         Ok(None) => break,
                         Err(e) => {
-                            drop(file);
-                            let _ = tokio::fs::remove_file(&tmp_abs).await;
                             return err_resp(AppError::BadRequest(format!(
                                 "failed reading uploaded file stream: {e}"
                             )));
@@ -2239,11 +2857,9 @@ async fn fframes_render_upload(
                 }
                 let _ = file.flush().await;
                 if written == 0 {
-                    let _ = tokio::fs::remove_file(&tmp_abs).await;
                     return err_resp(AppError::BadRequest("uploaded file is empty".into()));
                 }
                 uploaded_rel = Some(format!("_uploads/{tmp_name}"));
-                uploaded_abs = Some(tmp_abs);
             }
             "title" => {
                 if let Ok(v) = field.text().await {
@@ -2311,10 +2927,10 @@ async fn fframes_render_upload(
 
     // 若用户勾选了前置影院片头，先使用 fframes 生成临时 6 秒片头
     let mut intro_rel_path: Option<String> = None;
-    let mut intro_abs: Option<PathBuf> = None;
     if prepend_intro && state.fframes.is_available() {
         let intro_name = format!("intro-{upload_id}.mp4");
         let intro_path = uploads_dir.join(&intro_name);
+        temp_guard.track(intro_path.clone());
         let intro_sub = if subtitle.is_empty() {
             format!("{max_height}p  ·  H.264 / AAC  ·  SmartMediaPlayer")
         } else {
@@ -2325,13 +2941,9 @@ async fn fframes_render_upload(
             .render_temp_intro(&intro_path, &title, &intro_sub)
             .await
         {
-            if let Some(p) = uploaded_abs {
-                let _ = tokio::fs::remove_file(p).await;
-            }
             return err_resp(e);
         }
         intro_rel_path = Some(format!("_uploads/{intro_name}"));
-        intro_abs = Some(intro_path);
     }
 
     let ts = Utc::now().timestamp();
@@ -2353,13 +2965,8 @@ async fn fframes_render_upload(
         })
         .await;
 
-    // 无论渲染成功或失败，立刻清理上传与临时片头源文件
-    if let Some(p) = uploaded_abs {
-        let _ = tokio::fs::remove_file(p).await;
-    }
-    if let Some(p) = intro_abs {
-        let _ = tokio::fs::remove_file(p).await;
-    }
+    // 显式释放 RAII 守卫，立刻清理上传与临时片头源文件
+    drop(temp_guard);
 
     match render_res {
         Ok(res) => {
@@ -2429,35 +3036,29 @@ async fn fframes_serve_clip(
 
     if !is_download {
         if let Some(range_hdr) = req_headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
-            if let Some(spec) = range_hdr.strip_prefix("bytes=") {
-                let first = spec.split(',').next().unwrap_or("");
-                if let Some((start_s, end_s)) = first.split_once('-') {
-                    let start: u64 = start_s.parse().unwrap_or(0);
-                    let end: u64 = end_s
-                        .parse::<u64>()
-                        .unwrap_or_else(|_| total_size.saturating_sub(1))
-                        .min(total_size.saturating_sub(1));
-                    if start <= end && start < total_size {
-                        let len = end - start + 1;
-                        if file.seek(std::io::SeekFrom::Start(start)).await.is_ok() {
-                            let limited = file.take(len);
-                            let stream = ReaderStream::new(limited);
-                            return Response::builder()
-                                .status(StatusCode::PARTIAL_CONTENT)
-                                .header(header::CONTENT_TYPE, "video/mp4")
-                                .header(header::ACCEPT_RANGES, "bytes")
-                                .header(
-                                    header::CONTENT_RANGE,
-                                    format!("bytes {start}-{end}/{total_size}"),
-                                )
-                                .header(header::CONTENT_LENGTH, len.to_string())
-                                .body(Body::from_stream(stream))
-                                .unwrap_or_else(|_| {
-                                    StatusCode::INTERNAL_SERVER_ERROR.into_response()
-                                });
-                        }
-                    }
-                }
+            let Some((start, end)) = parse_byte_range(range_hdr, total_size) else {
+                return Response::builder()
+                    .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                    .header(header::CONTENT_RANGE, format!("bytes */{total_size}"))
+                    .body(Body::empty())
+                    .unwrap_or_else(|_| StatusCode::RANGE_NOT_SATISFIABLE.into_response());
+            };
+            let len = end - start + 1;
+            if file.seek(std::io::SeekFrom::Start(start)).await.is_ok() {
+                let limited = file.take(len);
+                let stream = ReaderStream::new(limited);
+                return Response::builder()
+                    .status(StatusCode::PARTIAL_CONTENT)
+                    .header(header::CONTENT_TYPE, "video/mp4")
+                    .header(header::ACCEPT_RANGES, "bytes")
+                    .header(
+                        header::CONTENT_RANGE,
+                        format!("bytes {start}-{end}/{total_size}"),
+                    )
+                    .header(header::CONTENT_LENGTH, len.to_string())
+                    .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+                    .body(Body::from_stream(stream))
+                    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
             }
         }
     }
@@ -2721,5 +3322,382 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(missing_sid.status(), StatusCode::BAD_REQUEST);
+
+        // 4. 开启 SMP_ADMIN_TOKEN 时撤除 /files/stream、/media/.../image、/extensions/fframes/clips/* 免鉴权豁免（GFR-003）
+        for protected_path in [
+            "/api/v1/files/stream?root_id=media&path=secret.mp4".to_string(),
+            format!("/api/v1/media/{}/item-1/image", Uuid::new_v4()),
+            "/api/v1/extensions/fframes/clips/demo.mp4".to_string(),
+            "/api/v1/extensions/fframes/assets/demo.png".to_string(),
+        ] {
+            let unauth_resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("GET")
+                        .uri(&protected_path)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                unauth_resp.status(),
+                StatusCode::UNAUTHORIZED,
+                "expected 401 for {protected_path} when SMP_ADMIN_TOKEN is enabled"
+            );
+        }
+
+        // 5. /api/v1/auth/login 错误口令返回 401，正确口令签发 HttpOnly SameSite=Strict Cookie，凭 Cookie 访问返回 200
+        let bad_login = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/auth/login")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "token": "wrong-pass" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_login.status(), StatusCode::UNAUTHORIZED);
+
+        let ok_login = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/auth/login")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({ "token": "super-admin-pass" }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_login.status(), StatusCode::OK);
+        let set_cookie = ok_login
+            .headers()
+            .get(header::SET_COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .expect("login must set HttpOnly session cookie");
+        assert!(set_cookie.contains("HttpOnly"));
+        assert!(set_cookie.contains("SameSite=Strict"));
+        let cookie_pair = set_cookie.split(';').next().unwrap().to_string();
+
+        let authed_settings = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/v1/settings")
+                    .header(header::COOKIE, &cookie_pair)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(authed_settings.status(), StatusCode::OK);
+
+        let authed_status = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/v1/auth/status")
+                    .header(header::COOKIE, &cookie_pair)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(authed_status.status(), StatusCode::OK);
+        let status_body = authed_status
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes();
+        let status_json: serde_json::Value = serde_json::from_slice(&status_body).unwrap();
+        assert_eq!(status_json["auth_required"], true);
+        assert_eq!(status_json["authenticated"], true);
+    }
+
+    #[tokio::test]
+    async fn image_proxy_blocks_svg_xss_and_sets_nosniff_on_valid_png() {
+        use axum::routing::get as axum_get;
+
+        let mock_upstream = Router::new()
+            .route(
+                "/emby/Items/svg-xss/Images/Primary",
+                axum_get(|| async {
+                    (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, "image/svg+xml")],
+                        "<svg onload=alert(1)></svg>",
+                    )
+                }),
+            )
+            .route(
+                "/emby/Items/ok-png/Images/Primary",
+                axum_get(|| async {
+                    (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, "image/png")],
+                        vec![0x89, b'P', b'N', b'G'],
+                    )
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, mock_upstream).await.unwrap() });
+
+        let vault = SecretVault::from_raw_key(b"server-test-key-5");
+        let storage = Storage::connect_in_memory(vault).await.unwrap();
+        let server_id = Uuid::new_v4();
+        let now = Utc::now();
+        let conn = ServerConnection {
+            server: MediaServer {
+                id: server_id,
+                name: "Mock Emby".into(),
+                server_type: MediaServerType::Emby,
+                base_url: format!("http://{addr}"),
+                external_server_id: Some("emby-mock-1".into()),
+                server_version: Some("4.10".into()),
+                user_id: Some("u1".into()),
+                username: Some("alice".into()),
+                created_at: now,
+                updated_at: now,
+            },
+            access_token: "tok".into(),
+            client_id: "cid".into(),
+        };
+        storage.upsert_server(&conn).await.unwrap();
+
+        let transcoder =
+            TranscoderClient::new("http://127.0.0.1:1".into(), "test-token".into()).unwrap();
+        let fframes = FframesExtension::new(None, None, PathBuf::from("./cache/transcode/fframes"));
+        let state = AppState::new(storage, transcoder, fframes).unwrap();
+        let app = build_app_router(state, None);
+
+        // 1. image/svg+xml 必须被安全拒绝（防止同源 XSS）
+        let svg_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/v1/media/{server_id}/svg-xss/image"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(svg_resp.status(), StatusCode::BAD_REQUEST);
+
+        // 2. 合法 image/png 放行并强制附加 nosniff 与 CSP sandbox
+        let png_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/v1/media/{server_id}/ok-png/image"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(png_resp.status(), StatusCode::OK);
+        assert_eq!(
+            png_resp
+                .headers()
+                .get(header::X_CONTENT_TYPE_OPTIONS)
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+        assert_eq!(
+            png_resp
+                .headers()
+                .get(header::CONTENT_SECURITY_POLICY)
+                .and_then(|v| v.to_str().ok()),
+            Some("default-src 'none'; sandbox")
+        );
+    }
+
+    #[tokio::test]
+    async fn per_ip_rate_limiter_xff_rightmost_and_tcp_connect_info_work() {
+        use std::net::{IpAddr, Ipv4Addr};
+
+        // 1. extract_client_ip 防客户端伪造 X-Forwarded-For 首跳
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("1.2.3.4, 192.168.9.55"),
+        );
+        let peer: SocketAddr = "172.18.0.1:43210".parse().unwrap();
+        assert_eq!(
+            extract_client_ip(&hdrs, Some(peer), false),
+            IpAddr::V4(Ipv4Addr::new(172, 18, 0, 1))
+        );
+        assert_eq!(
+            extract_client_ip(&hdrs, Some(peer), true),
+            IpAddr::V4(Ipv4Addr::new(192, 168, 9, 55))
+        );
+
+        // 2. 真实 TcpListener + into_make_service_with_connect_info 验证 429 与 Retry-After
+        let vault = SecretVault::from_raw_key(b"server-test-key-rl");
+        let storage = Storage::connect_in_memory(vault).await.unwrap();
+        let transcoder =
+            TranscoderClient::new("http://127.0.0.1:1".into(), "test-token".into()).unwrap();
+        let fframes = FframesExtension::new(None, None, PathBuf::from("./cache/transcode/fframes"));
+        let mut state = AppState::new(storage, transcoder, fframes).unwrap();
+        state.auth_rate_limiter = crate::state::RateLimiter::new(1, Duration::from_secs(60));
+        state.admin_token = Some("adm-secret".into());
+        let app = build_app_router(state, None);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let url = format!("http://{addr}/api/v1/auth/login");
+        let r1 = client
+            .post(&url)
+            .json(&json!({ "token": "wrong" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        let r2 = client
+            .post(&url)
+            .json(&json!({ "token": "wrong" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
+        assert!(r2.headers().get(reqwest::header::RETRY_AFTER).is_some());
+    }
+
+    #[tokio::test]
+    async fn plex_pin_escrow_hides_token_enforces_client_id_and_peeks_on_test() {
+        let vault = SecretVault::from_raw_key(b"server-test-key-plex");
+        let storage = Storage::connect_in_memory(vault).await.unwrap();
+        let transcoder =
+            TranscoderClient::new("http://127.0.0.1:1".into(), "test-token".into()).unwrap();
+        let fframes = FframesExtension::new(None, None, PathBuf::from("./cache/transcode/fframes"));
+        let state = AppState::new(storage, transcoder, fframes).unwrap();
+
+        // 预置两条托管 PIN：101 未授权、102 已授权
+        {
+            let mut guard = state.pending_plex_pins.write().await;
+            guard.insert(
+                101,
+                PendingPlexPin {
+                    pin_id: 101,
+                    code: "ABCD".into(),
+                    auth_url: "https://app.plex.tv/auth".into(),
+                    client_id: "cid-101".into(),
+                    auth_token: None,
+                    created_at: Instant::now(),
+                    attempts: 0,
+                },
+            );
+            guard.insert(
+                102,
+                PendingPlexPin {
+                    pin_id: 102,
+                    code: "EFGH".into(),
+                    auth_url: "https://app.plex.tv/auth".into(),
+                    client_id: "cid-102".into(),
+                    auth_token: Some("plex-secret-never-sent-to-browser".into()),
+                    created_at: Instant::now(),
+                    attempts: 0,
+                },
+            );
+        }
+
+        let app = build_app_router(state.clone(), None);
+
+        // 1. 未知 PIN 返回 404
+        let r_404 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/servers/plex/pin/999?client_id=cid-x")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_404.status(), StatusCode::NOT_FOUND);
+
+        // 2. client_id 不匹配返回 403
+        let r_403 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/servers/plex/pin/102?client_id=wrong-cid")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_403.status(), StatusCode::FORBIDDEN);
+
+        // 3. 已授权 PIN 轮询返回 authorized=true 且响应体严禁包含 auth_token
+        let r_ok = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/servers/plex/pin/102?client_id=cid-102")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_ok.status(), StatusCode::OK);
+        let body = r_ok.into_body().collect().await.unwrap().to_bytes();
+        let body_str = String::from_utf8_lossy(&body);
+        assert!(!body_str.contains("plex-secret-never-sent-to-browser"));
+        assert!(!body_str.contains("auth_token"));
+        let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(parsed["authorized"], true);
+
+        // 4. 未授权 PIN 调用 POST /servers/test 返回 400
+        let r_unauth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/servers/test")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "server_type": "plex",
+                            "base_url": "http://192.168.9.10:32400",
+                            "plex_pin_id": 101,
+                            "client_id": "cid-101"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_unauth.status(), StatusCode::BAD_REQUEST);
+
+        // 5. peek 不会提前消费 PIN 102
+        let (tok, cid) = peek_plex_pin_token(&state, 102, Some("cid-102"), false)
+            .await
+            .unwrap();
+        assert_eq!(tok, "plex-secret-never-sent-to-browser");
+        assert_eq!(cid, "cid-102");
+        assert!(state.pending_plex_pins.read().await.contains_key(&102));
     }
 }

@@ -1757,6 +1757,7 @@ dependencies = [
  "reqwest",
  "serde",
  "smp-core",
+ "tokio",
  "url",
  "uuid",
 ]
@@ -1890,7 +1891,6 @@ dependencies = [
  "smp-plex",
  "smp-samba",
  "smp-storage",
- "smp-transcoder",
  "smp-webdav",
  "tokio",
  "tokio-util",

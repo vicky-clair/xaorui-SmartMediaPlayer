@@ -2,12 +2,42 @@
 //! 仅通过 Docker 内部网络通信，并自动附加 X-Internal-Token 共享密钥鉴权。
 
 use bytes::Bytes;
-use smp_core::{AppError, AppResult, HardwareReport, TranscodeJob};
-use smp_transcoder::manager::{
-    ExtractSubtitleRequest, RenderStudioClipRequest, RenderStudioClipResponse, StartJobRequest,
+use smp_core::{
+    AppError, AppResult, ExtractSubtitleRequest, HardwareReport, RenderStudioClipRequest,
+    RenderStudioClipResponse, StartJobRequest, TranscodeJob,
 };
 use std::time::Duration;
 use uuid::Uuid;
+
+/// 将内部转码服务返回的 HTTP 错误状态精确映射为可透传的 `AppError`（GFR-006 / ADR-0007 §3）：
+/// 忠实保留 `400`/`403`/`404`/`409`，仅将传输故障或 `5xx` 映射为 `AppError::Transcoder` (`502`)。
+fn map_transcoder_http_error(context: &str, status: reqwest::StatusCode, body: &str) -> AppError {
+    let parsed_msg = serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| {
+            v.get("message")
+                .and_then(|m| m.as_str())
+                .map(str::to_string)
+        })
+        .filter(|m| !m.trim().is_empty())
+        .or_else(|| {
+            let trimmed = body.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        })
+        .unwrap_or_else(|| format!("{context} returned HTTP {status}"));
+
+    match status.as_u16() {
+        400 => AppError::BadRequest(parsed_msg),
+        403 => AppError::Forbidden(parsed_msg),
+        404 => AppError::NotFound(parsed_msg),
+        409 => AppError::Conflict(parsed_msg),
+        _ => AppError::Transcoder(format!("{context} (HTTP {status}): {parsed_msg}")),
+    }
+}
 
 #[derive(Clone)]
 pub struct TranscoderClient {
@@ -21,6 +51,8 @@ impl TranscoderClient {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(60))
             .connect_timeout(Duration::from_secs(5))
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
             .build()
             .map_err(|e| {
                 AppError::Internal(format!("failed creating transcoder http client: {e}"))
@@ -93,9 +125,11 @@ impl TranscoderClient {
         if !resp.status().is_success() {
             let status = resp.status();
             let text = resp.text().await.unwrap_or_default();
-            return Err(AppError::Transcoder(format!(
-                "transcoder job start failed (HTTP {status}): {text}"
-            )));
+            return Err(map_transcoder_http_error(
+                "transcoder job start failed",
+                status,
+                &text,
+            ));
         }
         resp.json()
             .await
@@ -132,14 +166,14 @@ impl TranscoderClient {
             .send()
             .await
             .map_err(|e| AppError::Transcoder(format!("failed fetching job: {e}")))?;
-        if resp.status().as_u16() == 404 {
-            return Err(AppError::NotFound(format!("job {job_id} not found")));
-        }
         if !resp.status().is_success() {
-            return Err(AppError::Transcoder(format!(
-                "transcoder get job returned HTTP {}",
-                resp.status()
-            )));
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(map_transcoder_http_error(
+                "transcoder get job failed",
+                status,
+                &text,
+            ));
         }
         resp.json()
             .await
@@ -163,10 +197,13 @@ impl TranscoderClient {
             .await
             .map_err(|e| AppError::Transcoder(format!("failed cancelling job: {e}")))?;
         if !resp.status().is_success() {
-            return Err(AppError::Transcoder(format!(
-                "transcoder cancel returned HTTP {}",
-                resp.status()
-            )));
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(map_transcoder_http_error(
+                "transcoder cancel failed",
+                status,
+                &text,
+            ));
         }
         resp.json()
             .await
@@ -178,6 +215,9 @@ impl TranscoderClient {
         job_id: Uuid,
         filename: &str,
     ) -> AppResult<(String, String, Bytes)> {
+        if !smp_core::is_safe_single_filename(filename) {
+            return Err(AppError::BadRequest("invalid HLS segment filename".into()));
+        }
         let url = format!("{}/internal/jobs/{job_id}/files/{filename}", self.base_url);
         let resp = self
             .http
@@ -192,10 +232,13 @@ impl TranscoderClient {
             )));
         }
         if !resp.status().is_success() {
-            return Err(AppError::Transcoder(format!(
-                "transcoder segment returned HTTP {}",
-                resp.status()
-            )));
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(map_transcoder_http_error(
+                "transcoder segment fetch failed",
+                status,
+                &text,
+            ));
         }
         let content_type = resp
             .headers()
@@ -229,9 +272,11 @@ impl TranscoderClient {
         if !resp.status().is_success() {
             let status = resp.status();
             let text = resp.text().await.unwrap_or_default();
-            return Err(AppError::Transcoder(format!(
-                "subtitle extraction returned HTTP {status}: {text}"
-            )));
+            return Err(map_transcoder_http_error(
+                "subtitle extraction failed",
+                status,
+                &text,
+            ));
         }
         resp.text()
             .await
@@ -257,12 +302,45 @@ impl TranscoderClient {
         if !resp.status().is_success() {
             let status = resp.status();
             let text = resp.text().await.unwrap_or_default();
-            return Err(AppError::Transcoder(format!(
-                "studio render failed (HTTP {status}): {text}"
-            )));
+            return Err(map_transcoder_http_error(
+                "studio render failed",
+                status,
+                &text,
+            ));
         }
         resp.json()
             .await
             .map_err(|e| AppError::Transcoder(format!("invalid studio render response: {e}")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_actionable_transcoder_statuses_faithfully() {
+        let json_body =
+            r#"{"code":"CONFLICT","message":"maximum concurrent transcode jobs (2) reached"}"#;
+        let err_409 = map_transcoder_http_error("start", reqwest::StatusCode::CONFLICT, json_body);
+        assert_eq!(err_409.status_code(), 409);
+        assert!(err_409.to_string().contains("maximum concurrent"));
+
+        let err_403 = map_transcoder_http_error(
+            "cancel",
+            reqwest::StatusCode::FORBIDDEN,
+            r#"{"code":"FORBIDDEN","message":"session mismatch"}"#,
+        );
+        assert_eq!(err_403.status_code(), 403);
+
+        let err_400 = map_transcoder_http_error("start", reqwest::StatusCode::BAD_REQUEST, "bad");
+        assert_eq!(err_400.status_code(), 400);
+
+        let err_404 = map_transcoder_http_error("get", reqwest::StatusCode::NOT_FOUND, "missing");
+        assert_eq!(err_404.status_code(), 404);
+
+        let err_500 =
+            map_transcoder_http_error("start", reqwest::StatusCode::INTERNAL_SERVER_ERROR, "boom");
+        assert_eq!(err_500.status_code(), 502);
     }
 }

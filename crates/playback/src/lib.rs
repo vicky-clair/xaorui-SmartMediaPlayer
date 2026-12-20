@@ -205,13 +205,18 @@ pub fn decide_playback(
         .map(|a| normalize_audio_codec(&a.codec))
         .unwrap_or_else(|| "aac".into());
 
-    let effective_max_height = req
-        .max_height
-        .or(client_caps.max_height)
-        .unwrap_or(settings.max_transcode_height);
+    let settings_height = settings.max_transcode_height.max(144);
+    let effective_max_height = match req.max_height {
+        Some(h) => h.max(144),
+        None => client_caps
+            .max_height
+            .map(|c| c.max(144).min(settings_height))
+            .unwrap_or(settings_height),
+    };
     let effective_max_bitrate_kbps = req
         .max_bitrate_kbps
-        .unwrap_or(settings.max_video_bitrate_kbps);
+        .unwrap_or(settings.max_video_bitrate_kbps)
+        .max(300);
 
     let needs_sub_burn_in = match subtitle {
         Some(sub) => {
@@ -782,5 +787,46 @@ mod tests {
             assert_eq!(d.method, PlaybackMethod::Transcode, "{cont}/{vc}/{ac}");
             assert_eq!(d.acceleration, AccelerationMethod::Vaapi);
         }
+    }
+
+    #[test]
+    fn hdr10_hevc_prefers_passthrough_direct_play_or_remux() {
+        let mut caps = PlaybackCapabilities {
+            supports_hdr: false,
+            ..Default::default()
+        };
+        caps.video_codecs.push(ClientCodecSupport {
+            codec: "hevc".into(),
+            supported: true,
+            smooth: true,
+            power_efficient: true,
+        });
+
+        // 按 ADR-0007 §2：HDR10 HEVC 在浏览器支持 HEVC 时优先直通/fMP4 Remux，由客户端 GPU 负责色调映射
+        let mut hdr_mp4 = sample_source("mp4", "hevc", "aac", None);
+        hdr_mp4.video_streams[0].is_hdr = true;
+        hdr_mp4.video_streams[0].bit_depth = Some(10);
+        hdr_mp4.video_streams[0].profile = Some("Main 10".into());
+        let d_mp4 = decide_playback(
+            &hdr_mp4,
+            &caps,
+            Some(&mock_vaapi_hw()),
+            &AppSettings::default(),
+            &DecisionRequest::default(),
+        );
+        assert_eq!(d_mp4.method, PlaybackMethod::DirectPlay);
+
+        let mut hdr_mkv = sample_source("mkv", "hevc", "aac", None);
+        hdr_mkv.video_streams[0].is_hdr = true;
+        hdr_mkv.video_streams[0].bit_depth = Some(10);
+        hdr_mkv.video_streams[0].profile = Some("Main 10".into());
+        let d_mkv = decide_playback(
+            &hdr_mkv,
+            &caps,
+            Some(&mock_vaapi_hw()),
+            &AppSettings::default(),
+            &DecisionRequest::default(),
+        );
+        assert_eq!(d_mkv.method, PlaybackMethod::Remux);
     }
 }

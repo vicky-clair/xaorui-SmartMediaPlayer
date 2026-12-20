@@ -5,12 +5,12 @@
 默认部署包含两个非 root 容器：
 
 1. **`smart-media-player`（Web UI + API 网关）**
-   - 构建文件：[`docker/app.Dockerfile`](../../docker/app.Dockerfile)（多阶段构建：Bun/Vite 构建前端 + Rust 编译静态后端 + Debian slim 最小运行时，内置 `smbclient` 用于无特权 SMB2/3 访问）。
+   - 构建文件：[`docker/app.Dockerfile`](../../docker/app.Dockerfile)（多阶段构建：Stage 1 使用 `node:22-bookworm-slim` + `npm ci && npm run build`，与 CI 100% 共享 `apps/web/package-lock.json`；Stage 2 使用锁定版 Rust `1.91.1` (`rust-toolchain.toml`) 编译静态后端；运行时基于 Debian slim，内置 `smbclient` 用于无特权 SMB2/3 访问）。
    - BuildKit 缓存优化：Cargo 注册表与编译目标目录使用 `--mount=type=cache`，二次增量构建可控制在 1 分钟以内。
    - 监听端口：容器内 `8080`，默认映射至宿主机 `${SMP_HTTP_PORT:-18085}:8080`。
    - 持久化挂载目录：
      - `./data:/app/data`（SQLite 数据库）
-     - `./config:/app/config`（默认配置与自动生成的 AES-256-GCM 主密钥 `secret.key`）
+     - `./config:/app/config`（自动生成的 AES-256-GCM 主密钥 `secret.key`，原子 `0600` 创建）
      - `./cache/transcode:/app/cache/transcode`（与转码器共享临时分片、WebVTT 字幕缓存与影院工坊成片）
      - `./logs:/app/logs`（应用日志）
      - `./extensions-runtime:/app/extensions:ro`（可选 `fframes` 扩展二进制，只读）
@@ -18,9 +18,10 @@
 
 2. **`smart-media-transcoder`（内部转码子系统）**
    - 构建文件：[`docker/transcoder.Dockerfile`](../../docker/transcoder.Dockerfile)（多阶段构建 + BuildKit Cargo 缓存，运行时基于 Debian slim + 官方开源 `ffmpeg` + `intel-media-va-driver` / `mesa-va-drivers`）。
-   - 网络隔离：仅在私有内部网络 `smp-internal` 中 `expose: 8081`，**不向宿主机发布端口**；所有请求必须校验 `X-Internal-Token`。
+   - 网络隔离：仅挂载在私有内部网络 `smp-internal` 中 `expose: 8081`，**不向宿主机发布端口、不挂载 `smp-lan`**；所有请求必须校验 `X-Internal-Token` 且仅允许访问主服务的 `/api/v1/internal/*` 桥接路由与共享临时字幕目录。
    - 硬件加速透传：可选映射 `/dev/dri:/dev/dri`，通过 `group_add` 注入宿主机 `video` / `render` GID。
-   - 临时缓存自动清理：取消转码任务后 400ms 自动删除对应分片目录，且容器启动时自动扫描清理历史孤儿 UUID 目录（保护 `fframes/` 与 `subtitles/`）。
+   - 临时缓存自动清理：取消转码任务后通过 `watch` 通道等待 FFmpeg 子进程确认退出（上限 5 秒）后再删除对应分片目录，且容器启动时自动扫描清理历史孤儿 UUID 目录（保护 `fframes/` 与 `subtitles/`）。
+   - 配置来源说明（`ADR-0006` 已实施）：所有运行参数均由 `.env` 与 `docker-compose.yml` 环境变量统一注入（已移除未解析的 `config/default.toml`）；`SMP_INTERNAL_TOKEN` 在生产模式下强制 fail-closed 校验（拒绝空值、短于 16 字符及常见占位值），仅允许在 `SMP_ALLOW_DEV_TOKEN=true` 时放行开发令牌。
 
 ---
 
@@ -41,4 +42,5 @@
 - **无 GPU 机器**：注释掉 `docker-compose.yml` 中 `smart-media-transcoder` 的 `devices: - /dev/dri:/dev/dri` 即可纯 CPU 运行（原画直通与无损封装零 GPU 依赖）。
 - **严禁挂载 Docker Socket**（`/var/run/docker.sock`）与宿主机根目录 `/`。
 - **开启 `security_opt: [no-new-privileges:true]` 与 `HEALTHCHECK`**。
-- **不向公网裸露端口**：默认仅面向受信任局域网；如需远程访问，请前置 HTTPS 反代并启用强身份认证或经由 Tailscale / WireGuard 等私网访问。
+- **不向公网裸露端口**：默认仅面向受信任局域网；默认严格收敛 CORS 白名单并支持通过 `SMP_ADMIN_TOKEN` 开启管理鉴权（`ADR-0005` + `ADR-0006`：已升级为 `HttpOnly; SameSite=Strict` 会话 Cookie + 前端解锁弹窗，并已撤除 `/files/stream`、`/media/.../image`、`/extensions/fframes/{clips,assets}/*` 的免鉴权豁免）；如需远程访问，请前置 HTTPS 反代并启用强身份认证或经由 Tailscale / WireGuard 等私网访问。
+- **BuildKit 冷构建提示**：清空 Docker Build Cache 后的首次全量构建建议顺序执行 `docker compose build smart-media-transcoder && docker compose build smart-media-player`，避免共享 Cargo registry 缓存卷并发解包竞态（`RISK-010`）。
