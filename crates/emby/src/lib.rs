@@ -639,20 +639,18 @@ impl MediaServerAdapter for EmbyAdapter {
             .unwrap_or_default();
         let has_search = !search_tokens.is_empty();
         let is_multi_token = search_tokens.len() > 1;
-        // 多关键词查询时先用主词向上游拉取更多候选，再在本地做 AND 精准过滤与分页
-        let upstream_start = if is_multi_token { 0 } else { query.start_index };
-        let upstream_limit = if is_multi_token { 200 } else { requested_limit };
-
+        // 多关键词查询时按每批 200 条最多向上游分批拉取 5 批（共 1,000 条候选），
+        // 解除旧版 200 条硬截断；凑够当前页 + 1 条探针或上游已耗尽时提前结束。
         let path = if query.resume_only {
             format!("/emby/Users/{uid}/Items/Resume")
         } else {
             format!("/emby/Users/{uid}/Items")
         };
 
-        let mut url = url::Url::parse(&Self::endpoint(&conn.server.base_url, &path)?)
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-
-        {
+        let base_url = Self::endpoint(&conn.server.base_url, &path)?;
+        let build_page_url = |start: u32, limit: u32| -> AppResult<url::Url> {
+            let mut url =
+                url::Url::parse(&base_url).map_err(|e| AppError::Internal(e.to_string()))?;
             let mut pairs = url.query_pairs_mut();
             // 列表页仅拉取轻量字段，移除 MediaSources/Overview/Genres 大表关联，加速大库浏览与排序
             pairs.append_pair(
@@ -660,11 +658,11 @@ impl MediaServerAdapter for EmbyAdapter {
                 "PrimaryImageAspectRatio,UserData,Path,DateCreated,DateLastSaved",
             );
             pairs.append_pair("EnableTotalRecordCount", "true");
-            pairs.append_pair("StartIndex", &upstream_start.to_string());
-            pairs.append_pair("Limit", &upstream_limit.to_string());
+            pairs.append_pair("StartIndex", &start.to_string());
+            pairs.append_pair("Limit", &limit.to_string());
             if !query.resume_only {
                 if let Some(parent) = query.parent_id.as_deref().or(query.library_id.as_deref()) {
-                    pairs.append_pair("ParentId", parent);
+                    pairs.append_pair("ParentId", validate_upstream_segment_id(parent)?);
                 }
                 let sort_field = match query.sort_by {
                     Some(MediaSortBy::DateAdded) => "DateCreated,SortName",
@@ -683,6 +681,7 @@ impl MediaServerAdapter for EmbyAdapter {
                     None => "Ascending",
                 };
                 if query.folder_mode && !has_search {
+                    // 文件夹原貌视图：Recursive=false 且不限 IncludeItemTypes，完整返回子目录与未刮削视频
                     pairs.append_pair("Recursive", "false");
                     pairs.append_pair("SortBy", &format!("IsFolder,{sort_field}"));
                     pairs.append_pair("SortOrder", sort_order);
@@ -705,8 +704,69 @@ impl MediaServerAdapter for EmbyAdapter {
             if has_search {
                 pairs.append_pair("SearchTerm", primary_search_term(&search_tokens));
             }
+            drop(pairs);
+            Ok(url)
+        };
+
+        if is_multi_token {
+            const BATCH_SIZE: u32 = 200;
+            const MAX_BATCHES: u32 = 5;
+            let needed = query.start_index as usize + requested_limit as usize + 1;
+            let mut matched: Vec<MediaItem> = Vec::new();
+            let mut exhausted = false;
+
+            for batch in 0..MAX_BATCHES {
+                let url = build_page_url(batch * BATCH_SIZE, BATCH_SIZE)?;
+                let resp = self
+                    .http
+                    .get(url)
+                    .headers(self.headers_for(conn)?)
+                    .send()
+                    .await
+                    .map_err(|e| format_upstream_http_error("Emby", "查询媒体列表", &e))?;
+                if !resp.status().is_success() {
+                    return Err(AppError::Upstream(format!(
+                        "Emby Items returned HTTP {}",
+                        resp.status()
+                    )));
+                }
+                let body: EmbyItemsResponse = resp
+                    .json()
+                    .await
+                    .map_err(|e| AppError::Upstream(format!("invalid Emby Items payload: {e}")))?;
+                let fetched_len = body.items.len();
+                for dto in body.items {
+                    let it = map_emby_item(conn.server.id, dto);
+                    if media_item_matches_tokens(&it, &search_tokens) {
+                        matched.push(it);
+                    }
+                }
+                if fetched_len < BATCH_SIZE as usize {
+                    exhausted = true;
+                    break;
+                }
+                if matched.len() >= needed {
+                    break;
+                }
+            }
+
+            let total = if exhausted {
+                matched.len() as u64
+            } else {
+                (matched.len() as u64).max(query.start_index as u64 + requested_limit as u64 + 1)
+            };
+            let page_items = matched
+                .into_iter()
+                .skip(query.start_index as usize)
+                .take(requested_limit as usize)
+                .collect();
+            return Ok(MediaListPage {
+                items: page_items,
+                total_count: total,
+            });
         }
 
+        let url = build_page_url(query.start_index, requested_limit)?;
         let resp = self
             .http
             .get(url)
@@ -727,25 +787,11 @@ impl MediaServerAdapter for EmbyAdapter {
             .await
             .map_err(|e| AppError::Upstream(format!("invalid Emby Items payload: {e}")))?;
 
-        let mut items: Vec<MediaItem> = body
+        let items: Vec<MediaItem> = body
             .items
             .into_iter()
             .map(|dto| map_emby_item(conn.server.id, dto))
             .collect();
-
-        if is_multi_token {
-            items.retain(|it| media_item_matches_tokens(it, &search_tokens));
-            let total = items.len() as u64;
-            let page_items = items
-                .into_iter()
-                .skip(query.start_index as usize)
-                .take(requested_limit as usize)
-                .collect();
-            return Ok(MediaListPage {
-                items: page_items,
-                total_count: total,
-            });
-        }
 
         let total = match body.total_record_count {
             Some(t) if t > 0 => t.max(query.start_index as u64 + items.len() as u64),

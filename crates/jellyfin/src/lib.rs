@@ -678,27 +678,18 @@ impl MediaServerAdapter for JellyfinAdapter {
             .unwrap_or_default();
         let has_search = !search_tokens.is_empty();
         let is_multi_token = search_tokens.len() > 1;
-        let upstream_start = if is_multi_token { 0 } else { query.start_index };
         // 非文件夹模式的超大递归平铺列表免全表 COUNT(*)，改用 limit+1 探测是否还有下一页，大幅减轻 NAS SQLite 压力
         let skip_total_count = !query.folder_mode && !is_multi_token && !query.resume_only;
-        let upstream_limit = if is_multi_token {
-            200
-        } else if skip_total_count {
-            requested_limit.saturating_add(1)
-        } else {
-            requested_limit
-        };
-
         let path = if query.resume_only {
             format!("/Users/{uid}/Items/Resume")
         } else {
             format!("/Users/{uid}/Items")
         };
 
-        let mut url = url::Url::parse(&Self::endpoint(&conn.server.base_url, &path)?)
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-
-        {
+        let base_url = Self::endpoint(&conn.server.base_url, &path)?;
+        let build_page_url = |start: u32, limit: u32, enable_total: bool| -> AppResult<url::Url> {
+            let mut url =
+                url::Url::parse(&base_url).map_err(|e| AppError::Internal(e.to_string()))?;
             let mut pairs = url.query_pairs_mut();
             // 列表页仅拉取卡片与搜索所需的轻量字段，移除沉重的 MediaSources/Overview/Genres 大表关联，
             // 显著加速超大媒体库（8万+ 条目）翻页与排序；打开详情或起播时再由 get_media_item 按单条拉取完整流信息。
@@ -708,10 +699,10 @@ impl MediaServerAdapter for JellyfinAdapter {
             );
             pairs.append_pair(
                 "EnableTotalRecordCount",
-                if skip_total_count { "false" } else { "true" },
+                if enable_total { "true" } else { "false" },
             );
-            pairs.append_pair("StartIndex", &upstream_start.to_string());
-            pairs.append_pair("Limit", &upstream_limit.to_string());
+            pairs.append_pair("StartIndex", &start.to_string());
+            pairs.append_pair("Limit", &limit.to_string());
             if !query.resume_only {
                 if let Some(parent) = query.parent_id.as_deref().or(query.library_id.as_deref()) {
                     pairs.append_pair("ParentId", validate_upstream_segment_id(parent)?);
@@ -733,6 +724,7 @@ impl MediaServerAdapter for JellyfinAdapter {
                     None => "Ascending",
                 };
                 if query.folder_mode && !has_search {
+                    // 文件夹原貌视图：Recursive=false 且不限 IncludeItemTypes，完整返回子目录与未刮削视频
                     pairs.append_pair("Recursive", "false");
                     pairs.append_pair("SortBy", &format!("IsFolder,{sort_field}"));
                     pairs.append_pair("SortOrder", sort_order);
@@ -755,8 +747,73 @@ impl MediaServerAdapter for JellyfinAdapter {
             if has_search {
                 pairs.append_pair("SearchTerm", primary_search_term(&search_tokens));
             }
+            drop(pairs);
+            Ok(url)
+        };
+
+        if is_multi_token {
+            const BATCH_SIZE: u32 = 200;
+            const MAX_BATCHES: u32 = 5;
+            let needed = query.start_index as usize + requested_limit as usize + 1;
+            let mut matched: Vec<MediaItem> = Vec::new();
+            let mut exhausted = false;
+
+            for batch in 0..MAX_BATCHES {
+                let url = build_page_url(batch * BATCH_SIZE, BATCH_SIZE, false)?;
+                let resp = self
+                    .http
+                    .get(url)
+                    .headers(self.headers_for(conn)?)
+                    .send()
+                    .await
+                    .map_err(|e| format_upstream_http_error("Jellyfin", "查询媒体列表", &e))?;
+                if !resp.status().is_success() {
+                    return Err(AppError::Upstream(format!(
+                        "Jellyfin Items returned HTTP {}",
+                        resp.status()
+                    )));
+                }
+                let body: JellyfinItemsResponse = resp.json().await.map_err(|e| {
+                    AppError::Upstream(format!("invalid Jellyfin Items payload: {e}"))
+                })?;
+                let fetched_len = body.items.len();
+                for dto in body.items {
+                    let it = map_jellyfin_item(conn.server.id, dto);
+                    if media_item_matches_tokens(&it, &search_tokens) {
+                        matched.push(it);
+                    }
+                }
+                if fetched_len < BATCH_SIZE as usize {
+                    exhausted = true;
+                    break;
+                }
+                if matched.len() >= needed {
+                    break;
+                }
+            }
+
+            let total = if exhausted {
+                matched.len() as u64
+            } else {
+                (matched.len() as u64).max(query.start_index as u64 + requested_limit as u64 + 1)
+            };
+            let page_items = matched
+                .into_iter()
+                .skip(query.start_index as usize)
+                .take(requested_limit as usize)
+                .collect();
+            return Ok(MediaListPage {
+                items: page_items,
+                total_count: total,
+            });
         }
 
+        let upstream_limit = if skip_total_count {
+            requested_limit.saturating_add(1)
+        } else {
+            requested_limit
+        };
+        let url = build_page_url(query.start_index, upstream_limit, !skip_total_count)?;
         let resp = self
             .http
             .get(url)
@@ -783,20 +840,6 @@ impl MediaServerAdapter for JellyfinAdapter {
             .map(|dto| map_jellyfin_item(conn.server.id, dto))
             .collect();
 
-        if is_multi_token {
-            items.retain(|it| media_item_matches_tokens(it, &search_tokens));
-            let total = items.len() as u64;
-            let page_items = items
-                .into_iter()
-                .skip(query.start_index as usize)
-                .take(requested_limit as usize)
-                .collect();
-            return Ok(MediaListPage {
-                items: page_items,
-                total_count: total,
-            });
-        }
-
         let has_more = if skip_total_count && items.len() > requested_limit as usize {
             items.truncate(requested_limit as usize);
             true
@@ -804,11 +847,20 @@ impl MediaServerAdapter for JellyfinAdapter {
             false
         };
 
-        let total = match body.total_record_count {
-            Some(t) if t > 0 => t.max(query.start_index as u64 + items.len() as u64),
-            _ if has_more => query.start_index as u64 + items.len() as u64 + 1,
-            _ if items.is_empty() => 0,
-            _ => query.start_index as u64 + items.len() as u64,
+        // 注意：Jellyfin 10.10.x 在 EnableTotalRecordCount=false 时仍会返回 TotalRecordCount = 本页条数，
+        // 因此跳过全表计数时必须完全依据 has_more（limit+1 探针）计算 total_count，避免第 2+ 页被误判为末页。
+        let total = if skip_total_count {
+            if has_more {
+                query.start_index as u64 + items.len() as u64 + 1
+            } else {
+                query.start_index as u64 + items.len() as u64
+            }
+        } else {
+            match body.total_record_count {
+                Some(t) if t > 0 => t.max(query.start_index as u64 + items.len() as u64),
+                _ if items.is_empty() => 0,
+                _ => query.start_index as u64 + items.len() as u64,
+            }
         };
 
         Ok(MediaListPage {

@@ -733,9 +733,6 @@ impl MediaServerAdapter for PlexAdapter {
             .unwrap_or_default();
         let has_search = !search_tokens.is_empty();
         let is_multi_token = search_tokens.len() > 1;
-        let upstream_start = if is_multi_token { 0 } else { query.start_index };
-        let upstream_limit = if is_multi_token { 200 } else { requested_limit };
-
         let path = if query.resume_only {
             "/library/onDeck".to_string()
         } else if let Some(parent) = query.parent_id.as_deref() {
@@ -758,13 +755,13 @@ impl MediaServerAdapter for PlexAdapter {
             "/library/recentlyAdded".to_string()
         };
 
-        let mut url = url::Url::parse(&Self::endpoint(&conn.server.base_url, &path)?)
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-
-        {
+        let base_url = Self::endpoint(&conn.server.base_url, &path)?;
+        let build_page_url = |start: u32, size: u32| -> AppResult<url::Url> {
+            let mut url =
+                url::Url::parse(&base_url).map_err(|e| AppError::Internal(e.to_string()))?;
             let mut pairs = url.query_pairs_mut();
-            pairs.append_pair("X-Plex-Container-Start", &upstream_start.to_string());
-            pairs.append_pair("X-Plex-Container-Size", &upstream_limit.to_string());
+            pairs.append_pair("X-Plex-Container-Start", &start.to_string());
+            pairs.append_pair("X-Plex-Container-Size", &size.to_string());
             if has_search {
                 let term = primary_search_term(&search_tokens);
                 pairs.append_pair("query", term);
@@ -785,8 +782,69 @@ impl MediaServerAdapter for PlexAdapter {
                 };
                 pairs.append_pair("sort", &format!("{key}:{dir}"));
             }
+            drop(pairs);
+            Ok(url)
+        };
+
+        if is_multi_token {
+            const BATCH_SIZE: u32 = 200;
+            const MAX_BATCHES: u32 = 5;
+            let needed = query.start_index as usize + requested_limit as usize + 1;
+            let mut matched: Vec<MediaItem> = Vec::new();
+            let mut exhausted = false;
+
+            for batch in 0..MAX_BATCHES {
+                let url = build_page_url(batch * BATCH_SIZE, BATCH_SIZE)?;
+                let resp = self
+                    .http
+                    .get(url)
+                    .headers(self.base_headers(&conn.client_id, Some(&conn.access_token))?)
+                    .send()
+                    .await
+                    .map_err(|e| AppError::Upstream(format!("failed to list Plex items: {e}")))?;
+                if !resp.status().is_success() {
+                    return Err(AppError::Upstream(format!(
+                        "Plex media list returned HTTP {}",
+                        resp.status()
+                    )));
+                }
+                let env: PlexEnvelope<PlexMetadataContainer> = resp
+                    .json()
+                    .await
+                    .map_err(|e| AppError::Upstream(format!("invalid Plex items payload: {e}")))?;
+                let fetched_len = env.media_container.metadata.len();
+                for dto in env.media_container.metadata {
+                    let it = map_plex_item(conn.server.id, dto);
+                    if media_item_matches_tokens(&it, &search_tokens) {
+                        matched.push(it);
+                    }
+                }
+                if fetched_len < BATCH_SIZE as usize {
+                    exhausted = true;
+                    break;
+                }
+                if matched.len() >= needed {
+                    break;
+                }
+            }
+
+            let total = if exhausted {
+                matched.len() as u64
+            } else {
+                (matched.len() as u64).max(query.start_index as u64 + requested_limit as u64 + 1)
+            };
+            let page_items = matched
+                .into_iter()
+                .skip(query.start_index as usize)
+                .take(requested_limit as usize)
+                .collect();
+            return Ok(MediaListPage {
+                items: page_items,
+                total_count: total,
+            });
         }
 
+        let url = build_page_url(query.start_index, requested_limit)?;
         let resp = self
             .http
             .get(url)
@@ -807,26 +865,12 @@ impl MediaServerAdapter for PlexAdapter {
             .await
             .map_err(|e| AppError::Upstream(format!("invalid Plex items payload: {e}")))?;
 
-        let mut items: Vec<MediaItem> = env
+        let items: Vec<MediaItem> = env
             .media_container
             .metadata
             .into_iter()
             .map(|dto| map_plex_item(conn.server.id, dto))
             .collect();
-
-        if is_multi_token {
-            items.retain(|it| media_item_matches_tokens(it, &search_tokens));
-            let total = items.len() as u64;
-            let page_items = items
-                .into_iter()
-                .skip(query.start_index as usize)
-                .take(requested_limit as usize)
-                .collect();
-            return Ok(MediaListPage {
-                items: page_items,
-                total_count: total,
-            });
-        }
 
         let total = env
             .media_container

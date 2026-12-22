@@ -65,7 +65,28 @@ import { ErrorBoundary } from './components/ErrorBoundary';
 
 type NavTab = 'home' | 'library' | 'files' | 'studio' | 'servers' | 'settings';
 type SearchScope = 'current' | 'server' | 'all';
-const PAGE_SIZE = 60;
+const PAGE_SIZE_OPTIONS = [60, 120, 200] as const;
+
+const FOLDER_MODE_STORAGE_KEY = 'smp_library_folder_mode_v1';
+const PAGE_SIZE_STORAGE_KEY = 'smp_library_page_size_v1';
+
+function loadSavedFolderMode(): boolean {
+  try {
+    return localStorage.getItem(FOLDER_MODE_STORAGE_KEY) === 'true';
+  } catch {
+    return false;
+  }
+}
+
+function loadSavedPageSize(): number {
+  try {
+    const n = Number(localStorage.getItem(PAGE_SIZE_STORAGE_KEY));
+    if (n === 60 || n === 120 || n === 200) return n;
+  } catch {
+    // ignore
+  }
+  return 60;
+}
 
 type PlaybackQueue =
   | { kind: 'media'; items: MediaItem[]; index: number }
@@ -160,6 +181,10 @@ export const App: React.FC = () => {
   const [searchText, setSearchText] = useState('');
   const [activeSearch, setActiveSearch] = useState('');
   const [searchScope, setSearchScope] = useState<SearchScope>('current');
+  const [folderMode, setFolderMode] = useState<boolean>(() => loadSavedFolderMode());
+  const [pageSize, setPageSize] = useState<number>(() => loadSavedPageSize());
+  const [currentPage, setCurrentPage] = useState<number>(1);
+  const [jumpPageInput, setJumpPageInput] = useState<string>('');
   const [loading, setLoading] = useState(true);
 
   const [capabilities, setCapabilities] = useState<PlaybackCapabilities | null>(null);
@@ -193,10 +218,12 @@ export const App: React.FC = () => {
       localStorage.setItem(SORT_BY_STORAGE_KEY, sortBy);
       localStorage.setItem(SORT_ORDER_STORAGE_KEY, sortOrder);
       localStorage.setItem(VIEW_MODE_STORAGE_KEY, viewMode);
+      localStorage.setItem(FOLDER_MODE_STORAGE_KEY, String(folderMode));
+      localStorage.setItem(PAGE_SIZE_STORAGE_KEY, String(pageSize));
     } catch {
       // ignore
     }
-  }, [sortBy, sortOrder, viewMode]);
+  }, [sortBy, sortOrder, viewMode, folderMode, pageSize]);
 
   const loadCoreData = useCallback(async () => {
     setLoading(true);
@@ -256,7 +283,7 @@ export const App: React.FC = () => {
     [libraries, selectedServerId],
   );
 
-  // Browse library / search / series children (supports scoped search & Load More pagination)
+  // Browse library / search / series children (supports folder original view, scoped search & jump-to-page)
   const fetchBrowse = useCallback(
     async (opts: {
       serverId?: string | null;
@@ -266,6 +293,8 @@ export const App: React.FC = () => {
       scope?: SearchScope;
       sortBy?: MediaSortBy;
       sortOrder?: SortOrder;
+      folderMode?: boolean;
+      pageSize?: number;
       startIndex?: number;
       append?: boolean;
     }) => {
@@ -275,6 +304,8 @@ export const App: React.FC = () => {
       browseAbortRef.current = ctrl;
 
       const isAppend = Boolean(opts.append);
+      const effectivePageSize = opts.pageSize ?? pageSize;
+      const effectiveFolderMode = opts.folderMode ?? folderMode;
       if (isAppend) {
         setLoadingMore(true);
       } else {
@@ -327,10 +358,11 @@ export const App: React.FC = () => {
           library_id: reqLibraryId,
           parent_id: reqParentId,
           search: kw,
+          folder_mode: kw ? false : effectiveFolderMode,
           sort_by: opts.sortBy ?? sortBy,
           sort_order: opts.sortOrder ?? sortOrder,
           start_index: startIdx,
-          limit: PAGE_SIZE,
+          limit: effectivePageSize,
           signal: ctrl.signal,
         });
 
@@ -351,8 +383,9 @@ export const App: React.FC = () => {
           });
         } else {
           setBrowseItems(page.items);
+          setCurrentPage(Math.floor(startIdx / effectivePageSize) + 1);
         }
-        setBrowseOffset(startIdx + PAGE_SIZE);
+        setBrowseOffset(startIdx + effectivePageSize);
         setBrowseTotalCount((prev) =>
           isAppend
             ? Math.max(prev, page.total_count || 0)
@@ -371,7 +404,7 @@ export const App: React.FC = () => {
         }
       }
     },
-    [sortBy, sortOrder, t.home.loadMediaError],
+    [folderMode, pageSize, sortBy, sortOrder, t.home.loadMediaError],
   );
 
   const currentParentObj =
@@ -548,6 +581,51 @@ export const App: React.FC = () => {
         scope: nextScope,
       });
     }
+  };
+
+  const handleToggleFolderMode = (nextFolderMode: boolean) => {
+    setFolderMode(nextFolderMode);
+    setParentTrail([]);
+    setCurrentPage(1);
+    void fetchBrowse({
+      serverId: selectedServerId,
+      library: selectedLibrary,
+      parent: null,
+      search: activeSearch || undefined,
+      scope: resolvedSearchScope,
+      folderMode: nextFolderMode,
+      startIndex: 0,
+    });
+  };
+
+  const handlePageSizeChange = (nextSize: number) => {
+    setPageSize(nextSize);
+    setCurrentPage(1);
+    void fetchBrowse({
+      serverId: selectedServerId,
+      library: currentParentObj ? null : selectedLibrary,
+      parent: currentParentObj,
+      search: activeSearch || undefined,
+      scope: resolvedSearchScope,
+      pageSize: nextSize,
+      startIndex: 0,
+    });
+  };
+
+  const handleGoToPage = (targetPage: number) => {
+    if (loading || loadingMore) return;
+    const safePage = Math.max(1, Math.floor(targetPage));
+    const startIdx = (safePage - 1) * pageSize;
+    void fetchBrowse({
+      serverId: selectedServerId,
+      library: currentParentObj ? null : selectedLibrary,
+      parent: currentParentObj,
+      search: activeSearch || undefined,
+      scope: resolvedSearchScope,
+      startIndex: startIdx,
+      append: false,
+    });
+    window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
   const handleLoadMore = () => {
@@ -1282,6 +1360,30 @@ export const App: React.FC = () => {
                   </button>
                 </div>
 
+                {/* 文件夹原貌 / 全部平铺 切换（支持按真实目录完整查看 Emby/Jellyfin/Plex 所有子目录与未刮削视频） */}
+                <div className="smp-surface-2 flex shrink-0 items-center gap-0.5 rounded-lg border p-0.5 text-xs">
+                  <button
+                    type="button"
+                    onClick={() => handleToggleFolderMode(true)}
+                    className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md px-2.5 py-1 text-xs font-medium transition ${
+                      folderMode ? 'smp-btn-primary' : 'smp-muted hover:opacity-100'
+                    }`}
+                  >
+                    <FolderOpen className="h-3.5 w-3.5 shrink-0" />
+                    <span>{locale === 'zh' ? '文件夹原貌' : locale === 'ja' ? 'フォルダ原形' : 'Folders'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleToggleFolderMode(false)}
+                    className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md px-2.5 py-1 text-xs font-medium transition ${
+                      !folderMode ? 'smp-btn-primary' : 'smp-muted hover:opacity-100'
+                    }`}
+                  >
+                    <LayoutGrid className="h-3.5 w-3.5 shrink-0" />
+                    <span>{locale === 'zh' ? '全部平铺' : locale === 'ja' ? '一覧表示' : 'All Flat'}</span>
+                  </button>
+                </div>
+
                 {/* 视图切换：海报网格 / 紧凑墙 / 详细列表 */}
                 <div className="smp-surface-2 flex shrink-0 items-center gap-0.5 rounded-lg border p-0.5 text-xs">
                   {(
@@ -1540,22 +1642,131 @@ export const App: React.FC = () => {
               </div>
             )}
 
-            {/* 加载更多分页按钮（不再卡死在 60 条） */}
-            {!loading && browseItems.length > 0 && browseItems.length < browseTotalCount && (
-              <div className="flex justify-center pt-2">
-                <button
-                  type="button"
-                  disabled={loadingMore}
-                  onClick={handleLoadMore}
-                  className="smp-btn-ghost inline-flex items-center gap-2 whitespace-nowrap rounded-xl border px-5 py-2.5 text-xs font-semibold transition disabled:opacity-60"
-                >
-                  {loadingMore && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+            {/* 完整分页栏：支持 每页 60/120/200、上一页/下一页、任意页码直达跳转 与 追加加载 */}
+            {!loading && browseItems.length > 0 && (
+              <div className="smp-surface flex flex-wrap items-center justify-between gap-3 rounded-2xl border px-4 py-3 text-xs">
+                <div className="flex flex-wrap items-center gap-2 smp-muted">
                   <span>
-                    {loadingMore
-                      ? t.library.loadingMore
-                      : t.library.loadMore(Math.max(1, browseTotalCount - browseItems.length))}
+                    {locale === 'zh'
+                      ? `第 ${currentPage} 页`
+                      : locale === 'ja'
+                        ? `${currentPage} ページ`
+                        : `Page ${currentPage}`}
+                    {browseTotalCount > (currentPage - 1) * pageSize + browseItems.length + 1
+                      ? locale === 'zh'
+                        ? ` / 共 ${Math.max(1, Math.ceil(browseTotalCount / pageSize))} 页（${browseTotalCount} 项）`
+                        : ` / ${Math.max(1, Math.ceil(browseTotalCount / pageSize))} (${browseTotalCount})`
+                      : browseTotalCount > (currentPage - 1) * pageSize + browseItems.length
+                        ? locale === 'zh'
+                          ? '（还有更多）'
+                          : ' (+ more)'
+                        : locale === 'zh'
+                          ? `（本页 ${browseItems.length} 项）`
+                          : ` (${browseItems.length} items)`}
                   </span>
-                </button>
+                  <select
+                    value={pageSize}
+                    onChange={(e) => handlePageSizeChange(Number(e.target.value))}
+                    className="smp-input rounded-lg border px-2 py-1 text-xs focus:outline-none"
+                    aria-label="Page size"
+                  >
+                    {PAGE_SIZE_OPTIONS.map((sz) => (
+                      <option key={sz} value={sz}>
+                        {locale === 'zh' ? `每页 ${sz} 条` : `${sz} / page`}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={currentPage <= 1 || loading}
+                    onClick={() => handleGoToPage(1)}
+                    className="smp-btn-ghost rounded-lg border px-2.5 py-1.5 font-medium transition disabled:opacity-40"
+                  >
+                    {locale === 'zh' ? '首页' : 'First'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={currentPage <= 1 || loading}
+                    onClick={() => handleGoToPage(currentPage - 1)}
+                    className="smp-btn-ghost inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 font-medium transition disabled:opacity-40"
+                  >
+                    <ChevronLeft className="h-3.5 w-3.5" />
+                    <span>{locale === 'zh' ? '上一页' : 'Prev'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={
+                      loading ||
+                      (currentPage - 1) * pageSize + browseItems.length >= browseTotalCount
+                    }
+                    onClick={() => handleGoToPage(currentPage + 1)}
+                    className="smp-btn-ghost inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 font-medium transition disabled:opacity-40"
+                  >
+                    <span>{locale === 'zh' ? '下一页' : 'Next'}</span>
+                    <ChevronRight className="h-3.5 w-3.5" />
+                  </button>
+                  {browseTotalCount > (currentPage - 1) * pageSize + browseItems.length + 1 && (
+                    <button
+                      type="button"
+                      disabled={loading}
+                      onClick={() =>
+                        handleGoToPage(Math.max(1, Math.ceil(browseTotalCount / pageSize)))
+                      }
+                      className="smp-btn-ghost rounded-lg border px-2.5 py-1.5 font-medium transition disabled:opacity-40"
+                    >
+                      {locale === 'zh' ? '末页' : 'Last'}
+                    </button>
+                  )}
+
+                  <form
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      const n = Number(jumpPageInput.trim());
+                      if (Number.isFinite(n) && n >= 1) {
+                        handleGoToPage(n);
+                        setJumpPageInput('');
+                      }
+                    }}
+                    className="ml-1 flex items-center gap-1"
+                  >
+                    <input
+                      type="number"
+                      min={1}
+                      value={jumpPageInput}
+                      onChange={(e) => setJumpPageInput(e.target.value)}
+                      placeholder={locale === 'zh' ? '页码' : 'Page'}
+                      className="smp-input w-16 rounded-lg border px-2 py-1 text-center text-xs focus:outline-none"
+                    />
+                    <button
+                      type="submit"
+                      disabled={!jumpPageInput.trim() || loading}
+                      className="smp-btn-primary rounded-lg px-2.5 py-1.5 text-xs font-medium transition disabled:opacity-40"
+                    >
+                      {locale === 'zh' ? '跳转' : 'Go'}
+                    </button>
+                  </form>
+
+                  {(currentPage - 1) * pageSize + browseItems.length < browseTotalCount && (
+                    <button
+                      type="button"
+                      disabled={loadingMore}
+                      onClick={handleLoadMore}
+                      className="smp-btn-ghost ml-1 inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg border px-2.5 py-1.5 font-medium transition disabled:opacity-50"
+                    >
+                      {loadingMore && <Loader2 className="h-3 w-3 animate-spin" />}
+                      <span>
+                        {loadingMore
+                          ? t.library.loadingMore
+                          : locale === 'zh'
+                            ? '追加下一页'
+                            : 'Append'}
+                      </span>
+                    </button>
+                  )}
+                </div>
               </div>
             )}
           </div>
