@@ -43,16 +43,370 @@ pub struct MediaQuery {
     pub sort_order: Option<SortOrder>,
 }
 
-/// 将用户输入的搜索词按空白拆分为小写多关键词（支持中英文混合分词）。
+/// 将常见影视/动漫繁体字零开销映射为简体，实现搜索时的简繁互通（O(1) 字符匹配，零额外硬件与内存开销）。
+fn fold_trad_char(c: char) -> char {
+    match c {
+        '愛' => '爱',
+        '報' => '报',
+        '寶' => '宝',
+        '貝' => '贝',
+        '備' => '备',
+        '編' => '编',
+        '變' => '变',
+        '標' => '标',
+        '表' => '表',
+        '別' => '别',
+        '賓' => '宾',
+        '補' => '补',
+        '採' => '采',
+        '彩' => '彩',
+        '參' => '参',
+        '倉' => '仓',
+        '層' => '层',
+        '產' => '产',
+        '長' => '长',
+        '場' => '场',
+        '廠' => '厂',
+        '車' => '车',
+        '徹' => '彻',
+        '陳' => '陈',
+        '稱' => '称',
+        '誠' => '诚',
+        '程' => '程',
+        '遲' => '迟',
+        '蟲' => '虫',
+        '醜' => '丑',
+        '處' => '处',
+        '觸' => '触',
+        '傳' => '传',
+        '創' => '创',
+        '詞' => '词',
+        '從' => '从',
+        '錯' => '错',
+        '達' => '达',
+        '帶' => '带',
+        '單' => '单',
+        '擔' => '担',
+        '當' => '当',
+        '導' => '导',
+        '島' => '岛',
+        '燈' => '灯',
+        '點' => '点',
+        '電' => '电',
+        '調' => '调',
+        '碟' => '碟',
+        '動' => '动',
+        '獨' => '独',
+        '讀' => '读',
+        '斷' => '断',
+        '隊' => '队',
+        '對' => '对',
+        '奪' => '夺',
+        '惡' => '恶',
+        '兒' => '儿',
+        '發' => '发',
+        '繁' => '繁',
+        '飛' => '飞',
+        '費' => '费',
+        '風' => '风',
+        '鳳' => '凤',
+        '復' => '复',
+        '複' => '复',
+        '負' => '负',
+        '該' => '该',
+        '蓋' => '盖',
+        '趕' => '赶',
+        '鋼' => '钢',
+        '個' => '个',
+        '給' => '给',
+        '宮' => '宫',
+        '構' => '构',
+        '購' => '购',
+        '顧' => '顾',
+        '關' => '关',
+        '觀' => '观',
+        '館' => '馆',
+        '廣' => '广',
+        '歸' => '归',
+        '國' => '国',
+        '過' => '过',
+        '漢' => '汉',
+        '號' => '号',
+        '紅' => '红',
+        '後' => '后',
+        '護' => '护',
+        '華' => '华',
+        '畫' => '画',
+        '話' => '话',
+        '懷' => '怀',
+        '壞' => '坏',
+        '歡' => '欢',
+        '環' => '环',
+        '換' => '换',
+        '黃' => '黄',
+        '會' => '会',
+        '繪' => '绘',
+        '獲' => '获',
+        '機' => '机',
+        '積' => '积',
+        '極' => '极',
+        '輯' => '辑',
+        '級' => '级',
+        '紀' => '纪',
+        '記' => '记',
+        '際' => '际',
+        '繼' => '继',
+        '價' => '价',
+        '間' => '间',
+        '簡' => '简',
+        '見' => '见',
+        '劍' => '剑',
+        '將' => '将',
+        '獎' => '奖',
+        '講' => '讲',
+        '交' => '交',
+        '節' => '节',
+        '結' => '结',
+        '傑' => '杰',
+        '解' => '解',
+        '緊' => '紧',
+        '進' => '进',
+        '驚' => '惊',
+        '經' => '经',
+        '競' => '竞',
+        '鏡' => '镜',
+        '舊' => '旧',
+        '劇' => '剧',
+        '據' => '据',
+        '決' => '决',
+        '絕' => '绝',
+        '軍' => '军',
+        '開' => '开',
+        '凱' => '凯',
+        '課' => '课',
+        '藍' => '蓝',
+        '樂' => '乐',
+        '離' => '离',
+        '裡' => '里',
+        '歷' => '历',
+        '曆' => '历',
+        '麗' => '丽',
+        '連' => '连',
+        '聯' => '联',
+        '戀' => '恋',
+        '臉' => '脸',
+        '練' => '练',
+        '兩' => '两',
+        '亮' => '亮',
+        '療' => '疗',
+        '靈' => '灵',
+        '領' => '领',
+        '劉' => '刘',
+        '龍' => '龙',
+        '樓' => '楼',
+        '錄' => '录',
+        '陸' => '陆',
+        '綠' => '绿',
+        '論' => '论',
+        '羅' => '罗',
+        '馬' => '马',
+        '瑪' => '玛',
+        '碼' => '码',
+        '買' => '买',
+        '賣' => '卖',
+        '滿' => '满',
+        '漫' => '漫',
+        '貓' => '猫',
+        '門' => '门',
+        '夢' => '梦',
+        '滅' => '灭',
+        '銘' => '铭',
+        '魔' => '魔',
+        '難' => '难',
+        '腦' => '脑',
+        '內' => '内',
+        '鳥' => '鸟',
+        '盤' => '盘',
+        '評' => '评',
+        '齊' => '齐',
+        '氣' => '气',
+        '啟' => '启',
+        '強' => '强',
+        '橋' => '桥',
+        '親' => '亲',
+        '輕' => '轻',
+        '請' => '请',
+        '區' => '区',
+        '驅' => '驱',
+        '權' => '权',
+        '確' => '确',
+        '讓' => '让',
+        '熱' => '热',
+        '認' => '认',
+        '榮' => '荣',
+        '銳' => '锐',
+        '賽' => '赛',
+        '殺' => '杀',
+        '設' => '设',
+        '攝' => '摄',
+        '聲' => '声',
+        '勝' => '胜',
+        '聖' => '圣',
+        '師' => '师',
+        '時' => '时',
+        '實' => '实',
+        '識' => '识',
+        '視' => '视',
+        '試' => '试',
+        '釋' => '释',
+        '獸' => '兽',
+        '書' => '书',
+        '術' => '术',
+        '樹' => '树',
+        '數' => '数',
+        '雙' => '双',
+        '誰' => '谁',
+        '稅' => '税',
+        '說' => '说',
+        '絲' => '丝',
+        '歲' => '岁',
+        '孫' => '孙',
+        '鎖' => '锁',
+        '臺' => '台',
+        '態' => '态',
+        '談' => '谈',
+        '湯' => '汤',
+        '體' => '体',
+        '條' => '条',
+        '鐵' => '铁',
+        '聽' => '听',
+        '廳' => '厅',
+        '統' => '统',
+        '頭' => '头',
+        '圖' => '图',
+        '團' => '团',
+        '萬' => '万',
+        '網' => '网',
+        '衛' => '卫',
+        '為' => '为',
+        '圍' => '围',
+        '維' => '维',
+        '偉' => '伟',
+        '問' => '问',
+        '無' => '无',
+        '務' => '务',
+        '誤' => '误',
+        '戲' => '戏',
+        '係' => '系',
+        '俠' => '侠',
+        '顯' => '显',
+        '線' => '线',
+        '縣' => '县',
+        '現' => '现',
+        '鄉' => '乡',
+        '響' => '响',
+        '項' => '项',
+        '蕭' => '萧',
+        '寫' => '写',
+        '謝' => '谢',
+        '興' => '兴',
+        '選' => '选',
+        '學' => '学',
+        '壓' => '压',
+        '亞' => '亚',
+        '嚴' => '严',
+        '言' => '言',
+        '演' => '演',
+        '驗' => '验',
+        '陽' => '阳',
+        '養' => '养',
+        '樣' => '样',
+        '鑰' => '钥',
+        '藥' => '药',
+        '耀' => '耀',
+        '業' => '业',
+        '葉' => '叶',
+        '頁' => '页',
+        '醫' => '医',
+        '儀' => '仪',
+        '藝' => '艺',
+        '億' => '亿',
+        '義' => '义',
+        '異' => '异',
+        '譯' => '译',
+        '陰' => '阴',
+        '銀' => '银',
+        '應' => '应',
+        '營' => '营',
+        '影' => '影',
+        '優' => '优',
+        '遊' => '游',
+        '與' => '与',
+        '語' => '语',
+        '預' => '预',
+        '園' => '园',
+        '員' => '员',
+        '圓' => '圆',
+        '遠' => '远',
+        '願' => '愿',
+        '約' => '约',
+        '粵' => '粤',
+        '雲' => '云',
+        '運' => '运',
+        '雜' => '杂',
+        '暫' => '暂',
+        '贊' => '赞',
+        '戰' => '战',
+        '張' => '张',
+        '這' => '这',
+        '貞' => '贞',
+        '鎮' => '镇',
+        '陣' => '阵',
+        '爭' => '争',
+        '證' => '证',
+        '織' => '织',
+        '職' => '职',
+        '執' => '执',
+        '紙' => '纸',
+        '製' => '制',
+        '質' => '质',
+        '鐘' => '钟',
+        '終' => '终',
+        '種' => '种',
+        '眾' => '众',
+        '轉' => '转',
+        '裝' => '装',
+        '準' => '准',
+        '資' => '资',
+        '總' => '总',
+        '組' => '组',
+        '鑽' => '钻',
+        other => other,
+    }
+}
+
+pub fn fold_cjk_search_text(input: &str) -> String {
+    input.to_lowercase().chars().map(fold_trad_char).collect()
+}
+
+/// 将用户输入的搜索词按空白拆分为小写多关键词（支持中英文、`-排除词`、`ext:mkv` 扩展名过滤）。
 pub fn split_search_tokens(raw: &str) -> Vec<String> {
     raw.split_whitespace()
         .map(|s| s.trim().to_lowercase())
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty() && s != "-" && s != "ext:")
         .collect()
 }
 
-/// 挑选最具区分度的主关键词（非 ASCII 中文/日文字符权重 3 > 字母 2 > 数字 1），
-/// 避免在多词查询（如 "1982 招新"）时优先用高频纯数字词查询上游接口导致结果被截断。
+/// 判断搜索词是否包含多词、`-排除词` 或 `ext:` 扩展名筛选（需要本地精准二次过滤）。
+pub fn search_requires_client_filter(tokens: &[String]) -> bool {
+    tokens.len() > 1
+        || tokens
+            .iter()
+            .any(|t| t.starts_with('-') || t.starts_with("ext:"))
+}
+
+/// 挑选最具区分度的正向主关键词（自动跳过 `-排除词` 与 `ext:` 过滤器；非 ASCII 权重 3 > 字母 2 > 数字 1），
+/// 避免在多词查询（如 "1982 招新 -预告 ext:mkv"）时优先用高频纯数字词或修饰词查询上游接口。
 pub fn primary_search_term(tokens: &[String]) -> &str {
     fn specificity(s: &str) -> usize {
         s.chars()
@@ -69,27 +423,83 @@ pub fn primary_search_term(tokens: &[String]) -> &str {
     }
     tokens
         .iter()
+        .filter(|t| !t.starts_with('-') && !t.starts_with("ext:"))
         .max_by_key(|t| (specificity(t), t.chars().count()))
         .map(|s| s.as_str())
         .unwrap_or("")
 }
 
-/// 判断给定的一组文本字段（标题、原名、剧集名、路径等）是否同时命中所有搜索关键词（AND 匹配，忽略大小写）。
+/// 为上游媒体服务器（Emby/Jellyfin/Plex）构造主搜索词：
+/// 返回 `(folded_primary, raw_primary_if_different)`，默认优先使用简体归一化词命中中文媒体库；
+/// 仅当用户输入含繁体字且上游无命中时，调用方可按需用原始繁体词回退查询，日常简体/英文搜索零额外请求。
+pub fn upstream_search_terms(tokens: &[String]) -> (String, Option<String>) {
+    let raw = primary_search_term(tokens);
+    if raw.is_empty() {
+        return (String::new(), None);
+    }
+    let folded: String = raw.chars().map(fold_trad_char).collect();
+    if folded == raw {
+        (folded, None)
+    } else {
+        (folded, Some(raw.to_string()))
+    }
+}
+
+/// 判断给定的一组文本字段（标题、原名、剧集名、路径等）是否命中搜索条件：
+/// - 普通词：AND 匹配（忽略大小写 + 简繁互通）；
+/// - `-词`：NOT 排除（任意字段命中即剔除）；
+/// - `ext:mkv`：按文件扩展名匹配（忽略前导点与大小写）。
 pub fn matches_search_tokens(tokens: &[String], fields: &[Option<&str>]) -> bool {
     if tokens.is_empty() {
         return true;
     }
-    let lowered: Vec<String> = fields
+    let folded_fields: Vec<String> = fields
         .iter()
-        .filter_map(|f| f.map(|s| s.to_lowercase()))
+        .filter_map(|f| f.map(fold_cjk_search_text))
         .collect();
-    tokens
-        .iter()
-        .all(|tok| lowered.iter().any(|field| field.contains(tok)))
+    for raw_tok in tokens {
+        if let Some(ext_raw) = raw_tok.strip_prefix("ext:") {
+            let ext = ext_raw.trim_start_matches('.');
+            if ext.is_empty() {
+                continue;
+            }
+            let suffix = format!(".{ext}");
+            let matched_ext = folded_fields.iter().any(|field| {
+                field.ends_with(&suffix)
+                    || field
+                        .rsplit_once('.')
+                        .map(|(_, e)| e == ext)
+                        .unwrap_or(false)
+            });
+            if !matched_ext {
+                return false;
+            }
+            continue;
+        }
+        if let Some(neg_raw) = raw_tok.strip_prefix('-') {
+            let neg = fold_cjk_search_text(neg_raw);
+            if neg.is_empty() {
+                continue;
+            }
+            if folded_fields.iter().any(|field| field.contains(&neg)) {
+                return false;
+            }
+            continue;
+        }
+        let pos = fold_cjk_search_text(raw_tok);
+        if !folded_fields.iter().any(|field| field.contains(&pos)) {
+            return false;
+        }
+    }
+    true
 }
 
-/// 判断单个 MediaItem 是否命中所有搜索关键词（综合标题、原名、剧集名与文件路径）。
+/// 判断单个 MediaItem 是否命中所有搜索关键词（综合标题、原名、剧集名、文件路径与容器扩展名）。
 pub fn media_item_matches_tokens(item: &MediaItem, tokens: &[String]) -> bool {
+    let container_hint = item
+        .media_sources
+        .first()
+        .map(|s| format!(".{}", s.container.to_ascii_lowercase()));
     matches_search_tokens(
         tokens,
         &[
@@ -97,6 +507,7 @@ pub fn media_item_matches_tokens(item: &MediaItem, tokens: &[String]) -> bool {
             item.original_title.as_deref(),
             item.series_name.as_deref(),
             item.file_path.as_deref(),
+            container_hint.as_deref(),
         ],
     )
 }
@@ -685,5 +1096,48 @@ mod tests {
         assert_eq!(validate_upstream_segment_id("abc123").unwrap(), "abc123");
         assert!(validate_upstream_segment_id("../Users/1").is_err());
         assert!(validate_upstream_segment_id("id?admin=1").is_err());
+    }
+
+    #[test]
+    fn search_supports_exclude_ext_and_cjk_trad_simp_folding() {
+        // 1. 简繁互通（搜简体命中繁体标题与路径）
+        let t_simp = split_search_tokens("荣耀 复仇");
+        assert!(matches_search_tokens(
+            &t_simp,
+            &[Some("1982【榮耀王者版】"), Some("/media/復仇者聯盟.mkv")]
+        ));
+
+        // 2. -排除词
+        let t_excl = split_search_tokens("荣耀 -预告 -花絮");
+        assert!(search_requires_client_filter(&t_excl));
+        assert_eq!(primary_search_term(&t_excl), "荣耀");
+        assert!(matches_search_tokens(&t_excl, &[Some("榮耀正片.mp4")]));
+        assert!(!matches_search_tokens(&t_excl, &[Some("榮耀預告片.mp4")]));
+
+        // 3. ext: 后缀过滤
+        let t_ext = split_search_tokens("荣耀 ext:mkv");
+        assert!(search_requires_client_filter(&t_ext));
+        assert_eq!(primary_search_term(&t_ext), "荣耀");
+        assert!(matches_search_tokens(&t_ext, &[Some("榮耀.MKV")]));
+        assert!(!matches_search_tokens(&t_ext, &[Some("榮耀.mp4")]));
+
+        // 4. 仅 ext: 单过滤词
+        let t_ext_only = split_search_tokens("ext:rmvb");
+        assert!(search_requires_client_filter(&t_ext_only));
+        assert_eq!(primary_search_term(&t_ext_only), "");
+        assert!(matches_search_tokens(&t_ext_only, &[Some("老片.rmvb")]));
+        assert!(!matches_search_tokens(&t_ext_only, &[Some("新片.mp4")]));
+
+        // 5. 上游搜索词繁转简归一化 + 仅繁体时带回退词
+        let trad_tokens = split_search_tokens("榮耀 -预告");
+        assert_eq!(
+            upstream_search_terms(&trad_tokens),
+            ("荣耀".to_string(), Some("榮耀".to_string()))
+        );
+        let simp_tokens = split_search_tokens("荣耀");
+        assert_eq!(
+            upstream_search_terms(&simp_tokens),
+            ("荣耀".to_string(), None)
+        );
     }
 }

@@ -8,9 +8,9 @@ use serde::Deserialize;
 use serde_json::json;
 use smp_adapters::{
     build_safe_http_client, format_upstream_http_error, media_item_matches_tokens,
-    primary_search_term, split_search_tokens, validate_upstream_segment_id, AuthCredentials,
-    AuthResult, ImageKind, MediaListPage, MediaQuery, MediaServerAdapter, PlaybackReport,
-    ResolvedUpstreamStream,
+    search_requires_client_filter, split_search_tokens, upstream_search_terms,
+    validate_upstream_segment_id, AuthCredentials, AuthResult, ImageKind, MediaListPage,
+    MediaQuery, MediaServerAdapter, PlaybackReport, ResolvedUpstreamStream,
 };
 use smp_core::{
     redact_text_secrets, validate_server_url, AdapterCapabilities, AppError, AppResult,
@@ -677,7 +677,7 @@ impl MediaServerAdapter for JellyfinAdapter {
             .map(split_search_tokens)
             .unwrap_or_default();
         let has_search = !search_tokens.is_empty();
-        let is_multi_token = search_tokens.len() > 1;
+        let is_multi_token = search_requires_client_filter(&search_tokens);
         // 非文件夹模式的超大递归平铺列表免全表 COUNT(*)，改用 limit+1 探测是否还有下一页，大幅减轻 NAS SQLite 压力
         let skip_total_count = !query.folder_mode && !is_multi_token && !query.resume_only;
         let path = if query.resume_only {
@@ -687,7 +687,12 @@ impl MediaServerAdapter for JellyfinAdapter {
         };
 
         let base_url = Self::endpoint(&conn.server.base_url, &path)?;
-        let build_page_url = |start: u32, limit: u32, enable_total: bool| -> AppResult<url::Url> {
+        let (primary_term, fallback_term) = upstream_search_terms(&search_tokens);
+        let build_page_url = |start: u32,
+                              limit: u32,
+                              enable_total: bool,
+                              search_term: &str|
+         -> AppResult<url::Url> {
             let mut url =
                 url::Url::parse(&base_url).map_err(|e| AppError::Internal(e.to_string()))?;
             let mut pairs = url.query_pairs_mut();
@@ -744,8 +749,8 @@ impl MediaServerAdapter for JellyfinAdapter {
                     pairs.append_pair("SortOrder", sort_order);
                 }
             }
-            if has_search {
-                pairs.append_pair("SearchTerm", primary_search_term(&search_tokens));
+            if has_search && !search_term.is_empty() {
+                pairs.append_pair("SearchTerm", search_term);
             }
             drop(pairs);
             Ok(url)
@@ -759,7 +764,7 @@ impl MediaServerAdapter for JellyfinAdapter {
             let mut exhausted = false;
 
             for batch in 0..MAX_BATCHES {
-                let url = build_page_url(batch * BATCH_SIZE, BATCH_SIZE, false)?;
+                let url = build_page_url(batch * BATCH_SIZE, BATCH_SIZE, false, &primary_term)?;
                 let resp = self
                     .http
                     .get(url)
@@ -813,7 +818,12 @@ impl MediaServerAdapter for JellyfinAdapter {
         } else {
             requested_limit
         };
-        let url = build_page_url(query.start_index, upstream_limit, !skip_total_count)?;
+        let url = build_page_url(
+            query.start_index,
+            upstream_limit,
+            !skip_total_count,
+            &primary_term,
+        )?;
         let resp = self
             .http
             .get(url)
@@ -829,10 +839,35 @@ impl MediaServerAdapter for JellyfinAdapter {
             )));
         }
 
-        let body: JellyfinItemsResponse = resp
+        let mut body: JellyfinItemsResponse = resp
             .json()
             .await
             .map_err(|e| AppError::Upstream(format!("invalid Jellyfin Items payload: {e}")))?;
+
+        // 仅当用户输入繁体词且简体归一化未命中时，回退一次原始繁体词查询（支持繁体命名媒体库）
+        if body.items.is_empty() {
+            if let Some(raw_term) = fallback_term.as_deref() {
+                let fb_url = build_page_url(
+                    query.start_index,
+                    upstream_limit,
+                    !skip_total_count,
+                    raw_term,
+                )?;
+                if let Ok(fb_resp) = self
+                    .http
+                    .get(fb_url)
+                    .headers(self.headers_for(conn)?)
+                    .send()
+                    .await
+                {
+                    if fb_resp.status().is_success() {
+                        if let Ok(fb_body) = fb_resp.json::<JellyfinItemsResponse>().await {
+                            body = fb_body;
+                        }
+                    }
+                }
+            }
+        }
 
         let mut items: Vec<MediaItem> = body
             .items

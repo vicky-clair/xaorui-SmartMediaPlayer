@@ -8,9 +8,9 @@ use serde::Deserialize;
 use serde_json::json;
 use smp_adapters::{
     build_safe_http_client, format_upstream_http_error, media_item_matches_tokens,
-    primary_search_term, split_search_tokens, validate_upstream_segment_id, AuthCredentials,
-    AuthResult, ImageKind, MediaListPage, MediaQuery, MediaServerAdapter, PlaybackReport,
-    ResolvedUpstreamStream,
+    search_requires_client_filter, split_search_tokens, upstream_search_terms,
+    validate_upstream_segment_id, AuthCredentials, AuthResult, ImageKind, MediaListPage,
+    MediaQuery, MediaServerAdapter, PlaybackReport, ResolvedUpstreamStream,
 };
 use smp_core::{
     validate_server_url, AdapterCapabilities, AppError, AppResult, AudioStream, Library, MediaItem,
@@ -638,7 +638,7 @@ impl MediaServerAdapter for EmbyAdapter {
             .map(split_search_tokens)
             .unwrap_or_default();
         let has_search = !search_tokens.is_empty();
-        let is_multi_token = search_tokens.len() > 1;
+        let is_multi_token = search_requires_client_filter(&search_tokens);
         // 多关键词查询时按每批 200 条最多向上游分批拉取 5 批（共 1,000 条候选），
         // 解除旧版 200 条硬截断；凑够当前页 + 1 条探针或上游已耗尽时提前结束。
         let path = if query.resume_only {
@@ -648,7 +648,8 @@ impl MediaServerAdapter for EmbyAdapter {
         };
 
         let base_url = Self::endpoint(&conn.server.base_url, &path)?;
-        let build_page_url = |start: u32, limit: u32| -> AppResult<url::Url> {
+        let (primary_term, fallback_term) = upstream_search_terms(&search_tokens);
+        let build_page_url = |start: u32, limit: u32, search_term: &str| -> AppResult<url::Url> {
             let mut url =
                 url::Url::parse(&base_url).map_err(|e| AppError::Internal(e.to_string()))?;
             let mut pairs = url.query_pairs_mut();
@@ -701,8 +702,8 @@ impl MediaServerAdapter for EmbyAdapter {
                     pairs.append_pair("SortOrder", sort_order);
                 }
             }
-            if has_search {
-                pairs.append_pair("SearchTerm", primary_search_term(&search_tokens));
+            if has_search && !search_term.is_empty() {
+                pairs.append_pair("SearchTerm", search_term);
             }
             drop(pairs);
             Ok(url)
@@ -716,7 +717,7 @@ impl MediaServerAdapter for EmbyAdapter {
             let mut exhausted = false;
 
             for batch in 0..MAX_BATCHES {
-                let url = build_page_url(batch * BATCH_SIZE, BATCH_SIZE)?;
+                let url = build_page_url(batch * BATCH_SIZE, BATCH_SIZE, &primary_term)?;
                 let resp = self
                     .http
                     .get(url)
@@ -766,7 +767,7 @@ impl MediaServerAdapter for EmbyAdapter {
             });
         }
 
-        let url = build_page_url(query.start_index, requested_limit)?;
+        let url = build_page_url(query.start_index, requested_limit, &primary_term)?;
         let resp = self
             .http
             .get(url)
@@ -782,10 +783,29 @@ impl MediaServerAdapter for EmbyAdapter {
             )));
         }
 
-        let body: EmbyItemsResponse = resp
+        let mut body: EmbyItemsResponse = resp
             .json()
             .await
             .map_err(|e| AppError::Upstream(format!("invalid Emby Items payload: {e}")))?;
+
+        if body.items.is_empty() {
+            if let Some(raw_term) = fallback_term.as_deref() {
+                let fb_url = build_page_url(query.start_index, requested_limit, raw_term)?;
+                if let Ok(fb_resp) = self
+                    .http
+                    .get(fb_url)
+                    .headers(self.headers_for(conn)?)
+                    .send()
+                    .await
+                {
+                    if fb_resp.status().is_success() {
+                        if let Ok(fb_body) = fb_resp.json::<EmbyItemsResponse>().await {
+                            body = fb_body;
+                        }
+                    }
+                }
+            }
+        }
 
         let items: Vec<MediaItem> = body
             .items

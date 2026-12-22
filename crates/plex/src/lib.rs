@@ -6,9 +6,10 @@ use chrono::DateTime;
 use reqwest::header::{HeaderMap, HeaderValue, ACCEPT};
 use serde::{Deserialize, Serialize};
 use smp_adapters::{
-    build_safe_http_client, media_item_matches_tokens, primary_search_term, split_search_tokens,
-    validate_upstream_segment_id, AuthCredentials, AuthResult, ImageKind, MediaListPage,
-    MediaQuery, MediaServerAdapter, PlaybackReport, ResolvedUpstreamStream,
+    build_safe_http_client, media_item_matches_tokens, search_requires_client_filter,
+    split_search_tokens, upstream_search_terms, validate_upstream_segment_id, AuthCredentials,
+    AuthResult, ImageKind, MediaListPage, MediaQuery, MediaServerAdapter, PlaybackReport,
+    ResolvedUpstreamStream,
 };
 use smp_core::{
     validate_server_url, AdapterCapabilities, AppError, AppResult, AudioStream, Library, MediaItem,
@@ -732,7 +733,7 @@ impl MediaServerAdapter for PlexAdapter {
             .map(split_search_tokens)
             .unwrap_or_default();
         let has_search = !search_tokens.is_empty();
-        let is_multi_token = search_tokens.len() > 1;
+        let is_multi_token = search_requires_client_filter(&search_tokens);
         let path = if query.resume_only {
             "/library/onDeck".to_string()
         } else if let Some(parent) = query.parent_id.as_deref() {
@@ -756,16 +757,16 @@ impl MediaServerAdapter for PlexAdapter {
         };
 
         let base_url = Self::endpoint(&conn.server.base_url, &path)?;
-        let build_page_url = |start: u32, size: u32| -> AppResult<url::Url> {
+        let (primary_term, fallback_term) = upstream_search_terms(&search_tokens);
+        let build_page_url = |start: u32, size: u32, search_term: &str| -> AppResult<url::Url> {
             let mut url =
                 url::Url::parse(&base_url).map_err(|e| AppError::Internal(e.to_string()))?;
             let mut pairs = url.query_pairs_mut();
             pairs.append_pair("X-Plex-Container-Start", &start.to_string());
             pairs.append_pair("X-Plex-Container-Size", &size.to_string());
-            if has_search {
-                let term = primary_search_term(&search_tokens);
-                pairs.append_pair("query", term);
-                pairs.append_pair("title", term);
+            if has_search && !search_term.is_empty() {
+                pairs.append_pair("query", search_term);
+                pairs.append_pair("title", search_term);
             }
             if let Some(sort_by) = query.sort_by {
                 let key = match sort_by {
@@ -794,7 +795,7 @@ impl MediaServerAdapter for PlexAdapter {
             let mut exhausted = false;
 
             for batch in 0..MAX_BATCHES {
-                let url = build_page_url(batch * BATCH_SIZE, BATCH_SIZE)?;
+                let url = build_page_url(batch * BATCH_SIZE, BATCH_SIZE, &primary_term)?;
                 let resp = self
                     .http
                     .get(url)
@@ -844,7 +845,7 @@ impl MediaServerAdapter for PlexAdapter {
             });
         }
 
-        let url = build_page_url(query.start_index, requested_limit)?;
+        let url = build_page_url(query.start_index, requested_limit, &primary_term)?;
         let resp = self
             .http
             .get(url)
@@ -860,10 +861,31 @@ impl MediaServerAdapter for PlexAdapter {
             )));
         }
 
-        let env: PlexEnvelope<PlexMetadataContainer> = resp
+        let mut env: PlexEnvelope<PlexMetadataContainer> = resp
             .json()
             .await
             .map_err(|e| AppError::Upstream(format!("invalid Plex items payload: {e}")))?;
+
+        if env.media_container.metadata.is_empty() {
+            if let Some(raw_term) = fallback_term.as_deref() {
+                let fb_url = build_page_url(query.start_index, requested_limit, raw_term)?;
+                if let Ok(fb_resp) = self
+                    .http
+                    .get(fb_url)
+                    .headers(self.base_headers(&conn.client_id, Some(&conn.access_token))?)
+                    .send()
+                    .await
+                {
+                    if fb_resp.status().is_success() {
+                        if let Ok(fb_env) =
+                            fb_resp.json::<PlexEnvelope<PlexMetadataContainer>>().await
+                        {
+                            env = fb_env;
+                        }
+                    }
+                }
+            }
+        }
 
         let items: Vec<MediaItem> = env
             .media_container

@@ -50,6 +50,8 @@ interface FileManagerPanelProps {
 }
 
 type ManagerMode = 'server' | 'local';
+type LocalKindFilter = 'all' | 'video' | 'subtitle';
+type LocalSortBy = 'name' | 'size' | 'modified';
 
 interface ServerBreadcrumb {
   id: string;
@@ -97,6 +99,8 @@ export const FileManagerPanel: React.FC<FileManagerPanelProps> = ({
   const [localPath, setLocalPath] = useState<string>('');
   const [localEntries, setLocalEntries] = useState<FileEntryInfo[]>([]);
   const [localLoading, setLocalLoading] = useState(false);
+  const [localKindFilter, setLocalKindFilter] = useState<LocalKindFilter>('all');
+  const [localSortBy, setLocalSortBy] = useState<LocalSortBy>('name');
 
   // Action Modals
   const [mkdirOpen, setMkdirOpen] = useState(false);
@@ -425,14 +429,36 @@ export const FileManagerPanel: React.FC<FileManagerPanelProps> = ({
 
   const localSegments = localPath ? localPath.split('/').filter(Boolean) : [];
   const filteredLocalEntries = useMemo(() => {
-    if (recursiveFilter) return localEntries;
-    const tokens = filterText.trim().toLowerCase().split(/\s+/).filter(Boolean);
-    if (tokens.length === 0) return localEntries;
-    return localEntries.filter((e) => {
-      const hay = `${e.name} ${e.rel_path}`.toLowerCase();
-      return tokens.every((tok) => hay.includes(tok));
+    let list = localEntries;
+    if (!recursiveFilter) {
+      const tokens = filterText.trim().toLowerCase().split(/\s+/).filter(Boolean);
+      if (tokens.length > 0) {
+        list = list.filter((e) => {
+          const hay = `${e.name} ${e.rel_path}`.toLowerCase();
+          return tokens.every((tok) => hay.includes(tok));
+        });
+      }
+    }
+    if (localKindFilter === 'video') {
+      list = list.filter((e) => e.is_dir || e.kind === 'video' || e.kind === 'audio');
+    } else if (localKindFilter === 'subtitle') {
+      list = list.filter((e) => e.is_dir || e.kind === 'subtitle');
+    }
+    const sorted = [...list];
+    sorted.sort((a, b) => {
+      if (a.is_dir !== b.is_dir) return a.is_dir ? -1 : 1;
+      if (localSortBy === 'size') {
+        return b.size_bytes - a.size_bytes || a.name.localeCompare(b.name);
+      }
+      if (localSortBy === 'modified') {
+        const ta = a.modified_at ? Date.parse(a.modified_at) : 0;
+        const tb = b.modified_at ? Date.parse(b.modified_at) : 0;
+        return tb - ta || a.name.localeCompare(b.name);
+      }
+      return a.name.localeCompare(b.name);
     });
-  }, [localEntries, filterText, recursiveFilter]);
+    return sorted;
+  }, [localEntries, filterText, recursiveFilter, localKindFilter, localSortBy]);
 
   const filteredServerItems = useMemo(() => {
     if (recursiveFilter) return serverItems;
@@ -900,6 +926,38 @@ export const FileManagerPanel: React.FC<FileManagerPanelProps> = ({
                       {t.files.filterRecursive}
                     </button>
                   </div>
+                  <div className="smp-surface-2 flex shrink-0 rounded-lg border p-0.5 text-[11px]">
+                    {(
+                      [
+                        { id: 'all', label: t.files.kindOther === 'Other' ? 'All' : '全部' },
+                        { id: 'video', label: t.files.kindVideo },
+                        { id: 'subtitle', label: t.files.kindSubtitle },
+                      ] as { id: LocalKindFilter; label: string }[]
+                    ).map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => setLocalKindFilter(opt.id)}
+                        className={`whitespace-nowrap rounded-md px-2 py-1 font-medium transition ${
+                          localKindFilter === opt.id ? 'smp-btn-primary' : 'smp-muted'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                  <select
+                    value={localSortBy}
+                    onChange={(e) => setLocalSortBy(e.target.value as LocalSortBy)}
+                    className="smp-input rounded-lg border px-2 py-1.5 text-[11px] font-medium focus:outline-none"
+                    aria-label="Sort local files"
+                  >
+                    <option value="name">{t.files.colName}</option>
+                    <option value="size">{t.files.colSize}</option>
+                    <option value="modified">
+                      {t.files.kindOther === 'Other' ? 'Modified' : '修改时间'}
+                    </option>
+                  </select>
                   <button
                     onClick={() => {
                       setMkdirName('');

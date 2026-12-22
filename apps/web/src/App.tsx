@@ -8,6 +8,7 @@ import {
   ArrowUpNarrowWide,
   ChevronLeft,
   ChevronRight,
+  Clock,
   Cpu,
   Folder,
   FolderKanban,
@@ -50,6 +51,18 @@ import {
   type Locale,
 } from './lib/i18n';
 import { applyTheme, loadSavedTheme, type ThemeId } from './lib/theme';
+import {
+  activeExtFilterInQuery,
+  clearSearchHistory,
+  encodeBase64UrlUtf8,
+  extractHighlightTerms,
+  extractParentFolderName,
+  extractParentRelPath,
+  loadSearchHistory,
+  removeSearchHistoryTerm,
+  saveSearchHistoryTerm,
+  toggleExtFilterInQuery,
+} from './lib/search';
 import { MediaCard } from './components/MediaCard';
 import { MediaListRow } from './components/MediaListRow';
 import { MediaDetailModal } from './components/MediaDetailModal';
@@ -65,7 +78,9 @@ import { ErrorBoundary } from './components/ErrorBoundary';
 
 type NavTab = 'home' | 'library' | 'files' | 'studio' | 'servers' | 'settings';
 type SearchScope = 'current' | 'server' | 'all';
+type LibraryTypeFilter = 'all' | 'video' | 'folder';
 const PAGE_SIZE_OPTIONS = [60, 120, 200] as const;
+const QUICK_EXT_FILTERS = ['mp4', 'mkv', 'avi', 'rmvb', 'flv'] as const;
 
 const FOLDER_MODE_STORAGE_KEY = 'smp_library_folder_mode_v1';
 const PAGE_SIZE_STORAGE_KEY = 'smp_library_page_size_v1';
@@ -181,6 +196,9 @@ export const App: React.FC = () => {
   const [searchText, setSearchText] = useState('');
   const [activeSearch, setActiveSearch] = useState('');
   const [searchScope, setSearchScope] = useState<SearchScope>('current');
+  const [searchHistory, setSearchHistory] = useState<string[]>(() => loadSearchHistory());
+  const [searchFocused, setSearchFocused] = useState(false);
+  const [libraryTypeFilter, setLibraryTypeFilter] = useState<LibraryTypeFilter>('all');
   const [folderMode, setFolderMode] = useState<boolean>(() => loadSavedFolderMode());
   const [pageSize, setPageSize] = useState<number>(() => loadSavedPageSize());
   const [currentPage, setCurrentPage] = useState<number>(1);
@@ -537,6 +555,8 @@ export const App: React.FC = () => {
     setSearchText(trimmed);
     setActiveSearch(trimmed);
     setSearchScope(nextScope);
+    setSearchHistory(saveSearchHistoryTerm(trimmed));
+    setSearchFocused(false);
     setTab('library');
     void fetchBrowse({
       serverId: selectedServerId,
@@ -546,6 +566,108 @@ export const App: React.FC = () => {
       scope: nextScope,
     });
   };
+
+  const handleToggleExtChip = (ext: string | null) => {
+    const nextQuery = toggleExtFilterInQuery(searchText || activeSearch, ext);
+    if (!nextQuery.trim()) {
+      handleClearSearch();
+      return;
+    }
+    runSearch(nextQuery);
+  };
+
+  const handleOpenContainingFolder = (item: MediaItem) => {
+    const parentName = extractParentFolderName(item.file_path);
+    setDetailItem(null);
+    setSearchText('');
+    setActiveSearch('');
+    setLibraryTypeFilter('all');
+    setSearchScope('current');
+    setSelectedServerId(item.server_id);
+    setTab('library');
+
+    if (item.server_type === 'samba' || item.server_type === 'webdav') {
+      const parentRel = extractParentRelPath(item.file_path);
+      const parentId = encodeBase64UrlUtf8(parentRel);
+      const label = parentName || '/';
+      setSelectedLibrary(null);
+      setFolderMode(true);
+      const nextTrail =
+        parentId === 'root' ? [] : [{ id: parentId, title: label, serverId: item.server_id }];
+      setParentTrail(nextTrail);
+      void fetchBrowse({
+        serverId: item.server_id,
+        library: null,
+        parent: parentId === 'root' ? null : { id: parentId, serverId: item.server_id },
+        folderMode: true,
+        startIndex: 0,
+      });
+      return;
+    }
+
+    if (item.series_id) {
+      const label = item.series_name || parentName || item.title;
+      setParentTrail([{ id: item.series_id, title: label, serverId: item.server_id }]);
+      void fetchBrowse({
+        serverId: item.server_id,
+        parent: { id: item.series_id, serverId: item.server_id },
+        startIndex: 0,
+      });
+      return;
+    }
+
+    if (parentName) {
+      const matchedLib = libraries.find(
+        (l) =>
+          l.server_id === item.server_id &&
+          l.name.trim().toLowerCase() === parentName.trim().toLowerCase(),
+      );
+      if (matchedLib) {
+        setSelectedLibrary(matchedLib);
+        setParentTrail([]);
+        setFolderMode(true);
+        void fetchBrowse({
+          serverId: item.server_id,
+          library: matchedLib,
+          parent: null,
+          folderMode: true,
+          startIndex: 0,
+        });
+        return;
+      }
+      // Emby / Jellyfin / Plex：用父文件夹名在当前服务器内快速定位同目录文件
+      setFolderMode(true);
+      setParentTrail([]);
+      setSearchText(parentName);
+      setActiveSearch(parentName);
+      setSearchScope('server');
+      void fetchBrowse({
+        serverId: item.server_id,
+        library: null,
+        parent: null,
+        search: parentName,
+        scope: 'server',
+        folderMode: true,
+        startIndex: 0,
+      });
+    }
+  };
+
+  const highlightTerms = useMemo(() => extractHighlightTerms(activeSearch), [activeSearch]);
+  const activeExtFilter = useMemo(
+    () => activeExtFilterInQuery(activeSearch || searchText),
+    [activeSearch, searchText],
+  );
+  const displayedBrowseItems = useMemo(() => {
+    if (libraryTypeFilter === 'all') return browseItems;
+    if (libraryTypeFilter === 'folder') {
+      return browseItems.filter(
+        (it) =>
+          it.item_type === 'folder' || it.item_type === 'series' || it.item_type === 'season',
+      );
+    }
+    return browseItems.filter(isPlayableMediaItem);
+  }, [browseItems, libraryTypeFilter]);
 
   const handleClearSearch = () => {
     setSearchText('');
@@ -1425,6 +1547,8 @@ export const App: React.FC = () => {
                   <input
                     value={searchText}
                     onChange={(e) => setSearchText(e.target.value)}
+                    onFocus={() => setSearchFocused(true)}
+                    onBlur={() => window.setTimeout(() => setSearchFocused(false), 150)}
                     placeholder={t.library.searchPlaceholderScope(activeScopeLabel)}
                     className="smp-input w-full rounded-xl border py-2 pl-9 pr-8 text-xs sm:text-sm focus:outline-none"
                   />
@@ -1437,6 +1561,57 @@ export const App: React.FC = () => {
                     >
                       <X className="h-4 w-4" />
                     </button>
+                  )}
+
+                  {/* 最近搜索历史下拉（纯本地 localStorage，零服务端开销） */}
+                  {searchFocused && searchHistory.length > 0 && (
+                    <div
+                      className="smp-surface absolute left-0 right-0 top-full z-30 mt-1.5 rounded-xl border p-2.5 shadow-xl"
+                      style={{ borderColor: 'var(--smp-border)' }}
+                      onMouseDown={(e) => e.preventDefault()}
+                    >
+                      <div className="mb-1.5 flex items-center justify-between text-[11px] smp-muted">
+                        <span className="inline-flex items-center gap-1 font-medium">
+                          <Clock className="h-3 w-3" />
+                          {locale === 'zh'
+                            ? '最近搜索'
+                            : locale === 'ja'
+                              ? '最近の検索'
+                              : 'Recent searches'}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setSearchHistory(clearSearchHistory())}
+                          className="hover:underline smp-accent-text"
+                        >
+                          {locale === 'zh' ? '清空' : locale === 'ja' ? 'クリア' : 'Clear'}
+                        </button>
+                      </div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {searchHistory.map((term) => (
+                          <span
+                            key={term}
+                            className="smp-surface-2 inline-flex max-w-full items-center gap-1 rounded-full border px-2.5 py-1 text-xs"
+                          >
+                            <button
+                              type="button"
+                              onClick={() => runSearch(term)}
+                              className="max-w-48 truncate hover:underline smp-text-strong"
+                            >
+                              {term}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setSearchHistory(removeSearchHistoryTerm(term))}
+                              className="smp-subtle hover:opacity-100"
+                              aria-label="Remove history item"
+                            >
+                              <X className="h-3 w-3" />
+                            </button>
+                          </span>
+                        ))}
+                      </div>
+                    </div>
                   )}
                 </div>
 
@@ -1491,6 +1666,94 @@ export const App: React.FC = () => {
                   {t.library.searchBtn}
                 </button>
               </form>
+
+              {/* 零硬件开销快捷筛选条：类型过滤 + ext: 格式标签 + 高级语法提示 */}
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <div className="smp-surface-2 inline-flex items-center gap-0.5 rounded-lg border p-0.5">
+                    {(
+                      [
+                        {
+                          id: 'all',
+                          label:
+                            locale === 'zh' ? '全部' : locale === 'ja' ? 'すべて' : 'All',
+                        },
+                        {
+                          id: 'video',
+                          label:
+                            locale === 'zh'
+                              ? '仅视频'
+                              : locale === 'ja'
+                                ? '動画のみ'
+                                : 'Videos',
+                        },
+                        {
+                          id: 'folder',
+                          label:
+                            locale === 'zh'
+                              ? '仅文件夹'
+                              : locale === 'ja'
+                                ? 'フォルダのみ'
+                                : 'Folders',
+                        },
+                      ] as { id: LibraryTypeFilter; label: string }[]
+                    ).map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => setLibraryTypeFilter(opt.id)}
+                        className={`rounded-md px-2 py-0.5 font-medium transition ${
+                          libraryTypeFilter === opt.id
+                            ? 'smp-btn-primary'
+                            : 'smp-muted hover:opacity-100'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+
+                  <span className="smp-subtle hidden sm:inline">|</span>
+
+                  <div className="flex flex-wrap items-center gap-1">
+                    {QUICK_EXT_FILTERS.map((ext) => {
+                      const active = activeExtFilter === ext;
+                      return (
+                        <button
+                          key={ext}
+                          type="button"
+                          onClick={() => handleToggleExtChip(ext)}
+                          className={`rounded-md px-2 py-0.5 font-mono uppercase transition ${
+                            active
+                              ? 'smp-btn-primary'
+                              : 'border smp-btn-ghost smp-muted hover:opacity-100'
+                          }`}
+                          title={`ext:${ext}`}
+                        >
+                          {ext}
+                        </button>
+                      );
+                    })}
+                    {activeExtFilter && (
+                      <button
+                        type="button"
+                        onClick={() => handleToggleExtChip(null)}
+                        className="rounded-md px-1.5 py-0.5 smp-accent-text hover:underline"
+                      >
+                        {locale === 'zh' ? '清除格式' : 'Clear ext'}
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                <span className="smp-subtle hidden md:inline">
+                  {locale === 'zh'
+                    ? '语法：空格多词 · -排除词 · ext:mkv · 简繁互通'
+                    : locale === 'ja'
+                      ? '構文: 複数語 · -除外 · ext:mkv · 簡繁対応'
+                      : 'Tips: multi-word · -exclude · ext:mkv · Simp/Trad CJK'}
+                </span>
+              </div>
 
               {/* 第 1 层：按媒体服务器分组选择 */}
               {servers.length > 0 && (
@@ -1581,14 +1844,27 @@ export const App: React.FC = () => {
               <div className="flex h-48 items-center justify-center">
                 <Loader2 className="h-6 w-6 animate-spin smp-accent-text" />
               </div>
-            ) : browseItems.length === 0 ? (
+            ) : displayedBrowseItems.length === 0 ? (
               <div className="rounded-2xl border p-10 text-center space-y-3 smp-surface smp-muted">
                 <p className="text-sm">
-                  {activeSearch
-                    ? t.library.searchEmptyHint(activeSearch, activeScopeLabel)
-                    : t.home.emptyLibrary}
+                  {libraryTypeFilter !== 'all' && browseItems.length > 0
+                    ? locale === 'zh'
+                      ? '当前页没有符合类型筛选的条目，可切换为「全部」查看。'
+                      : 'No items on this page match the type filter.'
+                    : activeSearch
+                      ? t.library.searchEmptyHint(activeSearch, activeScopeLabel)
+                      : t.home.emptyLibrary}
                 </p>
-                {activeSearch && resolvedSearchScope !== 'all' && (
+                {libraryTypeFilter !== 'all' && browseItems.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setLibraryTypeFilter('all')}
+                    className="smp-btn-primary inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold transition"
+                  >
+                    <span>{locale === 'zh' ? '显示全部类型' : 'Show all types'}</span>
+                  </button>
+                )}
+                {activeSearch && resolvedSearchScope !== 'all' && browseItems.length === 0 && (
                   <button
                     type="button"
                     onClick={() => handleChangeSearchScope('all')}
@@ -1601,13 +1877,15 @@ export const App: React.FC = () => {
               </div>
             ) : viewMode === 'detail' ? (
               <div className="space-y-2.5">
-                {browseItems.map((it) => (
+                {displayedBrowseItems.map((it) => (
                   <MediaListRow
                     key={`${it.server_id}-${it.external_id}`}
                     item={it}
                     serverName={serverNameMap.get(it.server_id)}
+                    highlightTerms={highlightTerms}
                     t={t}
                     onSelect={handleSelectLibraryItem}
+                    onOpenFolder={activeSearch ? handleOpenContainingFolder : undefined}
                     onQuickPlay={(media) =>
                       void handleStartPlay(media, {
                         startPositionSecs: media.resume_position_secs ?? 0,
@@ -1618,25 +1896,29 @@ export const App: React.FC = () => {
               </div>
             ) : viewMode === 'compact' ? (
               <div className="grid grid-cols-3 gap-2.5 sm:grid-cols-4 md:grid-cols-6 lg:grid-cols-7 xl:grid-cols-8 2xl:grid-cols-9">
-                {browseItems.map((it) => (
+                {displayedBrowseItems.map((it) => (
                   <MediaCard
                     key={`${it.server_id}-${it.external_id}`}
                     item={it}
                     serverName={serverNameMap.get(it.server_id)}
                     showPathHint={Boolean(activeSearch) || selectedServerId === null}
+                    highlightTerms={highlightTerms}
                     onSelect={handleSelectLibraryItem}
+                    onOpenFolder={activeSearch ? handleOpenContainingFolder : undefined}
                   />
                 ))}
               </div>
             ) : (
               <div className="grid grid-cols-2 gap-3.5 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 2xl:grid-cols-7">
-                {browseItems.map((it) => (
+                {displayedBrowseItems.map((it) => (
                   <MediaCard
                     key={`${it.server_id}-${it.external_id}`}
                     item={it}
                     serverName={serverNameMap.get(it.server_id)}
                     showPathHint={Boolean(activeSearch) || selectedServerId === null}
+                    highlightTerms={highlightTerms}
                     onSelect={handleSelectLibraryItem}
+                    onOpenFolder={activeSearch ? handleOpenContainingFolder : undefined}
                   />
                 ))}
               </div>

@@ -19,13 +19,31 @@ import type { MediaItem } from '../types';
 import type { Messages } from '../lib/i18n';
 import { api } from '../lib/api';
 import { formatTime } from '../lib/vtt';
+import { extractParentFolderName, splitHighlightSegments } from '../lib/search';
 
 interface MediaListRowProps {
   item: MediaItem;
   serverName?: string;
+  highlightTerms?: string[];
   t: Messages;
   onSelect: (item: MediaItem) => void;
   onQuickPlay?: (item: MediaItem) => void;
+  onOpenFolder?: (item: MediaItem) => void;
+}
+
+function renderHighlighted(text: string, terms?: string[]) {
+  if (!terms || terms.length === 0) return text;
+  const segs = splitHighlightSegments(text, terms);
+  if (segs.length === 1 && !segs[0].hit) return text;
+  return segs.map((seg, i) =>
+    seg.hit ? (
+      <mark key={i} className="rounded bg-amber-400/25 px-0.5 text-inherit font-semibold">
+        {seg.text}
+      </mark>
+    ) : (
+      <React.Fragment key={i}>{seg.text}</React.Fragment>
+    ),
+  );
 }
 
 function formatDateTime(iso?: string | null): string | null {
@@ -64,13 +82,16 @@ function formatResolution(height?: number): string | null {
 export const MediaListRow: React.FC<MediaListRowProps> = ({
   item,
   serverName,
+  highlightTerms,
   t,
   onSelect,
   onQuickPlay,
+  onOpenFolder,
 }) => {
   const [imgFailed, setImgFailed] = useState(false);
 
   const isFolder = item.item_type === 'folder';
+  const parentFolder = extractParentFolderName(item.file_path);
   const isContainer =
     isFolder || item.item_type === 'series' || item.item_type === 'season';
 
@@ -163,7 +184,7 @@ export const MediaListRow: React.FC<MediaListRowProps> = ({
       <div className="min-w-0 flex-1 space-y-1.5">
         <div className="flex flex-wrap items-center gap-2">
           <h3 className="smp-text-strong truncate text-sm sm:text-base font-semibold">
-            {item.title}
+            {renderHighlighted(item.title, highlightTerms)}
           </h3>
           {epBadge && (
             <span className="smp-accent-soft shrink-0 rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold">
@@ -247,13 +268,27 @@ export const MediaListRow: React.FC<MediaListRowProps> = ({
         {(item.series_name || item.overview || item.file_path) && (
           <p className="line-clamp-2 text-xs smp-subtle">
             {item.series_name ? `${item.series_name} · ` : ''}
-            {item.overview || item.file_path}
+            {renderHighlighted(item.overview || item.file_path || '', highlightTerms)}
           </p>
         )}
       </div>
 
       {/* 右侧快捷操作按钮（不折行不挤压） */}
-      <div className="hidden shrink-0 sm:flex items-center">
+      <div className="hidden shrink-0 sm:flex items-center gap-2">
+        {onOpenFolder && !isFolder && parentFolder && (
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              onOpenFolder(item);
+            }}
+            className="smp-btn-ghost inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-xl border px-2.5 py-2 text-xs font-medium transition hover:opacity-100"
+            title={item.file_path ?? parentFolder}
+          >
+            <FolderOpen className="h-3.5 w-3.5 shrink-0 smp-accent-text" />
+            <span>{t.library.openFolder}</span>
+          </button>
+        )}
         <button
           type="button"
           onClick={(e) => {
