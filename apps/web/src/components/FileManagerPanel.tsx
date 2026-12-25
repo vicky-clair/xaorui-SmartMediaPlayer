@@ -427,6 +427,30 @@ export const FileManagerPanel: React.FC<FileManagerPanelProps> = ({
     }
   };
 
+  // 弹窗打开时支持 Esc 快捷键关闭并锁定背后页面滚动
+  const hasOpenModal = Boolean(
+    mkdirOpen || renameTarget || moveTarget || editItem || deleteConfirm,
+  );
+  useEffect(() => {
+    if (!hasOpenModal) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || actionBusy) return;
+      e.preventDefault();
+      setMkdirOpen(false);
+      setRenameTarget(null);
+      setMoveTarget(null);
+      setEditItem(null);
+      setDeleteConfirm(null);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.body.style.overflow = prevOverflow;
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [hasOpenModal, actionBusy]);
+
   const localSegments = localPath ? localPath.split('/').filter(Boolean) : [];
   const filteredLocalEntries = useMemo(() => {
     let list = localEntries;
@@ -540,6 +564,8 @@ export const FileManagerPanel: React.FC<FileManagerPanelProps> = ({
 
       {statusNotice && (
         <div
+          role="status"
+          aria-live="polite"
           className={`flex items-center justify-between rounded-xl border px-4 py-2.5 text-xs ${
             statusNotice.ok
               ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-500'
@@ -547,8 +573,12 @@ export const FileManagerPanel: React.FC<FileManagerPanelProps> = ({
           }`}
         >
           <span>{statusNotice.text}</span>
-          <button onClick={() => setStatusNotice(null)}>
-            <X className="h-3.5 w-3.5" />
+          <button
+            type="button"
+            onClick={() => setStatusNotice(null)}
+            aria-label={t.files.cancel}
+          >
+            <X className="h-3.5 w-3.5" aria-hidden="true" />
           </button>
         </div>
       )}
@@ -1098,6 +1128,9 @@ export const FileManagerPanel: React.FC<FileManagerPanelProps> = ({
       {/* New Folder Modal */}
       {mkdirOpen && (
         <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="smp-fm-mkdir-title"
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-sm"
           onClick={() => setMkdirOpen(false)}
         >
@@ -1106,7 +1139,9 @@ export const FileManagerPanel: React.FC<FileManagerPanelProps> = ({
             onSubmit={handleCreateFolder}
             className="smp-surface w-full max-w-md rounded-2xl border p-5 shadow-2xl space-y-4"
           >
-            <h3 className="text-sm font-semibold smp-text-strong">{t.files.newFolderTitle}</h3>
+            <h3 id="smp-fm-mkdir-title" className="text-sm font-semibold smp-text-strong">
+              {t.files.newFolderTitle}
+            </h3>
             <input
               autoFocus
               required
@@ -1138,6 +1173,9 @@ export const FileManagerPanel: React.FC<FileManagerPanelProps> = ({
       {/* Rename Modal */}
       {renameTarget && (
         <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="smp-fm-rename-title"
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-sm"
           onClick={() => setRenameTarget(null)}
         >
@@ -1146,7 +1184,9 @@ export const FileManagerPanel: React.FC<FileManagerPanelProps> = ({
             onSubmit={handleRenameSubmit}
             className="smp-surface w-full max-w-md rounded-2xl border p-5 shadow-2xl space-y-4"
           >
-            <h3 className="text-sm font-semibold smp-text-strong">{t.files.renameTitle}</h3>
+            <h3 id="smp-fm-rename-title" className="text-sm font-semibold smp-text-strong">
+              {t.files.renameTitle}
+            </h3>
             <input
               autoFocus
               required
@@ -1177,6 +1217,9 @@ export const FileManagerPanel: React.FC<FileManagerPanelProps> = ({
       {/* Move Modal */}
       {moveTarget && (
         <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="smp-fm-move-title"
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-sm"
           onClick={() => setMoveTarget(null)}
         >
@@ -1185,7 +1228,7 @@ export const FileManagerPanel: React.FC<FileManagerPanelProps> = ({
             onSubmit={handleMoveSubmit}
             className="smp-surface w-full max-w-md rounded-2xl border p-5 shadow-2xl space-y-4"
           >
-            <h3 className="text-sm font-semibold smp-text-strong">
+            <h3 id="smp-fm-move-title" className="text-sm font-semibold smp-text-strong">
               {t.files.moveTitle}: <span className="font-mono">{moveTarget.name}</span>
             </h3>
             <div className="space-y-2">
@@ -1239,6 +1282,9 @@ export const FileManagerPanel: React.FC<FileManagerPanelProps> = ({
       {/* Edit Server Metadata Modal */}
       {editItem && (
         <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="smp-fm-edit-title"
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-sm"
           onClick={() => setEditItem(null)}
         >
@@ -1247,7 +1293,9 @@ export const FileManagerPanel: React.FC<FileManagerPanelProps> = ({
             onSubmit={handleSaveMetadata}
             className="smp-surface w-full max-w-lg rounded-2xl border p-5 shadow-2xl space-y-4"
           >
-            <h3 className="text-sm font-semibold smp-text-strong">{t.files.editMetaTitle}</h3>
+            <h3 id="smp-fm-edit-title" className="text-sm font-semibold smp-text-strong">
+              {t.files.editMetaTitle}
+            </h3>
             <div className="space-y-3">
               <div>
                 <label className="mb-1 block text-xs smp-muted">{t.files.metaTitleLabel}</label>
@@ -1300,6 +1348,9 @@ export const FileManagerPanel: React.FC<FileManagerPanelProps> = ({
       {/* Explicit Double-Confirmation Permanent Delete Modal */}
       {deleteConfirm && (
         <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="smp-fm-delete-title"
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm"
           onClick={() => !actionBusy && setDeleteConfirm(null)}
         >
@@ -1308,8 +1359,10 @@ export const FileManagerPanel: React.FC<FileManagerPanelProps> = ({
             className="smp-surface w-full max-w-md rounded-2xl border border-red-500/35 p-6 shadow-2xl space-y-4"
           >
             <div className="flex items-center gap-2.5 text-red-500">
-              <AlertTriangle className="h-5 w-5 shrink-0" />
-              <h3 className="text-sm font-semibold">{t.files.confirmDeleteTitle}</h3>
+              <AlertTriangle className="h-5 w-5 shrink-0" aria-hidden="true" />
+              <h3 id="smp-fm-delete-title" className="text-sm font-semibold">
+                {t.files.confirmDeleteTitle}
+              </h3>
             </div>
             <p className="text-xs leading-relaxed smp-muted">
               {deleteConfirm.kind === 'local'

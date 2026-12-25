@@ -46,6 +46,10 @@ export const ServersPanel: React.FC<ServersPanelProps> = ({ servers, t, onRefres
   const [statusMsg, setStatusMsg] = useState<{ ok: boolean; text: string } | null>(null);
 
   const handleTest = async () => {
+    if (!baseUrl.trim()) {
+      setStatusMsg({ ok: false, text: `${t.servers.serverUrlLabel} is required` });
+      return;
+    }
     setTesting(true);
     setStatusMsg(null);
     try {
@@ -81,6 +85,10 @@ export const ServersPanel: React.FC<ServersPanelProps> = ({ servers, t, onRefres
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!baseUrl.trim()) {
+      setStatusMsg({ ok: false, text: `${t.servers.serverUrlLabel} is required` });
+      return;
+    }
     setSaving(true);
     setStatusMsg(null);
     try {
@@ -235,8 +243,11 @@ export const ServersPanel: React.FC<ServersPanelProps> = ({ servers, t, onRefres
         <form onSubmit={handleCreate} className="space-y-4">
           <div className="grid gap-4 sm:grid-cols-2">
             <div>
-              <label className="mb-1.5 block text-xs smp-muted">{t.servers.serverUrlLabel}</label>
+              <label htmlFor="smp-server-url" className="mb-1.5 block text-xs smp-muted">
+                {t.servers.serverUrlLabel}
+              </label>
               <input
+                id="smp-server-url"
                 required
                 value={baseUrl}
                 onChange={(e) => setBaseUrl(e.target.value)}
@@ -251,16 +262,19 @@ export const ServersPanel: React.FC<ServersPanelProps> = ({ servers, t, onRefres
                           ? t.servers.webdavUrlPlaceholder
                           : t.servers.smbUrlPlaceholder
                 }
-                className="smp-input w-full rounded-lg border px-3 py-2 text-sm focus:outline-none"
+                className="smp-input w-full rounded-lg border px-3 py-2 text-sm"
               />
             </div>
             <div>
-              <label className="mb-1.5 block text-xs smp-muted">{t.servers.displayNameLabel}</label>
+              <label htmlFor="smp-server-name" className="mb-1.5 block text-xs smp-muted">
+                {t.servers.displayNameLabel}
+              </label>
               <input
+                id="smp-server-name"
                 value={name}
                 onChange={(e) => setName(e.target.value)}
                 placeholder={t.servers.displayNamePlaceholder}
-                className="smp-input w-full rounded-lg border px-3 py-2 text-sm focus:outline-none"
+                className="smp-input w-full rounded-lg border px-3 py-2 text-sm"
               />
             </div>
           </div>

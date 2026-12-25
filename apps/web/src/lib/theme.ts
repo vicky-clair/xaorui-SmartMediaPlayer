@@ -51,7 +51,7 @@ export const THEMES: ThemeDef[] = [
     name: { zh: '晴空霜白', en: 'Frost Daylight', ja: 'フロストライト' },
     isLight: true,
     bgSwatch: '#F1F5F9',
-    accentSwatch: '#0284C7',
+    accentSwatch: '#0369A1',
   },
   {
     id: 'warm',

@@ -58,7 +58,7 @@ export const MediaCard: React.FC<MediaCardProps> = ({
       <button
         type="button"
         onClick={() => onSelect(item)}
-        className="flex flex-col text-left focus:outline-none"
+        className="flex flex-col text-left rounded-xl"
       >
         <div className="smp-surface relative aspect-[2/3] w-full overflow-hidden rounded-xl border shadow-md transition-all duration-200 group-hover:-translate-y-1">
           {item.has_poster && !imgFailed ? (
@@ -95,14 +95,14 @@ export const MediaCard: React.FC<MediaCardProps> = ({
           </div>
 
           {durationSecs != null && durationSecs > 0 && (
-            <div className="absolute bottom-2 right-2 rounded bg-black/75 px-1.5 py-0.5 font-mono text-[10px] font-medium text-white backdrop-blur-sm">
+            <div className="smp-tabular absolute bottom-2 right-2 rounded bg-black/75 px-1.5 py-0.5 font-mono text-[10px] font-medium text-white backdrop-blur-sm">
               {formatTime(durationSecs)}
             </div>
           )}
 
           {item.rating != null && item.rating > 0 && (
-            <div className="absolute right-2 top-2 flex items-center gap-1 rounded-md bg-black/70 px-1.5 py-0.5 text-[11px] font-medium text-amber-300 backdrop-blur-sm">
-              <Star className="h-3 w-3 fill-current" />
+            <div className="smp-tabular absolute right-2 top-2 flex items-center gap-1 rounded-md bg-black/70 px-1.5 py-0.5 text-[11px] font-medium text-amber-300 backdrop-blur-sm">
+              <Star className="h-3 w-3 fill-current" aria-hidden="true" />
               {item.rating.toFixed(1)}
             </div>
           )}

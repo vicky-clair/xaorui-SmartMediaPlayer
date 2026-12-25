@@ -24,6 +24,7 @@ import {
   Search,
   Server,
   Settings,
+  SlidersHorizontal,
   Sparkles,
   X,
 } from 'lucide-react';
@@ -198,7 +199,9 @@ export const App: React.FC = () => {
   const [searchScope, setSearchScope] = useState<SearchScope>('current');
   const [searchHistory, setSearchHistory] = useState<string[]>(() => loadSearchHistory());
   const [searchFocused, setSearchFocused] = useState(false);
+  const [filtersOpen, setFiltersOpen] = useState(false);
   const [libraryTypeFilter, setLibraryTypeFilter] = useState<LibraryTypeFilter>('all');
+  const librarySearchInputRef = useRef<HTMLInputElement | null>(null);
   const [folderMode, setFolderMode] = useState<boolean>(() => loadSavedFolderMode());
   const [pageSize, setPageSize] = useState<number>(() => loadSavedPageSize());
   const [currentPage, setCurrentPage] = useState<number>(1);
@@ -658,6 +661,18 @@ export const App: React.FC = () => {
     () => activeExtFilterInQuery(activeSearch || searchText),
     [activeSearch, searchText],
   );
+  const activeFilterCount =
+    (libraryTypeFilter !== 'all' ? 1 : 0) + (activeExtFilter ? 1 : 0);
+  const showFilterBar = filtersOpen || Boolean(activeSearch) || activeFilterCount > 0;
+
+  const handleOpenMobileSearch = () => {
+    setTab('library');
+    setFiltersOpen(true);
+    window.setTimeout(() => {
+      librarySearchInputRef.current?.focus();
+    }, 60);
+  };
+
   const displayedBrowseItems = useMemo(() => {
     if (libraryTypeFilter === 'all') return browseItems;
     if (libraryTypeFilter === 'folder') {
@@ -1087,10 +1102,12 @@ export const App: React.FC = () => {
               </span>
             </button>
 
-            <nav className="hidden items-center gap-1 xl:flex">
+            <nav className="hidden items-center gap-1 xl:flex" aria-label="Main navigation">
               {navItems.map(({ id, label, icon: Icon }) => (
                 <button
                   key={id}
+                  type="button"
+                  aria-current={tab === id ? 'page' : undefined}
                   onClick={() => {
                     setTab(id);
                     if (id === 'library' && browseItems.length === 0 && libraries.length > 0) {
@@ -1101,41 +1118,56 @@ export const App: React.FC = () => {
                     tab === id ? 'smp-accent-soft' : 'smp-muted hover:opacity-100'
                   }`}
                 >
-                  <Icon className="h-3.5 w-3.5 shrink-0" />
+                  <Icon className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                   <span>{label}</span>
                 </button>
               ))}
             </nav>
           </div>
 
-          {/* Right Controls: Search + 6-Theme Swatches + Language + HW Badge */}
+          {/* Right Controls: Non-duplicate Quick Search + Mobile Search + 6-Theme Swatches + Language + HW Badge */}
           <div className="flex items-center gap-2 sm:gap-2.5 shrink-0">
-            {servers.length > 0 && (
-              <form onSubmit={handleHeaderSearchSubmit} className="relative hidden md:block">
-                <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 smp-subtle" />
-                <input
-                  value={searchText}
-                  onChange={(e) => setSearchText(e.target.value)}
-                  placeholder={t.nav.searchPlaceholder}
-                  className="w-36 rounded-full border py-1.5 pl-8 pr-7 text-xs focus:w-52 focus:outline-none transition-all smp-input"
-                />
-                {searchText && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (activeSearch) {
-                        handleClearSearch();
-                      } else {
-                        setSearchText('');
-                      }
-                    }}
-                    className="absolute right-2.5 top-1/2 -translate-y-1/2 smp-subtle hover:opacity-100"
-                    aria-label={t.library.clearSearch}
-                  >
-                    <X className="h-3.5 w-3.5" />
-                  </button>
-                )}
-              </form>
+            {servers.length > 0 && tab !== 'library' && (
+              <>
+                <form onSubmit={handleHeaderSearchSubmit} className="relative hidden md:block">
+                  <Search
+                    aria-hidden="true"
+                    className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 smp-subtle"
+                  />
+                  <input
+                    value={searchText}
+                    onChange={(e) => setSearchText(e.target.value)}
+                    placeholder={t.nav.searchPlaceholder}
+                    aria-label={t.nav.searchPlaceholder}
+                    className="w-36 rounded-full border py-1.5 pl-8 pr-7 text-xs focus:w-52 transition-all smp-input"
+                  />
+                  {searchText && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (activeSearch) {
+                          handleClearSearch();
+                        } else {
+                          setSearchText('');
+                        }
+                      }}
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 smp-subtle hover:opacity-100"
+                      aria-label={t.library.clearSearch}
+                    >
+                      <X className="h-3.5 w-3.5" aria-hidden="true" />
+                    </button>
+                  )}
+                </form>
+                <button
+                  type="button"
+                  onClick={handleOpenMobileSearch}
+                  aria-label={t.library.searchBtn}
+                  title={t.library.searchBtn}
+                  className="flex h-8 w-8 items-center justify-center rounded-full border md:hidden smp-surface smp-muted hover:opacity-100"
+                >
+                  <Search className="h-4 w-4" aria-hidden="true" />
+                </button>
+              </>
             )}
 
             <ThemeLangControls
@@ -1157,13 +1189,16 @@ export const App: React.FC = () => {
         </div>
 
         {/* Clean Scrollable Secondary Nav Strip for <1280px (Tablet / Laptop / Mobile) */}
-        <div
+        <nav
+          aria-label="Mobile navigation"
           className="no-scrollbar flex items-center gap-1.5 overflow-x-auto border-t px-3 py-1.5 sm:px-6 xl:hidden"
           style={{ borderColor: 'var(--smp-border)' }}
         >
           {navItems.map(({ id, label, icon: Icon }) => (
             <button
               key={id}
+              type="button"
+              aria-current={tab === id ? 'page' : undefined}
               onClick={() => {
                 setTab(id);
                 if (id === 'library' && browseItems.length === 0 && libraries.length > 0) {
@@ -1174,16 +1209,16 @@ export const App: React.FC = () => {
                 tab === id ? 'smp-accent-soft' : 'smp-muted'
               }`}
             >
-              <Icon className="h-3.5 w-3.5 shrink-0" />
+              <Icon className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
               <span>{label}</span>
             </button>
           ))}
-        </div>
+        </nav>
       </header>
 
       {/* Toast Error */}
       {toastError && (
-        <div className="mx-auto mt-4 max-w-[1600px] px-3 sm:px-6 lg:px-8">
+        <div role="alert" className="mx-auto mt-4 max-w-[1600px] px-3 sm:px-6 lg:px-8">
           <div className="flex items-center justify-between gap-3 rounded-xl border border-red-500/30 bg-red-500/10 px-4 py-2.5 text-xs text-red-500">
             <span>{toastError}</span>
             <button
@@ -1543,14 +1578,19 @@ export const App: React.FC = () => {
                 className="flex flex-wrap items-center gap-2"
               >
                 <div className="relative min-w-[200px] flex-1">
-                  <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 smp-subtle" />
+                  <Search
+                    aria-hidden="true"
+                    className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 smp-subtle"
+                  />
                   <input
+                    ref={librarySearchInputRef}
                     value={searchText}
                     onChange={(e) => setSearchText(e.target.value)}
                     onFocus={() => setSearchFocused(true)}
                     onBlur={() => window.setTimeout(() => setSearchFocused(false), 150)}
                     placeholder={t.library.searchPlaceholderScope(activeScopeLabel)}
-                    className="smp-input w-full rounded-xl border py-2 pl-9 pr-8 text-xs sm:text-sm focus:outline-none"
+                    aria-label={t.library.searchPlaceholderScope(activeScopeLabel)}
+                    className="smp-input w-full rounded-xl border py-2 pl-9 pr-8 text-xs sm:text-sm"
                   />
                   {(searchText || activeSearch) && (
                     <button
@@ -1665,9 +1705,31 @@ export const App: React.FC = () => {
                 >
                   {t.library.searchBtn}
                 </button>
+
+                <button
+                  type="button"
+                  onClick={() => setFiltersOpen((v) => !v)}
+                  aria-expanded={showFilterBar}
+                  className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl border px-3 py-2 text-xs font-medium transition ${
+                    showFilterBar || activeFilterCount > 0
+                      ? 'smp-accent-soft smp-accent-ring'
+                      : 'smp-btn-ghost'
+                  }`}
+                >
+                  <SlidersHorizontal className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  <span>
+                    {locale === 'zh' ? '筛选' : locale === 'ja' ? '絞り込み' : 'Filters'}
+                  </span>
+                  {activeFilterCount > 0 && (
+                    <span className="smp-btn-primary smp-tabular inline-flex h-4 min-w-4 items-center justify-center rounded-full px-1 text-[10px] font-bold">
+                      {activeFilterCount}
+                    </span>
+                  )}
+                </button>
               </form>
 
-              {/* 零硬件开销快捷筛选条：类型过滤 + ext: 格式标签 + 高级语法提示 */}
+              {/* 零硬件开销快捷筛选条（搜索中或展开筛选时显示，日常浏览保持清爽不臃肿） */}
+              {showFilterBar && (
               <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
                 <div className="flex flex-wrap items-center gap-1.5">
                   <div className="smp-surface-2 inline-flex items-center gap-0.5 rounded-lg border p-0.5">
@@ -1701,6 +1763,7 @@ export const App: React.FC = () => {
                       <button
                         key={opt.id}
                         type="button"
+                        aria-pressed={libraryTypeFilter === opt.id}
                         onClick={() => setLibraryTypeFilter(opt.id)}
                         className={`rounded-md px-2 py-0.5 font-medium transition ${
                           libraryTypeFilter === opt.id
@@ -1722,6 +1785,7 @@ export const App: React.FC = () => {
                         <button
                           key={ext}
                           type="button"
+                          aria-pressed={active}
                           onClick={() => handleToggleExtChip(ext)}
                           className={`rounded-md px-2 py-0.5 font-mono uppercase transition ${
                             active
@@ -1754,6 +1818,7 @@ export const App: React.FC = () => {
                       : 'Tips: multi-word · -exclude · ext:mkv · Simp/Trad CJK'}
                 </span>
               </div>
+              )}
 
               {/* 第 1 层：按媒体服务器分组选择 */}
               {servers.length > 0 && (
@@ -1841,9 +1906,40 @@ export const App: React.FC = () => {
             </div>
 
             {loading ? (
-              <div className="flex h-48 items-center justify-center">
-                <Loader2 className="h-6 w-6 animate-spin smp-accent-text" />
-              </div>
+              viewMode === 'detail' ? (
+                <div className="space-y-2.5" aria-busy="true" aria-label="Loading media list">
+                  {Array.from({ length: 6 }).map((_, idx) => (
+                    <div
+                      key={idx}
+                      className="smp-surface flex items-center gap-4 rounded-xl border p-3"
+                    >
+                      <div className="smp-skeleton h-16 w-12 shrink-0 rounded-lg" />
+                      <div className="flex-1 space-y-2">
+                        <div className="smp-skeleton h-4 w-2/5 rounded" />
+                        <div className="smp-skeleton h-3 w-3/5 rounded" />
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <div
+                  aria-busy="true"
+                  aria-label="Loading media posters"
+                  className={
+                    viewMode === 'compact'
+                      ? 'grid grid-cols-3 gap-2.5 sm:grid-cols-4 md:grid-cols-6 lg:grid-cols-7 xl:grid-cols-8 2xl:grid-cols-9'
+                      : 'grid grid-cols-2 gap-3.5 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 2xl:grid-cols-7'
+                  }
+                >
+                  {Array.from({ length: viewMode === 'compact' ? 18 : 14 }).map((_, idx) => (
+                    <div key={idx} className="space-y-2">
+                      <div className="smp-skeleton aspect-[2/3] w-full rounded-xl border" style={{ borderColor: 'var(--smp-border)' }} />
+                      <div className="smp-skeleton h-3.5 w-4/5 rounded" />
+                      <div className="smp-skeleton h-3 w-2/5 rounded" />
+                    </div>
+                  ))}
+                </div>
+              )
             ) : displayedBrowseItems.length === 0 ? (
               <div className="rounded-2xl border p-10 text-center space-y-3 smp-surface smp-muted">
                 <p className="text-sm">

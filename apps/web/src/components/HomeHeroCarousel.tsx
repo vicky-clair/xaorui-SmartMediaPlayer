@@ -10,6 +10,7 @@ import {
   Film,
   FolderKanban,
   Info,
+  Pause,
   Play,
   Server,
   Sparkles,
@@ -63,9 +64,21 @@ export const HomeHeroCarousel: React.FC<HomeHeroCarouselProps> = ({
   onGoStudio,
 }) => {
   const [activeIdx, setActiveIdx] = useState(0);
-  const [paused, setPaused] = useState(false);
+  const [hoverPaused, setHoverPaused] = useState(false);
+  const [focusPaused, setFocusPaused] = useState(false);
+  const [userPaused, setUserPaused] = useState(false);
+  const [reducedMotion, setReducedMotion] = useState(false);
   const [failedImages, setFailedImages] = useState<Record<string, boolean>>({});
   const touchStartX = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || !window.matchMedia) return;
+    const mq = window.matchMedia('(prefers-reduced-motion: reduce)');
+    const sync = () => setReducedMotion(mq.matches);
+    sync();
+    mq.addEventListener?.('change', sync);
+    return () => mq.removeEventListener?.('change', sync);
+  }, []);
 
   const slides: HeroSlide[] = useMemo(() => {
     const out: HeroSlide[] = [];
@@ -188,14 +201,15 @@ export const HomeHeroCarousel: React.FC<HomeHeroCarouselProps> = ({
 
   const count = slides.length;
   const safeIdx = count > 0 ? activeIdx % count : 0;
+  const effectivePaused = hoverPaused || focusPaused || userPaused || reducedMotion;
 
   useEffect(() => {
-    if (count <= 1 || paused) return;
+    if (count <= 1 || effectivePaused) return;
     const timer = window.setInterval(() => {
       setActiveIdx((prev) => (prev + 1) % count);
     }, 6500);
     return () => window.clearInterval(timer);
-  }, [count, paused]);
+  }, [count, effectivePaused]);
 
   if (count === 0) return null;
   const slide = slides[safeIdx];
@@ -205,8 +219,15 @@ export const HomeHeroCarousel: React.FC<HomeHeroCarouselProps> = ({
 
   return (
     <section
-      onMouseEnter={() => setPaused(true)}
-      onMouseLeave={() => setPaused(false)}
+      aria-roledescription="carousel"
+      onMouseEnter={() => setHoverPaused(true)}
+      onMouseLeave={() => setHoverPaused(false)}
+      onFocusCapture={() => setFocusPaused(true)}
+      onBlurCapture={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+          setFocusPaused(false);
+        }
+      }}
       onTouchStart={(e) => {
         touchStartX.current = e.touches[0]?.clientX ?? null;
       }}
@@ -247,7 +268,7 @@ export const HomeHeroCarousel: React.FC<HomeHeroCarouselProps> = ({
                     }))
                   }
                   className={`h-full w-full object-cover transition-transform duration-[6500ms] ease-out ${
-                    isActive ? 'scale-105' : 'scale-100'
+                    isActive && !reducedMotion ? 'scale-105' : 'scale-100'
                   }`}
                 />
               ) : (
@@ -350,50 +371,70 @@ export const HomeHeroCarousel: React.FC<HomeHeroCarouselProps> = ({
             </div>
           </div>
 
-          {/* Slide Indicators */}
+          {/* Slide Indicators + Pause/Play Control */}
           {count > 1 && (
-            <div className="mt-5 flex items-center justify-between gap-4 sm:mt-0 sm:absolute sm:bottom-6 sm:right-8">
-              <div className="flex items-center gap-1.5">
+            <div className="mt-5 flex items-center justify-between gap-3 sm:mt-0 sm:absolute sm:bottom-5 sm:right-8">
+              <div className="flex items-center gap-0.5">
                 {slides.map((s, idx) => (
                   <button
                     key={s.id}
                     type="button"
                     aria-label={`Slide ${idx + 1}`}
+                    aria-current={idx === safeIdx ? 'true' : undefined}
                     onClick={() => setActiveIdx(idx)}
-                    className={`h-1.5 rounded-full transition-all duration-300 ${
-                      idx === safeIdx ? 'w-7' : 'w-2 bg-white/40 hover:bg-white/70'
-                    }`}
-                    style={
-                      idx === safeIdx ? { backgroundColor: 'var(--smp-accent)' } : undefined
-                    }
-                  />
+                    className="flex items-center justify-center px-1 py-2.5"
+                  >
+                    <span
+                      aria-hidden="true"
+                      className={`block h-1.5 rounded-full transition-all duration-300 ${
+                        idx === safeIdx ? 'w-7' : 'w-2 bg-white/40 hover:bg-white/75'
+                      }`}
+                      style={
+                        idx === safeIdx ? { backgroundColor: 'var(--smp-accent)' } : undefined
+                      }
+                    />
+                  </button>
                 ))}
               </div>
-              <span className="font-mono text-[11px] text-white/65">
+              <button
+                type="button"
+                onClick={() => setUserPaused((v) => !v)}
+                aria-pressed={userPaused}
+                aria-label={userPaused ? 'Resume slideshow' : 'Pause slideshow'}
+                title={userPaused ? 'Resume slideshow' : 'Pause slideshow'}
+                className="flex h-7 w-7 items-center justify-center rounded-full border border-white/20 bg-black/45 text-white/85 backdrop-blur-md transition hover:bg-black/75 hover:text-white"
+              >
+                {userPaused || reducedMotion ? (
+                  <Play className="h-3 w-3 ml-0.5 fill-current" aria-hidden="true" />
+                ) : (
+                  <Pause className="h-3 w-3 fill-current" aria-hidden="true" />
+                )}
+              </button>
+              <span className="smp-tabular font-mono text-[11px] text-white/70">
                 {safeIdx + 1} / {count}
               </span>
             </div>
           )}
         </div>
 
-        {/* Prev / Next Floating Controls */}
+        {/* Prev / Next Floating Controls (reachable via hover, keyboard focus, or touch) */}
         {count > 1 && (
           <>
             <button
               type="button"
               onClick={goPrev}
               aria-label={t.carousel.prevSlide}
-              className="absolute left-3 top-1/2 z-20 hidden h-10 w-10 -translate-y-1/2 items-center justify-center rounded-full border border-white/15 bg-black/45 text-white backdrop-blur-md opacity-0 transition group-hover:opacity-100 hover:bg-black/75 sm:flex"
+              className="absolute left-3 top-1/2 z-20 hidden h-10 w-10 -translate-y-1/2 items-center justify-center rounded-full border border-white/15 bg-black/45 text-white backdrop-blur-md opacity-0 transition group-hover:opacity-100 focus-visible:opacity-100 hover:bg-black/75 sm:flex"
             >
-              <ChevronLeft className="h-5 w-5" />
+              <ChevronLeft className="h-5 w-5" aria-hidden="true" />
             </button>
             <button
               type="button"
               onClick={goNext}
               aria-label={t.carousel.nextSlide}
-              className="absolute right-3 top-1/2 z-20 hidden h-10 w-10 -translate-y-1/2 items-center justify-center rounded-full border border-white/15 bg-black/45 text-white backdrop-blur-md opacity-0 transition group-hover:opacity-100 hover:bg-black/75 sm:flex"
+              className="absolute right-3 top-1/2 z-20 hidden h-10 w-10 -translate-y-1/2 items-center justify-center rounded-full border border-white/15 bg-black/45 text-white backdrop-blur-md opacity-0 transition group-hover:opacity-100 focus-visible:opacity-100 hover:bg-black/75 sm:flex"
             >
-              <ChevronRight className="h-5 w-5" />
+              <ChevronRight className="h-5 w-5" aria-hidden="true" />
             </button>
           </>
         )}

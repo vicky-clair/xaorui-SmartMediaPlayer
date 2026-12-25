@@ -1663,7 +1663,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                   />
                 </div>
 
-                <span className="ml-1 whitespace-nowrap font-mono text-[11px] sm:text-xs text-slate-300">
+                <span className="smp-tabular ml-1 whitespace-nowrap font-mono text-[11px] sm:text-xs text-slate-300">
                   {formatTime(effectiveTime)} <span className="text-slate-500">/</span>{' '}
                   {formatTime(totalDuration)}
                 </span>
@@ -1674,15 +1674,18 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                 {/* Subtitle Popover */}
                 <div className="relative">
                   <button
+                    type="button"
+                    aria-expanded={popover === 'subtitles'}
+                    aria-label={t.player.subtitles}
                     onClick={() => setPopover(popover === 'subtitles' ? 'none' : 'subtitles')}
                     className={`flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-2 py-2 text-xs font-medium transition ${
                       selectedSubIdx != null
-                        ? 'bg-sky-500/20 text-sky-300'
+                        ? 'smp-accent-soft'
                         : 'text-slate-200 hover:bg-white/10'
                     }`}
                     title={`${t.player.subtitles} (C)`}
                   >
-                    <Captions className="h-4 w-4 shrink-0" />
+                    <Captions className="h-4 w-4 shrink-0" aria-hidden="true" />
                     <span className="hidden xl:inline">{t.player.subtitles}</span>
                   </button>
 
@@ -1690,14 +1693,15 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                     <div className="absolute bottom-12 right-0 z-30 w-72 max-w-[calc(100vw-2rem)] rounded-xl border border-white/15 bg-[#10141F]/95 p-3 shadow-2xl backdrop-blur-md">
                       <div className="mb-2 flex items-center justify-between text-xs font-semibold text-white">
                         <span>{t.player.subtitleTracks}</span>
-                        {subLoading && <Loader2 className="h-3.5 w-3.5 animate-spin text-sky-400" />}
+                        {subLoading && <Loader2 className="h-3.5 w-3.5 animate-spin smp-accent-text" />}
                       </div>
                       <div className="max-h-40 space-y-1 overflow-y-auto">
                         <button
+                          type="button"
                           onClick={() => handleSelectSubtitle(null)}
                           className={`w-full rounded-lg px-2.5 py-1.5 text-left text-xs transition ${
                             selectedSubIdx == null
-                              ? 'bg-sky-500/25 text-sky-200'
+                              ? 'smp-accent-soft font-medium'
                               : 'text-slate-300 hover:bg-white/10'
                           }`}
                         >
@@ -1705,11 +1709,12 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                         </button>
                         {session.subtitles.map((s) => (
                           <button
+                            type="button"
                             key={s.stream_index}
                             onClick={() => handleSelectSubtitle(s.stream_index)}
                             className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-xs transition ${
                               selectedSubIdx === s.stream_index
-                                ? 'bg-sky-500/25 text-sky-200'
+                                ? 'smp-accent-soft font-medium'
                                 : 'text-slate-300 hover:bg-white/10'
                             }`}
                           >
@@ -1729,19 +1734,22 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                           <span className="text-slate-400">{t.player.subOffset}</span>
                           <div className="flex items-center gap-1.5">
                             <button
+                              type="button"
                               onClick={() => setSubOffset((o) => Number((o - 0.25).toFixed(2)))}
                               className="rounded bg-white/10 px-2 py-0.5 hover:bg-white/20"
                             >
                               -0.25s
                             </button>
                             <button
+                              type="button"
                               onClick={() => setSubOffset(0)}
-                              className="min-w-12 text-center font-mono text-sky-300"
+                              className="smp-tabular min-w-12 text-center font-mono smp-accent-text"
                               title={t.player.subOffsetReset}
                             >
                               {subOffset >= 0 ? `+${subOffset}s` : `${subOffset}s`}
                             </button>
                             <button
+                              type="button"
                               onClick={() => setSubOffset((o) => Number((o + 0.25).toFixed(2)))}
                               className="rounded bg-white/10 px-2 py-0.5 hover:bg-white/20"
                             >
@@ -1753,13 +1761,15 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                           <span className="text-slate-400">{t.player.subFontSize}</span>
                           <div className="flex items-center gap-1.5">
                             <button
+                              type="button"
                               onClick={() => setSubFontSize((s) => Math.max(14, s - 2))}
                               className="rounded bg-white/10 px-2 py-0.5 hover:bg-white/20"
                             >
                               A-
                             </button>
-                            <span className="min-w-10 text-center font-mono">{subFontSize}px</span>
+                            <span className="smp-tabular min-w-10 text-center font-mono">{subFontSize}px</span>
                             <button
+                              type="button"
                               onClick={() => setSubFontSize((s) => Math.min(40, s + 2))}
                               className="rounded bg-white/10 px-2 py-0.5 hover:bg-white/20"
                             >
@@ -1771,20 +1781,24 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                           <span className="text-slate-400">{t.player.subDisplayMode}</span>
                           <div className="flex items-center gap-1">
                             <button
+                              type="button"
+                              aria-pressed={!subCompact}
                               onClick={() => setSubCompact(false)}
                               className={`whitespace-nowrap rounded px-2 py-0.5 text-[11px] transition ${
                                 !subCompact
-                                  ? 'bg-sky-500/25 text-sky-200'
+                                  ? 'smp-accent-soft font-medium'
                                   : 'bg-white/10 text-slate-300 hover:bg-white/20'
                               }`}
                             >
                               {t.player.subModeFull}
                             </button>
                             <button
+                              type="button"
+                              aria-pressed={subCompact}
                               onClick={() => setSubCompact(true)}
                               className={`whitespace-nowrap rounded px-2 py-0.5 text-[11px] transition ${
                                 subCompact
-                                  ? 'bg-sky-500/25 text-sky-200'
+                                  ? 'smp-accent-soft font-medium'
                                   : 'bg-white/10 text-slate-300 hover:bg-white/20'
                               }`}
                             >
@@ -1801,11 +1815,14 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                 {session.audio_tracks.length > 0 && (
                   <div className="relative">
                     <button
+                      type="button"
+                      aria-expanded={popover === 'audio'}
+                      aria-label={t.player.audioSelect}
                       onClick={() => setPopover(popover === 'audio' ? 'none' : 'audio')}
                       className="flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-2 py-2 text-xs font-medium text-slate-200 hover:bg-white/10 transition"
                       title={t.player.audioSelect}
                     >
-                      <AudioLines className="h-4 w-4 shrink-0" />
+                      <AudioLines className="h-4 w-4 shrink-0" aria-hidden="true" />
                       <span className="hidden xl:inline">{t.player.audio}</span>
                     </button>
                     {popover === 'audio' && (
@@ -1816,6 +1833,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                         <div className="space-y-1">
                           {session.audio_tracks.map((a) => (
                             <button
+                              type="button"
                               key={a.index}
                               onClick={() => {
                                 setPopover('none');
@@ -1823,7 +1841,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                               }}
                               className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-xs transition ${
                                 session.decision.selected_audio_stream_index === a.index
-                                  ? 'bg-sky-500/25 text-sky-200'
+                                  ? 'smp-accent-soft font-medium'
                                   : 'text-slate-300 hover:bg-white/10'
                               }`}
                             >
@@ -1844,17 +1862,21 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                 {/* Playback Speed */}
                 <div className="relative">
                   <button
+                    type="button"
+                    aria-expanded={popover === 'speed'}
+                    aria-label={t.player.speed}
                     onClick={() => setPopover(popover === 'speed' ? 'none' : 'speed')}
                     className="flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg px-2 py-2 text-xs font-medium text-slate-200 hover:bg-white/10 transition"
                     title={t.player.speed}
                   >
-                    <Gauge className="h-4 w-4 shrink-0" />
-                    <span>{speed}x</span>
+                    <Gauge className="h-4 w-4 shrink-0" aria-hidden="true" />
+                    <span className="smp-tabular">{speed}x</span>
                   </button>
                   {popover === 'speed' && (
                     <div className="absolute bottom-12 right-0 z-30 w-36 rounded-xl border border-white/15 bg-[#10141F]/95 p-2 shadow-2xl backdrop-blur-md">
                       {SPEEDS.map((sp) => (
                         <button
+                          type="button"
                           key={sp}
                           onClick={() => {
                             setSpeed(sp);
@@ -1864,7 +1886,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                           }}
                           className={`w-full whitespace-nowrap rounded-lg px-2.5 py-1.5 text-left text-xs transition ${
                             speed === sp
-                              ? 'bg-sky-500/25 text-sky-200'
+                              ? 'smp-accent-soft font-medium'
                               : 'text-slate-300 hover:bg-white/10'
                           }`}
                         >
@@ -1879,11 +1901,14 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                 {session.server_id !== 'fframes-studio' && (
                   <div className="relative">
                     <button
+                      type="button"
+                      aria-expanded={popover === 'quality'}
+                      aria-label={t.player.qualityMode}
                       onClick={() => setPopover(popover === 'quality' ? 'none' : 'quality')}
                       className="flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-2 py-2 text-xs font-medium text-slate-200 hover:bg-white/10 transition"
                       title={t.player.qualityMode}
                     >
-                      <Settings2 className="h-4 w-4 shrink-0" />
+                      <Settings2 className="h-4 w-4 shrink-0" aria-hidden="true" />
                       <span className="hidden xl:inline">{t.player.quality}</span>
                     </button>
                     {popover === 'quality' && (
@@ -1894,11 +1919,12 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                         <div className="space-y-1">
                           {qualityOptions.map((q) => (
                             <button
+                              type="button"
                               key={q.id}
                               onClick={() => handleSelectQuality(q.id)}
                               className={`w-full whitespace-nowrap rounded-lg px-2.5 py-1.5 text-left text-xs transition ${
                                 selectedQuality === q.id
-                                  ? 'bg-sky-500/25 text-sky-200'
+                                  ? 'smp-accent-soft font-medium'
                                   : 'text-slate-300 hover:bg-white/10'
                               }`}
                             >
@@ -1914,15 +1940,18 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                 {/* Mainstream Playback Settings Popover (Aspect, Loop, Mirror, Picture Adjust) */}
                 <div className="relative">
                   <button
+                    type="button"
+                    aria-expanded={popover === 'settings'}
+                    aria-label={t.player.playerSettings}
                     onClick={() => setPopover(popover === 'settings' ? 'none' : 'settings')}
                     className={`flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg p-2 text-xs font-medium transition ${
                       popover === 'settings' || loop || mirror || hasCustomFilter || fitMode !== 'contain'
-                        ? 'bg-sky-500/20 text-sky-300'
+                        ? 'smp-accent-soft'
                         : 'text-slate-200 hover:bg-white/10'
                     }`}
                     title={t.player.playerSettings}
                   >
-                    <SlidersHorizontal className="h-4 w-4 shrink-0" />
+                    <SlidersHorizontal className="h-4 w-4 shrink-0" aria-hidden="true" />
                   </button>
 
                   {popover === 'settings' && (
@@ -1930,10 +1959,11 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                       <div className="flex items-center justify-between border-b border-white/10 pb-2">
                         <span className="font-semibold text-white">{t.player.playerSettings}</span>
                         <button
+                          type="button"
                           onClick={resetPicture}
-                          className="flex items-center gap-1 whitespace-nowrap text-[11px] text-sky-300 hover:underline"
+                          className="flex items-center gap-1 whitespace-nowrap text-[11px] smp-accent-text hover:underline"
                         >
-                          <RotateCcw className="h-3 w-3" />
+                          <RotateCcw className="h-3 w-3" aria-hidden="true" />
                           {t.player.resetAdjust}
                         </button>
                       </div>
@@ -1952,14 +1982,16 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                             ] as const
                           ).map((opt) => (
                             <button
+                              type="button"
                               key={opt.id}
+                              aria-pressed={fitMode === opt.id}
                               onClick={() => {
                                 setFitMode(opt.id);
                                 showOsd(opt.label);
                               }}
                               className={`whitespace-nowrap rounded-lg px-2 py-1.5 text-[11px] font-medium transition ${
                                 fitMode === opt.id
-                                  ? 'bg-sky-500/25 text-sky-200 border border-sky-400/40'
+                                  ? 'smp-accent-soft border smp-accent-ring'
                                   : 'bg-white/5 text-slate-300 hover:bg-white/10'
                               }`}
                             >
@@ -1984,7 +2016,9 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                             ] as { id: EndBehavior; label: string }[]
                           ).map((opt) => (
                             <button
+                              type="button"
                               key={opt.id}
+                              aria-pressed={endBehavior === opt.id}
                               onClick={() => {
                                 setEndBehavior(opt.id);
                                 setLoop(opt.id === 'replay');
@@ -1992,7 +2026,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                               }}
                               className={`whitespace-nowrap rounded-lg px-2 py-1.5 text-[11px] font-medium transition ${
                                 endBehavior === opt.id
-                                  ? 'bg-sky-500/25 text-sky-200 border border-sky-400/40'
+                                  ? 'smp-accent-soft border smp-accent-ring'
                                   : 'bg-white/5 text-slate-300 hover:bg-white/10'
                               }`}
                             >
@@ -2005,6 +2039,8 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                       {/* Loop & Mirror Toggles */}
                       <div className="grid grid-cols-2 gap-1.5">
                         <button
+                          type="button"
+                          aria-pressed={loop}
                           onClick={() =>
                             setLoop((v) => {
                               const next = !v;
@@ -2015,22 +2051,24 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                           }
                           className={`flex items-center justify-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 py-1.5 text-[11px] font-medium transition ${
                             loop
-                              ? 'bg-sky-500/25 text-sky-200 border border-sky-400/40'
+                              ? 'smp-accent-soft border smp-accent-ring'
                               : 'bg-white/5 text-slate-300 hover:bg-white/10'
                           }`}
                         >
-                          <Repeat className="h-3.5 w-3.5 shrink-0" />
+                          <Repeat className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                           {t.player.loopPlay.split(' ')[0]}: {loop ? t.player.on : t.player.off}
                         </button>
                         <button
+                          type="button"
+                          aria-pressed={mirror}
                           onClick={() => setMirror((v) => !v)}
                           className={`flex items-center justify-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 py-1.5 text-[11px] font-medium transition ${
                             mirror
-                              ? 'bg-sky-500/25 text-sky-200 border border-sky-400/40'
+                              ? 'smp-accent-soft border smp-accent-ring'
                               : 'bg-white/5 text-slate-300 hover:bg-white/10'
                           }`}
                         >
-                          <FlipHorizontal2 className="h-3.5 w-3.5 shrink-0" />
+                          <FlipHorizontal2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                           {t.player.mirrorFlip}
                         </button>
                       </div>
@@ -2051,7 +2089,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                             className="flex-1 cursor-pointer"
                             style={{ accentColor: 'var(--smp-accent)' }}
                           />
-                          <span className="w-9 text-right font-mono text-[10px] text-slate-400">
+                          <span className="smp-tabular w-9 text-right font-mono text-[10px] text-slate-400">
                             {brightness}%
                           </span>
                         </label>
@@ -2068,7 +2106,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                             className="flex-1 cursor-pointer"
                             style={{ accentColor: 'var(--smp-accent)' }}
                           />
-                          <span className="w-9 text-right font-mono text-[10px] text-slate-400">
+                          <span className="smp-tabular w-9 text-right font-mono text-[10px] text-slate-400">
                             {contrast}%
                           </span>
                         </label>
@@ -2085,7 +2123,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                             className="flex-1 cursor-pointer"
                             style={{ accentColor: 'var(--smp-accent)' }}
                           />
-                          <span className="w-9 text-right font-mono text-[10px] text-slate-400">
+                          <span className="smp-tabular w-9 text-right font-mono text-[10px] text-slate-400">
                             {saturation}%
                           </span>
                         </label>
@@ -2099,32 +2137,39 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
 
                 {/* Picture-in-Picture */}
                 <button
+                  type="button"
                   onClick={togglePiP}
+                  aria-label={t.player.pip}
                   className="hidden sm:flex shrink-0 rounded-lg p-2 text-slate-200 hover:bg-white/10 transition"
                   title={t.player.pip}
                 >
-                  <PictureInPicture2 className="h-4 w-4" />
+                  <PictureInPicture2 className="h-4 w-4" aria-hidden="true" />
                 </button>
 
                 {/* Theater Mode (影院模式) */}
                 <button
+                  type="button"
                   onClick={toggleTheaterMode}
+                  aria-pressed={isTheater}
+                  aria-label={isTheater ? t.player.exitTheaterMode : t.player.theaterMode}
                   className={`flex shrink-0 rounded-lg p-2 transition ${
                     isTheater
-                      ? 'bg-sky-500/25 text-sky-300'
+                      ? 'smp-accent-soft'
                       : 'text-slate-200 hover:bg-white/10'
                   }`}
                   title={isTheater ? t.player.exitTheaterMode : t.player.theaterMode}
                 >
-                  <RectangleHorizontal className="h-4 w-4" />
+                  <RectangleHorizontal className="h-4 w-4" aria-hidden="true" />
                 </button>
 
                 {/* Web Fullscreen (网页全屏) */}
                 <button
+                  type="button"
                   onClick={toggleWebFullscreen}
+                  aria-pressed={displayMode === 'web_fullscreen' && !isNativeFullscreen}
                   className={`flex shrink-0 rounded-lg p-2 transition ${
                     displayMode === 'web_fullscreen' && !isNativeFullscreen
-                      ? 'bg-sky-500/25 text-sky-300'
+                      ? 'smp-accent-soft'
                       : 'text-slate-200 hover:bg-white/10'
                   }`}
                   title={

@@ -62,6 +62,22 @@ export const MediaDetailModal: React.FC<MediaDetailModalProps> = ({
     };
   }, [item.server_id, item.external_id]);
 
+  useEffect(() => {
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.body.style.overflow = prevOverflow;
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [onClose]);
+
   const source = detail.media_sources[0];
   const video = source?.video_streams[0];
   const isContainerItem =
@@ -73,6 +89,9 @@ export const MediaDetailModal: React.FC<MediaDetailModalProps> = ({
   return (
     <div
       className="fixed inset-0 z-40 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="smp-media-detail-title"
       onClick={onClose}
     >
       <div
@@ -80,7 +99,7 @@ export const MediaDetailModal: React.FC<MediaDetailModalProps> = ({
         className="smp-surface relative max-h-[90vh] w-full max-w-3xl overflow-y-auto rounded-2xl border shadow-2xl"
       >
         <div
-          className="relative h-56 w-full overflow-hidden"
+          className="relative h-44 sm:h-56 w-full overflow-hidden"
           style={{ backgroundColor: 'var(--smp-surface-2)' }}
         >
           {detail.has_backdrop && (
@@ -98,16 +117,18 @@ export const MediaDetailModal: React.FC<MediaDetailModalProps> = ({
             }}
           />
           <button
+            type="button"
             onClick={onClose}
+            aria-label={t.nav.close}
             className="absolute right-4 top-4 flex h-9 w-9 items-center justify-center rounded-full bg-black/55 text-white hover:bg-black/80 transition"
           >
-            <X className="h-4 w-4" />
+            <X className="h-4 w-4" aria-hidden="true" />
           </button>
         </div>
 
-        <div className="-mt-16 relative px-6 pb-6">
-          <div className="flex flex-col gap-5 sm:flex-row">
-            <div className="smp-surface-2 h-44 w-30 shrink-0 overflow-hidden rounded-xl border shadow-xl">
+        <div className="-mt-12 sm:-mt-16 relative px-5 sm:px-6 pb-6">
+          <div className="flex flex-col gap-4 sm:gap-5 sm:flex-row">
+            <div className="smp-surface-2 h-36 w-24 sm:h-44 sm:w-30 shrink-0 overflow-hidden rounded-xl border shadow-xl">
               {detail.has_poster ? (
                 <img
                   src={api.imageUrl(detail.server_id, detail.external_id, 'poster')}
@@ -116,13 +137,15 @@ export const MediaDetailModal: React.FC<MediaDetailModalProps> = ({
                 />
               ) : (
                 <div className="flex h-full w-full items-center justify-center">
-                  <Film className="h-8 w-8 smp-subtle" />
+                  <Film className="h-8 w-8 smp-subtle" aria-hidden="true" />
                 </div>
               )}
             </div>
 
-            <div className="flex-1 min-w-0 pt-2">
-              <h2 className="smp-text-strong text-2xl font-bold">{detail.title}</h2>
+            <div className="flex-1 min-w-0 pt-1 sm:pt-2">
+              <h2 id="smp-media-detail-title" className="smp-text-strong text-xl sm:text-2xl font-bold">
+                {detail.title}
+              </h2>
               <div className="mt-1.5 flex flex-wrap items-center gap-2.5 text-xs smp-muted">
                 {detail.year && <span>{detail.year}</span>}
                 {detail.runtime_secs != null && detail.runtime_secs > 0 && (

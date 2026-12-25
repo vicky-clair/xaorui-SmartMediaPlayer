@@ -104,7 +104,10 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
   return (
     <div className="mx-auto max-w-4xl space-y-6">
       {errorMsg && (
-        <div className="rounded-xl border border-red-500/30 bg-red-500/10 px-4 py-2.5 text-xs text-red-400">
+        <div
+          role="alert"
+          className="rounded-xl border border-red-500/30 bg-red-500/10 px-4 py-2.5 text-xs text-red-400"
+        >
           {errorMsg}
         </div>
       )}
@@ -113,8 +116,8 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
         <div className="mb-4 flex items-center justify-between">
           <h2 className="text-base font-semibold smp-text-strong">{t.settings.prefsTitle}</h2>
           {savedNotice && (
-            <span className="flex items-center gap-1 text-xs text-emerald-500">
-              <CheckCircle2 className="h-3.5 w-3.5" />
+            <span role="status" aria-live="polite" className="flex items-center gap-1 text-xs text-emerald-500">
+              <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
               {t.settings.savedNotice}
             </span>
           )}
@@ -152,22 +155,28 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
             />
           </label>
           <div className="flex items-center justify-between rounded-xl border px-4 py-3 text-sm smp-surface-2">
-            <span className="smp-text-strong">{t.settings.defaultSubSize}</span>
+            <label htmlFor="smp-set-subsize" className="smp-text-strong">
+              {t.settings.defaultSubSize}
+            </label>
             <input
+              id="smp-set-subsize"
               type="number"
               min={14}
               max={40}
               value={form.subtitle_font_size}
               onChange={(e) => setForm({ ...form, subtitle_font_size: Number(e.target.value) })}
-              className="w-20 rounded-lg border px-2 py-1 text-right font-mono text-xs focus:outline-none smp-input"
+              className="smp-tabular w-20 rounded-lg border px-2 py-1 text-right font-mono text-xs smp-input"
             />
           </div>
           <div className="flex items-center justify-between rounded-xl border px-4 py-3 text-sm smp-surface-2">
-            <span className="smp-text-strong">{t.settings.maxTranscodeHeight}</span>
+            <label htmlFor="smp-set-height" className="smp-text-strong">
+              {t.settings.maxTranscodeHeight}
+            </label>
             <select
+              id="smp-set-height"
               value={form.max_transcode_height}
               onChange={(e) => setForm({ ...form, max_transcode_height: Number(e.target.value) })}
-              className="rounded-lg border px-2 py-1 text-xs focus:outline-none smp-input"
+              className="rounded-lg border px-2 py-1 text-xs smp-input"
             >
               <option value={2160}>2160p (4K)</option>
               <option value={1080}>1080p</option>
@@ -176,8 +185,11 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
             </select>
           </div>
           <div className="flex items-center justify-between rounded-xl border px-4 py-3 text-sm smp-surface-2">
-            <span className="smp-text-strong">{t.settings.maxBitrateKbps}</span>
+            <label htmlFor="smp-set-bitrate" className="smp-text-strong">
+              {t.settings.maxBitrateKbps}
+            </label>
             <input
+              id="smp-set-bitrate"
               type="number"
               min={1000}
               max={25000}
@@ -186,7 +198,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
               onChange={(e) =>
                 setForm({ ...form, max_video_bitrate_kbps: Number(e.target.value) })
               }
-              className="w-24 rounded-lg border px-2 py-1 text-right font-mono text-xs focus:outline-none smp-input"
+              className="smp-tabular w-24 rounded-lg border px-2 py-1 text-right font-mono text-xs smp-input"
             />
           </div>
         </div>

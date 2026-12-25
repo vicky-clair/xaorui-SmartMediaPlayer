@@ -3,7 +3,7 @@
  * 仅在服务端配置了 `SMP_ADMIN_TOKEN` 且接口返回 401 时触发，
  * 登录成功后由后端下发 `HttpOnly; SameSite=Strict` 会话 Cookie。
  */
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Loader2, Lock } from 'lucide-react';
 import { api } from '../lib/api';
 import type { Locale } from '../lib/i18n';
@@ -56,6 +56,14 @@ export const AdminUnlockModal: React.FC<Props> = ({ locale, onUnlocked }) => {
   const [error, setError] = useState<string | null>(null);
   const copy = LABELS[locale];
 
+  useEffect(() => {
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    return () => {
+      document.body.style.overflow = prevOverflow;
+    };
+  }, []);
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     const trimmed = token.trim();
@@ -74,27 +82,40 @@ export const AdminUnlockModal: React.FC<Props> = ({ locale, onUnlocked }) => {
   };
 
   return (
-    <div className="fixed inset-0 z-[70] flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm">
+    <div
+      className="fixed inset-0 z-[70] flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="smp-admin-unlock-title"
+    >
       <form
         onSubmit={handleSubmit}
         className="w-full max-w-md rounded-2xl border p-6 shadow-2xl smp-surface"
       >
         <div className="mb-3 flex items-center gap-2.5">
           <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-amber-500/15 text-amber-400">
-            <Lock className="h-5 w-5" />
+            <Lock className="h-5 w-5" aria-hidden="true" />
           </div>
-          <h2 className="text-base font-semibold smp-text-strong">{copy.title}</h2>
+          <h2 id="smp-admin-unlock-title" className="text-base font-semibold smp-text-strong">
+            {copy.title}
+          </h2>
         </div>
         <p className="mb-4 text-xs leading-relaxed smp-muted">{copy.desc}</p>
         <input
           type="password"
           autoFocus
+          autoComplete="current-password"
+          aria-label={copy.placeholder}
           value={token}
           onChange={(e) => setToken(e.target.value)}
           placeholder={copy.placeholder}
-          className="smp-input mb-3 w-full rounded-xl border px-3.5 py-2.5 text-sm outline-none"
+          className="smp-input mb-3 w-full rounded-xl border px-3.5 py-2.5 text-sm"
         />
-        {error && <p className="mb-3 text-xs text-rose-400">{error}</p>}
+        {error && (
+          <p role="alert" className="mb-3 text-xs text-rose-400">
+            {error}
+          </p>
+        )}
         <button
           type="submit"
           disabled={!token.trim() || submitting}

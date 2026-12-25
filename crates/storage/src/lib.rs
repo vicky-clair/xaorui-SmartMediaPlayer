@@ -297,6 +297,29 @@ impl Storage {
         Ok(())
     }
 
+    /// 服务启动时将上次进程退出/重启前遗留的 `preparing`/`running` 转码审计记录归档为 `expired`，
+    /// 避免历史记录永久停留在运行中（不影响任何已完成/已取消/已失败的历史记录）。
+    pub async fn expire_stale_transcode_jobs(&self) -> AppResult<u64> {
+        let now = Utc::now().to_rfc3339();
+        let res = sqlx::query(
+            r#"
+            UPDATE transcode_jobs
+            SET status = 'expired',
+                error_details = COALESCE(
+                    NULLIF(error_details, ''),
+                    'archived on server startup after previous process restart'
+                ),
+                updated_at = ?1
+            WHERE status IN ('preparing', 'running')
+            "#,
+        )
+        .bind(&now)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| AppError::Storage(format!("failed to expire stale transcode jobs: {e}")))?;
+        Ok(res.rows_affected())
+    }
+
     pub async fn record_playback_history(&self, entry: &PlaybackHistoryEntry) -> AppResult<()> {
         sqlx::query(
             r#"
@@ -615,5 +638,33 @@ mod tests {
         let st: String = row.get("status");
         assert_eq!(dm, "hybrid_cpu_decode");
         assert_eq!(st, "running");
+
+        // 启动时归档上次重启遗留的 running/preparing 记录为 expired，已完成/取消记录保持不变
+        let mut completed_job = job.clone();
+        completed_job.job_id = Uuid::new_v4();
+        completed_job.status = TranscodeStatus::Completed;
+        storage.upsert_transcode_job(&completed_job).await.unwrap();
+
+        let expired_count = storage.expire_stale_transcode_jobs().await.unwrap();
+        assert_eq!(expired_count, 1);
+
+        let st_after: String =
+            sqlx::query_scalar("SELECT status FROM transcode_jobs WHERE job_id = ?1")
+                .bind(job.job_id.to_string())
+                .fetch_one(&storage.pool)
+                .await
+                .unwrap();
+        assert_eq!(st_after, "expired");
+
+        let st_completed: String =
+            sqlx::query_scalar("SELECT status FROM transcode_jobs WHERE job_id = ?1")
+                .bind(completed_job.job_id.to_string())
+                .fetch_one(&storage.pool)
+                .await
+                .unwrap();
+        assert_eq!(st_completed, "completed");
+
+        // 幂等性：再次执行影响行数为 0
+        assert_eq!(storage.expire_stale_transcode_jobs().await.unwrap(), 0);
     }
 }

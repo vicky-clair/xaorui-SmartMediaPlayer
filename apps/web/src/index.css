@@ -1,5 +1,12 @@
 @import "tailwindcss";
 
+:root {
+  --smp-z-sticky: 30;
+  --smp-z-modal: 40;
+  --smp-z-player: 50;
+  --smp-z-auth: 70;
+}
+
 :root,
 [data-theme="midnight"] {
   --smp-bg: #090b10;
@@ -12,13 +19,17 @@
   --smp-text: #f1f5f9;
   --smp-text-strong: #ffffff;
   --smp-muted: #94a3b8;
-  --smp-subtle: #64748b;
+  --smp-subtle: #8091a8;
   --smp-hover: rgba(255, 255, 255, 0.08);
   --smp-pill-bg: rgba(255, 255, 255, 0.06);
   --smp-accent: #38bdf8;
   --smp-accent-hover: #7dd3fc;
   --smp-accent-fg: #090b10;
   --smp-accent-soft: rgba(56, 189, 248, 0.16);
+  --smp-success: #34d399;
+  --smp-warning: #fbbf24;
+  --smp-danger: #f87171;
+  --smp-focus: #38bdf8;
 }
 
 [data-theme="oled"] {
@@ -32,13 +43,17 @@
   --smp-text: #f1f5f9;
   --smp-text-strong: #ffffff;
   --smp-muted: #94a3b8;
-  --smp-subtle: #64748b;
+  --smp-subtle: #7e8fa6;
   --smp-hover: rgba(255, 255, 255, 0.09);
   --smp-pill-bg: rgba(255, 255, 255, 0.07);
   --smp-accent: #60a5fa;
   --smp-accent-hover: #93c5fd;
   --smp-accent-fg: #030712;
   --smp-accent-soft: rgba(96, 165, 250, 0.16);
+  --smp-success: #34d399;
+  --smp-warning: #fbbf24;
+  --smp-danger: #f87171;
+  --smp-focus: #60a5fa;
 }
 
 [data-theme="forest"] {
@@ -52,13 +67,17 @@
   --smp-text: #ecfdf5;
   --smp-text-strong: #ffffff;
   --smp-muted: #94b8ac;
-  --smp-subtle: #5f8678;
+  --smp-subtle: #74a191;
   --smp-hover: rgba(52, 211, 153, 0.11);
   --smp-pill-bg: rgba(52, 211, 153, 0.08);
   --smp-accent: #34d399;
   --smp-accent-hover: #6ee7b7;
   --smp-accent-fg: #042016;
   --smp-accent-soft: rgba(52, 211, 153, 0.16);
+  --smp-success: #34d399;
+  --smp-warning: #fbbf24;
+  --smp-danger: #f87171;
+  --smp-focus: #34d399;
 }
 
 [data-theme="violet"] {
@@ -72,18 +91,22 @@
   --smp-text: #f5f3ff;
   --smp-text-strong: #ffffff;
   --smp-muted: #a89ec9;
-  --smp-subtle: #786ca0;
+  --smp-subtle: #9286ba;
   --smp-hover: rgba(167, 139, 250, 0.12);
   --smp-pill-bg: rgba(167, 139, 250, 0.09);
   --smp-accent: #a78bfa;
   --smp-accent-hover: #c4b5fd;
   --smp-accent-fg: #120a24;
   --smp-accent-soft: rgba(167, 139, 250, 0.18);
+  --smp-success: #34d399;
+  --smp-warning: #fbbf24;
+  --smp-danger: #f87171;
+  --smp-focus: #a78bfa;
 }
 
 [data-theme="frost"] {
   --smp-bg: #f1f5f9;
-  --smp-header: rgba(248, 250, 252, 0.88);
+  --smp-header: rgba(248, 250, 252, 0.90);
   --smp-surface: #ffffff;
   --smp-surface-2: #f8fafc;
   --smp-input: #f1f5f9;
@@ -95,15 +118,19 @@
   --smp-subtle: #64748b;
   --smp-hover: rgba(15, 23, 42, 0.06);
   --smp-pill-bg: rgba(15, 23, 42, 0.05);
-  --smp-accent: #0284c7;
-  --smp-accent-hover: #0369a1;
+  --smp-accent: #0369a1;
+  --smp-accent-hover: #075985;
   --smp-accent-fg: #ffffff;
-  --smp-accent-soft: rgba(2, 132, 199, 0.12);
+  --smp-accent-soft: rgba(3, 105, 161, 0.12);
+  --smp-success: #059669;
+  --smp-warning: #d97706;
+  --smp-danger: #dc2626;
+  --smp-focus: #0369a1;
 }
 
 [data-theme="warm"] {
   --smp-bg: #f5efe4;
-  --smp-header: rgba(247, 241, 231, 0.90);
+  --smp-header: rgba(247, 241, 231, 0.92);
   --smp-surface: #fbf7f0;
   --smp-surface-2: #f1e9dc;
   --smp-input: #ede4d4;
@@ -112,21 +139,50 @@
   --smp-text: #3a291a;
   --smp-text-strong: #23170d;
   --smp-muted: #6f563e;
-  --smp-subtle: #8c7258;
+  --smp-subtle: #755c44;
   --smp-hover: rgba(180, 83, 9, 0.08);
   --smp-pill-bg: rgba(120, 76, 36, 0.07);
   --smp-accent: #b45309;
   --smp-accent-hover: #92400e;
   --smp-accent-fg: #fffbf5;
   --smp-accent-soft: rgba(180, 83, 9, 0.13);
+  --smp-success: #047857;
+  --smp-warning: #b45309;
+  --smp-danger: #b91c1c;
+  --smp-focus: #b45309;
 }
 
 @layer base {
+  html {
+    scroll-padding-top: 6rem;
+  }
+
   body {
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Inter", "PingFang SC", "Hiragino Sans", "Microsoft YaHei", "Yu Gothic", sans-serif;
     background-color: var(--smp-bg);
     color: var(--smp-text);
     transition: background-color 0.22s ease, color 0.22s ease;
+  }
+
+  /* 恢复 Tailwind v4 默认移除的交互手型指针，提升鼠标可点击辨识度 */
+  button:not(:disabled),
+  [role="button"]:not([aria-disabled="true"]),
+  select:not(:disabled),
+  summary,
+  label[for] {
+    cursor: pointer;
+  }
+
+  button:disabled,
+  select:disabled,
+  input:disabled {
+    cursor: not-allowed;
+  }
+
+  /* 全站统一键盘焦点环（WCAG 2.2 AA），鼠标点击不干扰，键盘 Tab/方向键清晰可见 */
+  :where(button, a, input, select, textarea, [tabindex]):focus-visible {
+    outline: 2px solid var(--smp-focus) !important;
+    outline-offset: 2px;
   }
 
   ::-webkit-scrollbar {
@@ -142,6 +198,18 @@
   }
   ::-webkit-scrollbar-thumb:hover {
     background: rgba(148, 163, 184, 0.48);
+  }
+}
+
+/* 尊重操作系统「减少动画」辅助设置 */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
   }
 }
 
@@ -166,6 +234,9 @@
   background-color: var(--smp-input);
   border-color: var(--smp-border-strong);
   color: var(--smp-text-strong);
+}
+.smp-input::placeholder {
+  color: var(--smp-subtle);
 }
 .smp-input:focus {
   border-color: var(--smp-accent);
@@ -206,6 +277,32 @@
   color: var(--smp-accent);
   white-space: nowrap;
   flex-shrink: 0;
+}
+.smp-accent-ring {
+  border-color: color-mix(in srgb, var(--smp-accent) 45%, transparent);
+}
+.smp-tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+@keyframes smp-shimmer {
+  0% {
+    background-position: 200% 0;
+  }
+  100% {
+    background-position: -200% 0;
+  }
+}
+
+.smp-skeleton {
+  background: linear-gradient(
+    90deg,
+    var(--smp-surface) 25%,
+    var(--smp-hover) 50%,
+    var(--smp-surface) 75%
+  );
+  background-size: 200% 100%;
+  animation: smp-shimmer 1.6s ease-in-out infinite;
 }
 
 .no-scrollbar::-webkit-scrollbar {

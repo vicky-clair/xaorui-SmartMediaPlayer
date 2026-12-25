@@ -68,6 +68,17 @@ async fn main() -> anyhow::Result<()> {
         smp_server::file_manager::FileManager::from_env(),
         internal_token,
     )?;
+    // 启动期归档上次重启/退出前遗留的 preparing/running 转码审计记录为 expired
+    match state.storage.expire_stale_transcode_jobs().await {
+        Ok(n) if n > 0 => info!(
+            archived_jobs = n,
+            "archived stale transcode jobs to expired on startup"
+        ),
+        Ok(_) => {}
+        Err(err) => {
+            tracing::warn!(error = %err, "failed to archive stale transcode jobs on startup")
+        }
+    }
     // 启动期清扫影院工坊遗留的 _uploads 临时残片（GFR-009）
     state.fframes.sweep_stale_uploads().await;
     let router = build_app_router(state, Some(static_dir.clone()));
