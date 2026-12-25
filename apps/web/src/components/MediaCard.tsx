@@ -6,7 +6,8 @@ import { Film, Folder, FolderOpen, Play, Star, Tv } from 'lucide-react';
 import type { MediaItem } from '../types';
 import { api } from '../lib/api';
 import { formatTime } from '../lib/vtt';
-import { extractParentFolderName, splitHighlightSegments } from '../lib/search';
+import { extractParentFolderName } from '../lib/search';
+import { HighlightText } from './HighlightText';
 
 interface MediaCardProps {
   item: MediaItem;
@@ -15,24 +16,6 @@ interface MediaCardProps {
   highlightTerms?: string[];
   onSelect: (item: MediaItem) => void;
   onOpenFolder?: (item: MediaItem) => void;
-}
-
-function renderHighlighted(text: string, terms?: string[]) {
-  if (!terms || terms.length === 0) return text;
-  const segs = splitHighlightSegments(text, terms);
-  if (segs.length === 1 && !segs[0].hit) return text;
-  return segs.map((seg, i) =>
-    seg.hit ? (
-      <mark
-        key={i}
-        className="rounded bg-amber-400/25 px-0.5 text-inherit font-semibold"
-      >
-        {seg.text}
-      </mark>
-    ) : (
-      <React.Fragment key={i}>{seg.text}</React.Fragment>
-    ),
-  );
 }
 
 export const MediaCard: React.FC<MediaCardProps> = ({
@@ -79,7 +62,7 @@ export const MediaCard: React.FC<MediaCardProps> = ({
                 <Film className="mb-2 h-9 w-9 smp-subtle" />
               )}
               <span className="line-clamp-3 text-xs font-medium smp-muted">
-                {renderHighlighted(item.title, highlightTerms)}
+                <HighlightText text={item.title} terms={highlightTerms} />
               </span>
             </div>
           )}
@@ -119,7 +102,7 @@ export const MediaCard: React.FC<MediaCardProps> = ({
 
         <div className="mt-2 px-0.5">
           <div className="smp-text-strong truncate text-sm font-medium transition" title={item.title}>
-            {renderHighlighted(item.title, highlightTerms)}
+            <HighlightText text={item.title} terms={highlightTerms} />
           </div>
         </div>
       </button>
@@ -133,16 +116,20 @@ export const MediaCard: React.FC<MediaCardProps> = ({
               className="mt-0.5 flex max-w-full items-center gap-1 truncate text-[11px] smp-accent-text hover:underline"
               title={item.file_path ?? parentFolder}
             >
-              <FolderOpen className="h-3 w-3 shrink-0" />
-              <span className="truncate">{renderHighlighted(parentFolder, highlightTerms)}</span>
+              <FolderOpen className="h-3 w-3 shrink-0" aria-hidden="true" />
+              <span className="truncate">
+                <HighlightText text={parentFolder} terms={highlightTerms} />
+              </span>
             </button>
           ) : (
             <div
               className="mt-0.5 flex items-center gap-1 truncate text-[11px] smp-subtle"
               title={item.file_path ?? undefined}
             >
-              <Folder className="h-3 w-3 shrink-0" />
-              <span className="truncate">{renderHighlighted(parentFolder, highlightTerms)}</span>
+              <Folder className="h-3 w-3 shrink-0" aria-hidden="true" />
+              <span className="truncate">
+                <HighlightText text={parentFolder} terms={highlightTerms} />
+              </span>
             </div>
           )
         )}

@@ -19,7 +19,8 @@ import type { MediaItem } from '../types';
 import type { Messages } from '../lib/i18n';
 import { api } from '../lib/api';
 import { formatTime } from '../lib/vtt';
-import { extractParentFolderName, splitHighlightSegments } from '../lib/search';
+import { extractParentFolderName } from '../lib/search';
+import { HighlightText } from './HighlightText';
 
 interface MediaListRowProps {
   item: MediaItem;
@@ -31,21 +32,7 @@ interface MediaListRowProps {
   onOpenFolder?: (item: MediaItem) => void;
 }
 
-function renderHighlighted(text: string, terms?: string[]) {
-  if (!terms || terms.length === 0) return text;
-  const segs = splitHighlightSegments(text, terms);
-  if (segs.length === 1 && !segs[0].hit) return text;
-  return segs.map((seg, i) =>
-    seg.hit ? (
-      <mark key={i} className="rounded bg-amber-400/25 px-0.5 text-inherit font-semibold">
-        {seg.text}
-      </mark>
-    ) : (
-      <React.Fragment key={i}>{seg.text}</React.Fragment>
-    ),
-  );
-}
-
+/** 将 ISO 时间戳格式化为 `YYYY-MM-DD HH:mm` 本地可读时间。 */
 function formatDateTime(iso?: string | null): string | null {
   if (!iso) return null;
   const d = new Date(iso);
@@ -58,6 +45,7 @@ function formatDateTime(iso?: string | null): string | null {
   return `${yyyy}-${mm}-${dd} ${hh}:${mi}`;
 }
 
+/** 将字节数格式化为易读的文件体积字符串（B / KB / MB / GB / TB）。 */
 function formatBytes(bytes?: number | null): string | null {
   if (!bytes || bytes <= 0) return null;
   const units = ['B', 'KB', 'MB', 'GB', 'TB'];
@@ -70,6 +58,7 @@ function formatBytes(bytes?: number | null): string | null {
   return `${val >= 100 || idx === 0 ? val.toFixed(0) : val.toFixed(1)} ${units[idx]}`;
 }
 
+/** 按视频垂直像素高度推导常见分辨率标签（4K / 1440p / 1080p / 720p）。 */
 function formatResolution(height?: number): string | null {
   if (!height || height <= 0) return null;
   if (height >= 2000) return '4K';
@@ -125,7 +114,7 @@ export const MediaListRow: React.FC<MediaListRowProps> = ({
           onSelect(item);
         }
       }}
-      className="group smp-surface flex cursor-pointer items-center gap-3.5 sm:gap-4 rounded-2xl border p-2.5 sm:p-3 transition-all duration-150 hover:shadow-md focus:outline-none"
+      className="group smp-surface flex cursor-pointer items-center gap-3.5 sm:gap-4 rounded-2xl border p-2.5 sm:p-3 transition-all duration-150 hover:shadow-md"
     >
       {/* 左侧 16:9 缩略图 */}
       <div className="smp-surface-2 relative aspect-video w-28 sm:w-44 shrink-0 overflow-hidden rounded-xl border">
@@ -164,7 +153,7 @@ export const MediaListRow: React.FC<MediaListRowProps> = ({
 
         {/* 右下角时长角标 */}
         {durationSecs != null && durationSecs > 0 && (
-          <div className="absolute bottom-1.5 right-1.5 rounded bg-black/75 px-1.5 py-0.5 font-mono text-[10px] font-medium text-white backdrop-blur-sm">
+          <div className="smp-tabular absolute bottom-1.5 right-1.5 rounded bg-black/75 px-1.5 py-0.5 font-mono text-[10px] font-medium text-white backdrop-blur-sm">
             {formatTime(durationSecs)}
           </div>
         )}
@@ -184,7 +173,7 @@ export const MediaListRow: React.FC<MediaListRowProps> = ({
       <div className="min-w-0 flex-1 space-y-1.5">
         <div className="flex flex-wrap items-center gap-2">
           <h3 className="smp-text-strong truncate text-sm sm:text-base font-semibold">
-            {renderHighlighted(item.title, highlightTerms)}
+            <HighlightText text={item.title} terms={highlightTerms} />
           </h3>
           {epBadge && (
             <span className="smp-accent-soft shrink-0 rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold">
@@ -268,7 +257,7 @@ export const MediaListRow: React.FC<MediaListRowProps> = ({
         {(item.series_name || item.overview || item.file_path) && (
           <p className="line-clamp-2 text-xs smp-subtle">
             {item.series_name ? `${item.series_name} · ` : ''}
-            {renderHighlighted(item.overview || item.file_path || '', highlightTerms)}
+            <HighlightText text={item.overview || item.file_path || ''} terms={highlightTerms} />
           </p>
         )}
       </div>

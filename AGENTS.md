@@ -813,3 +813,13 @@ At the end of every Phase 8 milestone (`M0`–`M4`) or governance handoff, repor
 ```
 
 **End of AGENTS.md**
+
+## UI/UX Design Rules
+
+- UI/UX design tasks should use UI/UX Pro Max Skill when available.
+- Analyze the existing project architecture before changing UI.
+- Establish a consistent design system before implementing new interfaces.
+- Use centralized design tokens for colors, typography, spacing, borders, and shadows.
+- Prefer reusable components over duplicated UI implementations.
+- Preserve existing business logic and application architecture.
+- Verify responsive layouts, accessibility, keyboard navigation, and visual consistency.

@@ -147,7 +147,7 @@ paths:
         - name: search
           in: query
           required: false
-          description: 支持空格分隔多关键词 AND 匹配（标题、原名、剧集名与路径）
+          description: 支持空格多词 AND 匹配、`-排除词`、`ext:<格式>` 扩展名筛选与简繁中文互通（联合匹配标题、原名、剧集名与路径）
           schema:
             type: string
         - name: start_index
@@ -176,6 +176,7 @@ paths:
         - name: folder_mode
           in: query
           required: false
+          description: 为 true 时启用文件夹原貌视图（对 Emby/Jellyfin 传递 Recursive=false，完整展示子目录与未刮削视频）
           schema:
             type: boolean
         - name: sort_by

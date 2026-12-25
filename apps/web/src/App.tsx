@@ -570,6 +570,7 @@ export const App: React.FC = () => {
     });
   };
 
+  /** 切换媒体库搜索框中的 `ext:<格式>` 快捷筛选标签并立即重新检索。 */
   const handleToggleExtChip = (ext: string | null) => {
     const nextQuery = toggleExtFilterInQuery(searchText || activeSearch, ext);
     if (!nextQuery.trim()) {
@@ -579,6 +580,12 @@ export const App: React.FC = () => {
     runSearch(nextQuery);
   };
 
+  /**
+   * 从搜索结果一键定位文件所在目录：
+   * - Samba / WebDAV：按父目录相对路径计算 Base64URL 外部 ID，直接打开精确文件夹；
+   * - 剧集单集（含 series_id）：直接进入所属剧集目录；
+   * - Emby / Jellyfin / Plex：优先匹配同名顶层媒体库，否则以父文件夹名在当前服务器内快速定位。
+   */
   const handleOpenContainingFolder = (item: MediaItem) => {
     const parentName = extractParentFolderName(item.file_path);
     setDetailItem(null);
@@ -665,6 +672,7 @@ export const App: React.FC = () => {
     (libraryTypeFilter !== 'all' ? 1 : 0) + (activeExtFilter ? 1 : 0);
   const showFilterBar = filtersOpen || Boolean(activeSearch) || activeFilterCount > 0;
 
+  /** 移动端顶栏快捷搜索入口：切换至媒体库页、展开筛选条并自动聚焦搜索框。 */
   const handleOpenMobileSearch = () => {
     setTab('library');
     setFiltersOpen(true);

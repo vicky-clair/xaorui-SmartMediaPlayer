@@ -1,9 +1,9 @@
 # SmartMediaPlayer — 项目治理与基线状态总览（PROJECT-STATUS）
 
-- **更新日期**：2026-12-20
-- **治理模式**：EGM Mode B（13 阶段全流程工程治理）
-- **当前代码基线**：**`v0.2.0`**（Phase 8 `M0`–`M4` + `v0.2.0` 独立审查 `CQR-001`–`CQR-024` 闭环修复 + `ADR-0008` + 群晖 Jellyfin 85k 大库优化；Rust `fmt`/`clippy -D warnings`/`test --locked` 53 passed；Web `lint`/Vitest 13 passed/`build`/`npm audit 0` 全绿）
-- **当前治理阶段**：**EGM Mode B 全 13 阶段闭环 + `v0.2.0` 复核转 `GO` 发布交付**
+- **更新日期**：2026-12-25
+- **治理模式**：EGM Mode B（13 阶段全流程工程治理）+ `ui-ux-pro-max` 设计系统与无障碍审查
+- **当前代码基线**：**`v0.2.0+`**（Phase 8 `M0`–`M4` + `v0.2.0` 独立审查 `CQR-001`–`CQR-024` 闭环修复 + `ADR-0008` + 群晖 Jellyfin 85k 大库优化 + 文件夹原貌视图与直达分页 + 零开销高级搜索体验 + 启动自动归档遗留 `running` 审计记录 + 6 套主题 WCAG 2.1 AA 无障碍与 UI/UX 全面打磨；Rust `fmt`/`clippy -D warnings`/`test --locked` **54 passed**；Web `lint`/Vitest **18 passed**/`build`/`npm audit 0` 全绿）
+- **当前治理阶段**：**EGM Mode B 全 13 阶段闭环 + `v0.2.0` 正式 `GO` 生产稳定运行**
 
 ---
 
@@ -52,7 +52,12 @@
 
 ---
 
-## 4. 下一轮迭代启动入口（EGM Mode B 本轮闭环）
+## 4. 生产部署与近期迭代记录（`v0.2.0` 后实机演进）
 
-1. 本轮 EGM Mode B（Phase 0 – Phase 13）全部治理文档与 Phase 8 `M0`–`M4` 代码实施已收尾；未执行任何未授权 `git commit`/`git push`/`git tag`。
-2. 待您在 `192.168.9.165` 完成实机测试并汇总反馈后，可随时按 [next-version-plan.md](./docs/development/next-version-plan.md) 启动 **`v0.2.0`（`R1` + `R2`）** 一次性修复 `CQR-001`–`CQR-024` 与实机发现的问题，转为正式 **`GO`** 后再提交推送至 GitHub 并打标签。
+1. **`v0.2.0` 正式发布与远端实测闭环**：已完成 `CQR-001`–`CQR-024` 全量修复、发布标签 `v0.2.0`，并在 `192.168.9.165`（Intel N5095A VAAPI）持续稳定运行验证（零崩溃、零 OOM、VAAPI 硬解零软回退）。
+2. **大库浏览、搜索与运维体验升级（2026-12-22 – 2026-12-25）**：
+   - 新增「文件夹原貌视图（`folder_mode`）」、每页 60/120/200 与任意页码直达分页、分批多词搜索；
+   - 新增零开销搜索语法（`-排除词`、`ext:<格式>`、简繁中文互通与上游繁转简自动回退）、搜索历史、安全高亮（`HighlightText`）、一键打开所在目录与本地文件即时筛选/排序；
+   - 新增 `Storage::expire_stale_transcode_jobs()` 在 `smp-server` 启动时自动归档上次重启遗留的 `preparing/running` 审计记录为 `expired`；
+   - 基于 `ui-ux-pro-max` 完成全前端 UI/UX 审查与三批次打磨（6 套主题 WCAG 2.1 AA 全达标、统一键盘焦点环与手型指针、弹窗 `Esc` 关闭与滚动锁定、消除重复搜索框与可折叠筛选条、海报骨架屏与播放器主题色统一）。
+3. **下一阶段可选规划**：详见 [next-version-plan.md](./docs/development/next-version-plan.md)（`v0.3.0` 延后项如 `GFR-016` 流式分片/无锁心跳、超大前端文件按需温和拆分、PWA 桌面安装等）。

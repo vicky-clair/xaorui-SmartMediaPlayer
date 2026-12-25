@@ -1,8 +1,8 @@
 # SmartMediaPlayer — 部署、升级与实机冒烟测试指南（EGM Phase 11）
 
 - **适用环境**：Linux + Docker Engine + Docker Compose v2（如目标主机 `192.168.9.165` Debian 13 + Intel Celeron N5095A `/dev/dri/renderD128`）
-- **文档日期**：2026-12-20
-- **版本**：`v0.2.0`（`GO` 正式版）
+- **文档日期**：2026-12-25
+- **版本**：`v0.2.0+`（`GO` 正式版 + 浏览/搜索/UI/UX 持续演进）
 - **安全边界提醒**：本应用默认面向受信任局域网运行；如需公网远程访问，请前置 HTTPS 反向代理并启用 `SMP_ADMIN_TOKEN` 与 `SMP_TRUST_PROXY=true`。
 
 ---
@@ -98,12 +98,13 @@ ss -lntp | grep 8081 || echo "OK: 8081 not published on host"
 
 ---
 
-## 4. 实机测试期间已知问题临时规避提示
+## 4. 运维与本地开发常见注意事项
 
-1. **如点击播放瞬间报错 `HTTP 422`（`CQR-005`）**：检查 Windows 11 浏览器页面缩放或系统 DPI；将浏览器页面缩放暂时设为 **100%** 即可绕过浮点分辨率问题。
-2. **新增 Plex 服务器（`CQR-006`）**：当前版本若使用 Plex PIN 授权后点保存被浏览器提示必填，请临时手动粘贴 `X-Plex-Token` 测试保存。
-3. **测试管理员解锁弹窗（`CQR-008`）**：请使用深色主题（如默认 `midnight`），浅色主题 `frost`/`warm` 下提交按钮暂不可见。
-4. **本地开发执行前端测试（`KI-005`）**：请使用 `CI=true npm --prefix apps/web test`，不要从仓库根直接执行 `npx --prefix apps/web vitest run`。
+1. **务必同步备份 `config/secret.key` 与 `data/smart_media_player.db`**：数据库内媒体源凭据经 `secret.key` 进行 AES-256-GCM 加密，仅备份 `.db` 而不备份 `secret.key` 将导致无法解密已保存凭据。
+2. **国内服务器构建加速**：若访问 `crates.io` 缓慢或超时，构建时传 `--build-arg CARGO_MIRROR=rsproxy-sparse` 可通过国内稀疏索引镜像加速。
+3. **启动自动归档遗留审计记录**：升级重启 `smart-media-player` 时，启动日志若出现 `archived stale transcode jobs to expired on startup`，表示系统已自动清理上次重启前意外中断遗留的 `preparing/running` 审计记录（属正常自洁行为）。
+4. **本地开发执行前端测试**：请使用 `CI=true npm --prefix apps/web test`，避免 Vitest 交互 watch 模式挂起。
+5. **Windows 本地运行 `cargo test` 杀软误报**：`target\debug\deps\*.exe` 为未签名临时测试程序，可能触发卡巴斯基等杀软启发式误报；可仅将 `target\` 目录加入杀软排除项并在测试后执行 `cargo clean` 清理。
 
 ---
 

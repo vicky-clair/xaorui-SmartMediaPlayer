@@ -46,6 +46,12 @@
 - **后端并发、播放与运维韧性（`CQR-009`–`011`、`CQR-015`–`018`、`CQR-022`–`024`、`ADR-0008`）**：`get_playback_session` 释放读锁后再跨网查 `get_job`；`render_temp_intro` 复用单并发信号量；`smp-hardware` 探测补 10s 超时与 `kill_on_drop`；`/hardware/refresh` 加限流；修复 `max_transcode_height` 生效与烧录字幕 `-ss` PTS 偏移；复用 `parse_byte_range`；两服务补 `SIGTERM`/`SIGINT` 优雅停机；DTO 迁至 `smp-core` 解耦 `smp-server -> smp-transcoder`；拆出可选 `docker-compose.vaapi.yml` 实现无 GPU 零改配置启动，Dockerfile 加 `--locked` 与可选 `CARGO_MIRROR=rsproxy-sparse` 加速。
 - **群晖 Jellyfin 8.5 万条大库访问优化**：对非文件夹递归列表改用 `EnableTotalRecordCount=false` + `limit + 1` 翻页探测免全表 `COUNT(*)`，并为 `JellyfinAdapter` 增加 `Semaphore(2)` 并发控制与 60s 媒体库列表缓存，避免首页并发请求拖垮群晖 SQLite。
 
+### `v0.2.0` 后续增强（2026-12-22 – 2026-12-25）
+- **文件夹原貌视图与完整直达分页**：新增 `folder_mode` 开关（Emby/Jellyfin 传 `Recursive=false`，完整展示磁盘子目录与未刮削视频）、每页 `60/120/200` 条切换与任意页码直达跳转；修正 Jellyfin 10.10.x 在 `EnableTotalRecordCount=false` 时页数误判。
+- **零硬件开销高级搜索与本地文件增强**：全 5 大适配器统一支持 `-排除词`、`ext:<格式>` 扩展名筛选与静态 $O(1)$ 简繁中文互通（含上游繁转简自动回退）；前端新增最近 10 条本地搜索历史、纯 React 安全高亮（`HighlightText`）、一键「打开所在目录」、可折叠「筛选」快捷栏，以及本地挂载目录即时筛选（全部/视频/字幕）与排序（名称/大小/修改时间）。
+- **启动自动归档遗留审计记录**：`Storage::expire_stale_transcode_jobs()` 在 `smp-server` 启动时自动将上次重启遗留的 `preparing/running` 转码审计记录归档为 `expired`（幂等、零表结构变更）。
+- **UI/UX 与 WCAG 2.1 AA 无障碍全面打磨**：6 套主题对比度全面校准至 WCAG 2.1 AA（≥ 4.5:1）；恢复按钮手型指针并统一 `:focus-visible` 键盘焦点环；支持 `prefers-reduced-motion` 减少动画、全站弹窗 `Esc` 关闭与滚动锁定、去除媒体库重复搜索框、移动端一键搜索入口、海报骨架屏与播放器主题色统一（测试基线扩充至 **54 Rust + 18 Vitest**）。
+
 ---
 
 ## 3. 已知延后项透明披露（`v0.3.0`）
